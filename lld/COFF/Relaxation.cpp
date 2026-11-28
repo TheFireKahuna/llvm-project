@@ -2213,22 +2213,23 @@ bool lld::coff::relaxOnce(COFFLinkerContext &ctx, bool refold) {
   return changed;
 }
 
-// Returns whether a span's A - B, a narrow branch's displacement, or an ARM64
-// site's offset in its target's page fits.
-static bool fits(const SectionChunk &sc, const coff_relocation &rel) {
-  ScannedSection *ss = sc.getScanned();
-  size_t i = &rel - sc.getRelocs().data();
+// Returns whether relocation i of sc, scanned as ss, of the section contents
+// c, fits: a span's A - B, a narrow branch's displacement, or an ARM64 site's
+// offset in its target's page.
+static bool fits(const SectionChunk &sc, const ScannedSection *ss,
+                 ArrayRef<uint8_t> c, size_t i) {
+  const coff_relocation &rel = sc.getRelocs()[i];
   Defined *a = getDefined(sc.getTarget(i, ss));
-  if (!a || rel.VirtualAddress >= sc.getContents().size())
+  if (!a || rel.VirtualAddress >= c.size())
     return true;
-  ArrayRef<uint8_t> field = sc.getContents().drop_front(rel.VirtualAddress);
-  int64_t p = sc.getRVA() + sc.getOutputOffset(rel.VirtualAddress);
-  uint32_t insn = read32le(field.data());
-  if (getUse(sc, rel.Type) != FusedUse::None)
+  ArrayRef<uint8_t> field = c.drop_front(rel.VirtualAddress);
+  const COFF::RelocRow *row = COFF::getRelocRow(sc.getMachine(), rel.Type);
+  if (row->Use != FusedUse::None) {
+    uint32_t insn = read32le(field.data());
     return ss->relocs[i].expr != R_PAGEOFF ||
            addPageOffset(insn, rel.Type, a->getRVA(),
                          ownsPage(ss->relocs.data(), i));
-  const COFF::RelocRow *row = COFF::getRelocRow(sc.getMachine(), rel.Type);
+  }
   bool aligned;
   if (sc.getPair(rel)) {
     Defined *b = getDefined(sc.getTarget(i + 1, ss));
@@ -2247,9 +2248,12 @@ static bool fits(const SectionChunk &sc, const coff_relocation &rel) {
             }));
   }
   // A branch to absolute zero goes to the next instruction.
-  int64_t d = a->getRVA() - p;
-  if (rel.Type == IMAGE_REL_ARM64_BRANCH19 ||
-      rel.Type == IMAGE_REL_ARM64_BRANCH14)
+  uint32_t off = rel.VirtualAddress;
+  int64_t d = a->getRVA() - sc.getRVA() -
+              (ss && ss->aux && ss->aux->resized && sc.resizable
+                   ? getOutputOffset(sc, *ss, off)
+                   : off);
+  if (COFF::getBranchReach(row->Field))
     return isAbsoluteZero(a) ||
            COFF::relocFieldFits(row->Field, d, field, aligned);
   return COFF::relocFieldFits(
@@ -2295,12 +2299,22 @@ bool lld::coff::fixMisfits(COFFLinkerContext &ctx) {
     auto *d = dyn_cast_or_null<DefinedRegular>(sym);
     return d && d->data ? *d->data : nullptr;
   };
+  // A section's checks are together.
+  const SectionChunk *last = nullptr;
+  ScannedSection *s = nullptr;
+  ArrayRef<uint8_t> contents;
   for (ObjFile *file : ctx.objFileInstances) {
     for (auto [sc, i] : file->fitChecks) {
-      const coff_relocation &rel = sc->getRelocs()[i];
-      if (!sc->live || fits(*sc, rel))
+      if (!sc->live)
         continue;
-      ScannedSection *s = sc->getScanned();
+      if (sc != last) {
+        last = sc;
+        s = sc->getScanned();
+        contents = sc->getContents();
+      }
+      if (fits(*sc, s, contents, i))
+        continue;
+      const coff_relocation &rel = sc->getRelocs()[i];
       if (s && s->relocs[i].expr == R_PAGEOFF) {
         unbindPage(*sc, rel.SymbolTableIndex);
         changed = true;
