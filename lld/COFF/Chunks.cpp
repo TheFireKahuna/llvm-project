@@ -684,10 +684,13 @@ bool SectionChunk::applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os,
   return true;
 }
 
+// A J or JAL holds its target's word address in its low 26 bits, which hold
+// the assembler's word offset to add, and keeps its opcode.
 static void applyMipsBranch(uint8_t *off, int64_t v) {
   if (v & 3)
     error("misaligned jmp offset");
-  add32(off, (v >> 2) & 0x03FFFFFC);
+  uint32_t insn = read32le(off);
+  write32le(off, (insn & 0xFC000000) | ((insn + (v >> 2)) & 0x03FFFFFF));
 }
 
 void SectionChunk::applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os,
