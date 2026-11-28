@@ -331,7 +331,7 @@ body:             |
 # FUSED:         movq __imp_imported@FUSED(%rip), %rdx
 # FUSED-NEXT:  # %bb.5:
 # FUSED-NEXT:  [[SITE:.Ltmp[0-9]+]]:
-# FUSED-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_imported
+# FUSED-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_TEST, __imp_imported
 # CHECK:         testq %rdx, %rdx
 # CHECK-NEXT:    je
 ---

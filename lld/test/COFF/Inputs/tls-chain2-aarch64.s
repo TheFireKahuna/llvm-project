@@ -5,10 +5,10 @@
 two$tp:
         adrp    x8, __imp_x$tls
         ldr     x8, [x8, :fused_lo12:__imp_x$tls]
-        .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_x$tls
+        .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
         .site_fact 9, 0
         ldr     x20, [x8]
-        .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_x$tls
+        .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
         .site_fact 9, 0
         ldr     w13, [x8, #12]
         .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
@@ -16,7 +16,7 @@ two$tp:
         ldp     x10, x9, [x20]
         adrp    x11, __imp___tp_key
         ldr     x11, [x11, :fused_lo12:__imp___tp_key]
-        .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp___tp_key
+        .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp___tp_key
         ldr     x21, [x11]
         .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
         .site_fact 8, 1
@@ -46,7 +46,7 @@ two$tp:
         .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
         .site_fact 8, 0
         ldp     x10, x9, [x20]
-        .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_x$tls
+        .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
         .site_fact 9, 0
         ldr     w8, [x8, #8]
         .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls

@@ -34,7 +34,7 @@ define ptr @offset() {
 ; A64-LABEL: offset:
 ; A64F:          ldr x8, [x8, :fused_lo12:__imp_arr]
 ; A64F-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_arr
+; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ADD, __imp_arr
 ; A64P:          ldr x8, [x8, :lo12:__imp_arr]
 ; A64-NEXT:      add x0, x8, #8
   ret ptr getelementptr ([8 x i32], ptr @arr, i64 0, i64 2)
@@ -75,8 +75,8 @@ define i32 @shared() {
 ; PLAIN-NEXT:    addq $8, [[REG]]
 ; A64-LABEL: shared:
 ; A64F:          ldr x8, [x8, :fused_lo12:__imp_arr]
-; A64F:          .reloc {{.*}}, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_arr
-; A64F:          .reloc {{.*}}, IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_arr
+; A64F:          .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_ACCESS, __imp_arr
+; A64F:          .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_ADD, __imp_arr
   %x = load i32, ptr getelementptr ([8 x i32], ptr @arr, i64 0, i64 1)
   call void @taking(ptr getelementptr ([8 x i32], ptr @arr, i64 0, i64 2))
   ret i32 %x

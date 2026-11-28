@@ -80,10 +80,10 @@
 .ifdef A64
   adrp x8, __imp_v$tls
   ldr x8, [x8, :fused_lo12:__imp_v$tls]
-.Lt0: .reloc .Lt0, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v$tls
+.Lt0: .reloc .Lt0, IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v$tls
   .site_fact 9, 0
   ldr x9, [x8]
-.Lt1: .reloc .Lt1, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v$tls
+.Lt1: .reloc .Lt1, IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v$tls
   .site_fact 9, 0
   ldr w8, [x8, #8]
 .Lt2: .reloc .Lt2, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
@@ -91,7 +91,7 @@
   ldp x10, x9, [x9]
   adrp x12, __imp___tp_key
   ldr x12, [x12, :fused_lo12:__imp___tp_key]
-.Lt3: .reloc .Lt3, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp___tp_key
+.Lt3: .reloc .Lt3, IMAGE_REL_LLVM_FUSED_ACCESS, __imp___tp_key
   ldr x12, [x12]
 .Lt4: .reloc .Lt4, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
   .site_fact 8, 1

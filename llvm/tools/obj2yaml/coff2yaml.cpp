@@ -201,7 +201,7 @@ void COFFDumper::dumpSections(unsigned NumSections) {
       Rel.VirtualAddress = reloc->VirtualAddress;
       Rel.Type = reloc->Type;
       // The index of a type that names no symbol is kept as written.
-      if (COFF::relocationNamesNoSymbol(reloc->Type)) {
+      if (COFF::relocationNamesNoSymbol(Obj.getMachine(), reloc->Type)) {
         Rel.SymbolTableIndex = reloc->SymbolTableIndex;
         Relocations.push_back(Rel);
         continue;

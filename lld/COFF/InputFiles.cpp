@@ -971,7 +971,7 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     c->checksum = def->CheckSum;
   for (const coff_relocation &rel : c->getRelocs())
     if (rel.SymbolTableIndex >= coffObj->getNumberOfSymbols() &&
-        !relocationNamesNoSymbol(rel.Type))
+        !relocationNamesNoSymbol(c->getMachine(), rel.Type))
       Err(symtab.ctx) << this << ": relocation in " << name
                       << " has invalid symbol index "
                       << Twine(rel.SymbolTableIndex);

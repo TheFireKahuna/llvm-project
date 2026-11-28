@@ -9,10 +9,10 @@
 // length: 23069157 is 32 bytes and 5 bytes, and 44040677 is 10 bytes.
 
 // CHECK:      0x1F IMAGE_REL_LLVM_ALIGN - (23069157)
-// CHECK-NEXT: 0x20 IMAGE_REL_LLVM_FUSED_TEST_REG __imp_f
+// CHECK-NEXT: 0x20 IMAGE_REL_LLVM_FUSED_TEST __imp_f
 // CHECK-NEXT: 0x24 IMAGE_REL_LLVM_JUMP8
 // CHECK-NEXT: 0x3A IMAGE_REL_LLVM_ALIGN - (44040677)
-// CHECK-NEXT: 0x43 IMAGE_REL_LLVM_FUSED_TEST __imp_f
+// CHECK-NEXT: 0x43 IMAGE_REL_LLVM_FUSED_COMPARE __imp_f
 // CHECK-NEXT: 0x49 IMAGE_REL_LLVM_JUMP8
 
 // DIS:      1f: 90                      nop
@@ -28,7 +28,7 @@ f:
   nop
   .endr
   movq __imp_f(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_f
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_f
   testq %rax, %rax
   je f
   .rept 21

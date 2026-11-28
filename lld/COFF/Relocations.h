@@ -261,8 +261,14 @@ unsigned getBytesFrom(const SectionChunk &sc,
                       const llvm::object::coff_relocation &rel);
 int64_t getFusedAddend(const llvm::object::coff_relocation &rel);
 unsigned getLoadRegister(const SectionChunk &sc, uint32_t o, bool rex2);
-// The relocation at offset o of sc as the scan keeps it, which it keeps from
-// then on where it kept none of sc.
+// A relocation of sc as its object states it, or of expr and sym.
+Relocation getStated(const SectionChunk &sc,
+                     const llvm::object::coff_relocation &rel,
+                     RelExpr expr = R_TYPE, Symbol *sym = nullptr);
+// The relocations of sc as the scan keeps them, which it keeps from then on
+// as the object states them where it kept none of sc.
+ScannedSection &getScanned(SectionChunk &sc);
+// The relocation at offset o of sc as the scan keeps it.
 Relocation &getScannedAt(SectionChunk &sc, uint32_t o);
 uint32_t getAlignPadding(uint32_t index, uint64_t pos, int shrink = 0);
 COFFSyncStream errAt(const SectionChunk &sc, uint32_t offset);

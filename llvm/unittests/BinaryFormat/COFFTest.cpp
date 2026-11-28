@@ -53,20 +53,22 @@ TEST(COFFRelocTest, NamesAndMarkers) {
             IMAGE_REL_LLVM_ALIGN);
   EXPECT_EQ(getLLVMRelocType(IMAGE_FILE_MACHINE_AMD64, "IMAGE_REL_AMD64_REL32"),
             0);
-  // A machine's first marker of a use, by number.
-  EXPECT_EQ(getFusedMarker(IMAGE_FILE_MACHINE_AMD64, FusedUse::Access),
-            IMAGE_REL_LLVM_FUSED_ACCESS);
-  EXPECT_EQ(getFusedMarker(IMAGE_FILE_MACHINE_ARM64, FusedUse::Access),
-            IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL);
-  // An AMD64 FUSED_TEST is the field of a compare, not a marker.
-  EXPECT_EQ(
-      getFusedMarkerUse(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_FUSED_TEST),
-      FusedUse::None);
-  EXPECT_EQ(
-      getFusedMarkerUse(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_FUSED_TEST),
-      FusedUse::Test);
-  EXPECT_TRUE(relocationNamesNoSymbol(IMAGE_REL_LLVM_FUSED_ADD));
-  EXPECT_FALSE(relocationNamesNoSymbol(IMAGE_REL_LLVM_FUSED_ACCESS));
+  // A marker is one number on every machine, which its row gives its use.
+  for (uint16_t Machine : {IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64})
+    for (FusedUse Use : {FusedUse::Add, FusedUse::Access, FusedUse::Index,
+                         FusedUse::Test})
+      EXPECT_EQ(getFusedMarkerUse(Machine, getFusedMarker(Use)), Use);
+  // An AMD64 FUSED_COMPARE is the field of a compare, not a marker.
+  EXPECT_EQ(getFusedMarkerUse(IMAGE_FILE_MACHINE_AMD64,
+                              IMAGE_REL_LLVM_FUSED_COMPARE),
+            FusedUse::None);
+  // AMD64's add marker holds its lea in its index; ARM64's names the pointer.
+  EXPECT_TRUE(relocationNamesNoSymbol(IMAGE_FILE_MACHINE_AMD64,
+                                      IMAGE_REL_LLVM_FUSED_ADD));
+  EXPECT_FALSE(relocationNamesNoSymbol(IMAGE_FILE_MACHINE_ARM64,
+                                       IMAGE_REL_LLVM_FUSED_ADD));
+  EXPECT_FALSE(relocationNamesNoSymbol(IMAGE_FILE_MACHINE_AMD64,
+                                       IMAGE_REL_LLVM_FUSED_ACCESS));
 }
 
 // Writes V into a field of form F inside Insn and reads it back.

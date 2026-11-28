@@ -254,26 +254,6 @@ constexpr RelocRows<128> COFF::detail::AMD64LLVMRows =
 constexpr RelocRows<128> COFF::detail::ARM64LLVMRows =
     makeLLVMRows(COFF::IMAGE_FILE_MACHINE_ARM64);
 
-static constexpr std::array<uint16_t, 64> makeAnyNativeFlags() {
-  std::array<uint16_t, 64> Flags{};
-  for (const RelocRows<64> *Rows :
-       {&COFF::detail::AMD64NativeRows, &COFF::detail::ARM64NativeRows,
-        &COFF::detail::I386NativeRows, &COFF::detail::ARMNativeRows,
-        &COFF::detail::MIPSNativeRows})
-    for (size_t I = 0; I != 64; ++I)
-      Flags[I] |= Rows->R[I].Flags;
-  return Flags;
-}
-constexpr std::array<uint16_t, 64> COFF::detail::AnyNativeFlags =
-    makeAnyNativeFlags();
-constexpr std::array<uint16_t, 128> COFF::detail::AnyLLVMFlags = [] {
-  std::array<uint16_t, 128> Flags{};
-  for (size_t I = 0; I != 128; ++I)
-    Flags[I] = COFF::detail::AMD64LLVMRows.R[I].Flags |
-               COFF::detail::ARM64LLVMRows.R[I].Flags;
-  return Flags;
-}();
-
 constexpr COFF::RelocRow COFF::detail::Rel32InsnRow = {
     COFF::IMAGE_REL_LLVM_REL32_INSN,
     COFF::RelocField::S32,
@@ -304,7 +284,7 @@ void COFF::forEachRelocRow(uint16_t Machine,
 
 bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
                                                   uint16_t Type) {
-  if (relocationNamesNoSymbol(Type))
+  if (relocationNamesNoSymbol(Machine, Type))
     return false;
   // A type's row states whether it does; a fork type of another machine
   // takes no address. ARM64EC and ARM64X objects count every type.
@@ -324,15 +304,6 @@ uint16_t llvm::COFF::getLLVMRelocType(uint16_t Machine, StringRef Name) {
   uint16_t Type = 0;
   forEachRelocRow(Machine, [&](const RelocRow &R) {
     if (!Type && R.Type >> 15 && Name == R.Name)
-      Type = R.Type;
-  });
-  return Type;
-}
-
-uint16_t llvm::COFF::getFusedMarker(uint16_t Machine, FusedUse Use) {
-  uint16_t Type = 0;
-  forEachRelocRow(Machine, [&](const RelocRow &R) {
-    if (!Type && R.Type >> 15 && R.Use == Use)
       Type = R.Type;
   });
   return Type;

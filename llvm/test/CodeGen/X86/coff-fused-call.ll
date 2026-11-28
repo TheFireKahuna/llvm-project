@@ -172,7 +172,7 @@ define void @held(ptr %p) {
 ; PLAIN:         movq .refptr.weak(%rip), %rax
 ; CHECK-NEXT:    movq %rax, (%r{{[a-z]+}})
 ; FUSED-NEXT:  [[TEST:.Ltmp[0-9]+]]:
-; FUSED-NEXT:    .reloc [[TEST]], IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_weak
+; FUSED-NEXT:    .reloc [[TEST]], IMAGE_REL_LLVM_FUSED_TEST, __imp_weak
 ; CHECK-NEXT:    testq %rax, %rax
 ; FUSED:         movq __imp_weak@LOAD_CALL(%rip), %rax
 ; FUSED-NEXT:    callq *%rax

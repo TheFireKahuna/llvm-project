@@ -1,7 +1,7 @@
 ## The relocation types of Windows Itanium and NT-POSIX objects take one number
 ## from 0x8000 up on both machines, and a type one machine alone has is not
-## named on the other. ABSOLUTE, ALIGN, TLS_BASE and FUSED_ADD name no symbol:
-## no tool resolves their index, and yaml keeps it.
+## named on the other. ABSOLUTE, ALIGN, TLS_BASE and AMD64's FUSED_ADD name no
+## symbol: no tool resolves their index, and yaml keeps it.
 
 # RUN: yaml2obj --docnum=1 -DM=AMD64 %s -o %t.x1
 # RUN: yaml2obj --docnum=2 %s -o %t.x2
@@ -39,8 +39,9 @@
 # CHECK:      Type: IMAGE_REL_LLVM_SSPAN_SLEB (32789)
 # CHECK:      Type: IMAGE_REL_LLVM_USPAN8 (32791)
 # CHECK:      Type: IMAGE_REL_LLVM_USPAN16 (32792)
-# CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (32836)
-# CHECK:      Type: IMAGE_REL_LLVM_FUSED_TEST (32842)
+# CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (32840)
+# CHECK:      Type: IMAGE_REL_LLVM_FUSED_TEST (32839)
+# CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (32837)
 # CHECK:      Type: IMAGE_REL_LLVM_TLS_BASE (32852)
 # CHECK-NEXT: Symbol: -
 # CHECK-NEXT: SymbolIndex: 7
@@ -62,13 +63,12 @@
 # X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (32820)
 # X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_CALL (32821)
 # X64:        Type: IMAGE_REL_LLVM_LEA_P1 (32817)
-# X64:        Type: IMAGE_REL_LLVM_FUSED_READ_P1 (32837)
-# X64:        Type: IMAGE_REL_LLVM_FUSED_ACCESS (32840)
-# X64:        Type: IMAGE_REL_LLVM_FUSED_INDEX (32841)
-# X64:        Type: IMAGE_REL_LLVM_FUSED_ADD (32844)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_READ_P1 (32841)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_INDEX (32838)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_ADD (32836)
 # X64-NEXT:   Symbol: -
 # X64-NEXT:   SymbolIndex: 516
-# X64:        Type: IMAGE_REL_LLVM_FUSED_TEST_REG (32845)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_COMPARE (32829)
 # X64:        Type: IMAGE_REL_LLVM_TPOFF32 (32848)
 
 # A64:        Type: IMAGE_REL_LLVM_SSPAN32 (32786)
@@ -79,11 +79,11 @@
 # A64:        Type: IMAGE_REL_LLVM_MOVW_UABS_G0_NC (32825)
 # A64:        Type: IMAGE_REL_LLVM_MOVW_UABS_G1 (32826)
 # A64:        Type: IMAGE_REL_LLVM_LOGIMM (32827)
-# A64:        Type: IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL (32828)
-# A64:        Type: IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL (32829)
-# A64:        Type: IMAGE_REL_LLVM_FUSED_CALL (32832)
-# A64:        Type: IMAGE_REL_LLVM_FUSED_JUMP (32833)
-# A64:        Type: IMAGE_REL_LLVM_FUSED_JUMP_TAIL (32843)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_ADD (32836)
+# A64-NEXT:   Symbol: .text
+# A64:        Type: IMAGE_REL_LLVM_FUSED_CALL (32834)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_JUMP (32835)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_JUMP_TAIL (32828)
 # A64:        Type: IMAGE_REL_LLVM_TPOFF_HIGH12A (32849)
 # A64:        Type: IMAGE_REL_LLVM_TPOFF_LOW12A_NC (32850)
 # A64:        Type: IMAGE_REL_LLVM_TPOFF_LOW12L_NC (32851)
@@ -112,6 +112,7 @@ sections:
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_USPAN16 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_READ }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_TEST }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_ACCESS }
       - { VirtualAddress: 0, SymbolTableIndex: 7, Type: IMAGE_REL_LLVM_TLS_BASE }
 symbols: [ { Name: .text, Value: 0, SectionNumber: 1, SimpleType: IMAGE_SYM_TYPE_NULL, ComplexType: IMAGE_SYM_DTYPE_NULL, StorageClass: IMAGE_SYM_CLASS_STATIC } ]
 
@@ -138,10 +139,9 @@ sections:
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD_CALL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA_P1 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_READ_P1 }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_ACCESS }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_INDEX }
       - { VirtualAddress: 0, SymbolTableIndex: 516, Type: IMAGE_REL_LLVM_FUSED_ADD }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_TEST_REG }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_COMPARE }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_TPOFF32 }
 symbols: [ { Name: .text, Value: 0, SectionNumber: 1, SimpleType: IMAGE_SYM_TYPE_NULL, ComplexType: IMAGE_SYM_DTYPE_NULL, StorageClass: IMAGE_SYM_CLASS_STATIC } ]
 
@@ -160,8 +160,7 @@ sections:
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MOVW_UABS_G0_NC }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MOVW_UABS_G1 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LOGIMM }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_ADD }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_CALL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_JUMP }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_JUMP_TAIL }

@@ -131,7 +131,7 @@ body:             |
 # PAIR-NEXT:     adrp x8, __imp_d
 # PAIR-NEXT:     ldr x8, [x8, :fused_lo12:__imp_d]
 # PAIR-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-# PAIR-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_d
+# PAIR-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ADD, __imp_d
 # PAIR-NEXT:     add x8, x8, #16
 # APART:         ldr x8, [x8, :lo12:__imp_d]
 # APART-NEXT:    strb wzr, [x0]
@@ -244,7 +244,7 @@ body:             |
 # PAIR-NEXT:     adrp x8, __imp_d
 # PAIR-NEXT:     ldr x8, [x8, :fused_lo12:__imp_d]
 # PAIR-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-# PAIR-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_d
+# PAIR-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ADD, __imp_d
 # PAIR-NEXT:     add x8, x8, #16
 ---
 name:            passed

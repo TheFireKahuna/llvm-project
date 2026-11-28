@@ -52,7 +52,7 @@
 // X64-NEXT:   0x34 IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
 // X64-NEXT:   0x3C IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
 // X64-NEXT:   0x41 IMAGE_REL_LLVM_MEM_LOAD __imp_v
-// X64-NEXT:   0x45 IMAGE_REL_LLVM_FUSED_TEST_REG __imp_v
+// X64-NEXT:   0x45 IMAGE_REL_LLVM_FUSED_TEST __imp_v
 // X64-NEXT:   0x49 IMAGE_REL_LLVM_JUMP8
 // X64-NEXT: }
 // X64:      ResizableSection: .text (
@@ -95,7 +95,7 @@
 // where the pointer has another reader; the compare of the pointer in memory
 // is one where it has none, and is pinned in reloc-types-fused.s.
   movq __imp_v(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rax, %rax
   je 1b
   movl (%rax), %ecx
@@ -214,17 +214,17 @@ __imp_l:
 
 // X64-ERR-COUNT-2: error: fused test does not name a pointer at a test of a 64-bit register against itself
   movq __imp_v(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rax, %rcx
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testl %eax, %eax
   movq %rax, %rdx
 // X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test reads RDX, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rdx, %rdx
   je 1b
 // Either form of a fused test is followed directly by its je or jne.
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rax, %rax
 // X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test is not followed by a je or jne
   jb 1b
@@ -247,9 +247,9 @@ __imp_l:
 // A64:      Section ({{[0-9]+}}) .text {
 // A64-NEXT:   0x0 IMAGE_REL_ARM64_PAGEBASE_REL21 __imp_v
 // A64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ __imp_v
-// A64-NEXT:   0x8 IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL __imp_v
-// A64-NEXT:   0xC IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL __imp_v
-// A64-NEXT:   0x14 IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL __imp_v
+// A64-NEXT:   0x8 IMAGE_REL_LLVM_FUSED_ADD __imp_v
+// A64-NEXT:   0xC IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
+// A64-NEXT:   0x14 IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
 // A64-NEXT:   0x18 IMAGE_REL_LLVM_FUSED_TEST __imp_v
 // A64-NEXT: }
 // A64:      Flags: 0x8
@@ -259,15 +259,15 @@ __imp_l:
 // pointer names.
   adrp x8, __imp_v
   ldr x8, [x8, :fused_lo12:__imp_v]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   add x0, x8, #8
 
 // A fused access is a load or a store at such a register, or at a copy of
 // it, plus an offset that is a number, which takes that page offset too.
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, #4]
   mov x9, x8
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   stp x1, x2, [x9, #16]
 
 // A fused test is the cbz or cbnz of such a register.
@@ -276,29 +276,29 @@ __imp_l:
 
 .ifdef ERR
 // A64-ERR-COUNT-3: error: fused add does not name a pointer at a 64-bit add of an unshifted immediate
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   add x0, x8, #8, lsl #12
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   add w0, w8, #8
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   sub x0, x8, #8
   ldr x8, [x8, :fused_lo12:__imp_w]
 // A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused add reads X8, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   add x0, x8, #8
   ldr x8, [x8, :fused_lo12:__imp_v]
   mov x9, x8
 // A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused add reads X9, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   add x0, x9, #8
 // A64-ERR-COUNT-4: error: fused access does not name a pointer at a load or store with an offset that is a number
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, x1]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, #4]!
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   str x8, [x8]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, :lo12:v]
 // A64-ERR-COUNT-2: error: fused test does not name a pointer at a cbz or cbnz of a 64-bit register
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v

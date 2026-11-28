@@ -111,12 +111,12 @@ static constexpr SiteForm siteForms[] = {
   {IMAGE_REL_LLVM_MEM_CALL,        1, 2, 4, 0xffff,     0x15ff,     0},
   {IMAGE_REL_LLVM_MEM_JUMP,        1, 2, 4, 0xffff,     0x25ff,     0},
   {IMAGE_REL_LLVM_MEM_JUMP_TAIL,   1, 2, 4, 0xffff,     0x25ff,     JumpOverJcc},
-  {IMAGE_REL_LLVM_FUSED_TEST,      1, 3, 5, 0xffffff,   0x3d8348,   0},
+  {IMAGE_REL_LLVM_FUSED_COMPARE,   1, 3, 5, 0xffffff,   0x3d8348,   0},
   {IMAGE_REL_LLVM_BRANCH_TAIL,     1, 1, 4, 0xff,       0xe9,       ~0u},
   // A jump of either form, and the instructions a decoder reads.
   {IMAGE_REL_LLVM_JUMP8,           1, 1, 1, 0, 0, 0},
   {IMAGE_REL_LLVM_FUSED_ADD,       1, 0, 0, 0, 0, 0},
-  {IMAGE_REL_LLVM_FUSED_TEST_REG,  1, 0, 3, 0, 0, 0},
+  {IMAGE_REL_LLVM_FUSED_TEST,      1, 0, 3, 0, 0, 0},
   {IMAGE_REL_LLVM_FUSED_ACCESS,    1, 0, 4, 0, 0, 0},
   {IMAGE_REL_LLVM_FUSED_INDEX,     1, 0, 4, 0, 0, 0},
   // blr, br, b, cbz or cbnz, add xd, xn, #imm.
@@ -125,7 +125,7 @@ static constexpr SiteForm siteForms[] = {
   {IMAGE_REL_LLVM_FUSED_JUMP_TAIL, 0, 0, 4, 0xfffffc1f, 0xd61f0000, 0},
   {IMAGE_REL_LLVM_BRANCH_TAIL,     0, 0, 4, 0xfc000000, 0x14000000, 0},
   {IMAGE_REL_LLVM_FUSED_TEST,      0, 0, 4, 0xfe000000, 0xb4000000, 0},
-  {IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, 0, 0, 4, 0xffc00000, 0x91000000, 0},
+  {IMAGE_REL_LLVM_FUSED_ADD,       0, 0, 4, 0xffc00000, 0x91000000, 0},
 };
 // clang-format on
 
@@ -216,11 +216,9 @@ static void reportSite(const SectionChunk &sc, const coff_relocation &rel,
       << problem;
 }
 
-// Whether an x86-64 site is read through the decoder.
+// Whether an x86-64 site is read through the decoder: a marker's.
 static bool decodes(const SectionChunk &sc, uint16_t t) {
-  return isX64(sc) &&
-         (t == IMAGE_REL_LLVM_FUSED_TEST_REG || t == IMAGE_REL_LLVM_FUSED_ADD ||
-          t == IMAGE_REL_LLVM_FUSED_ACCESS || t == IMAGE_REL_LLVM_FUSED_INDEX);
+  return isX64(sc) && getUse(sc, t) != FusedUse::None;
 }
 
 // Whether the prefix bytes that a counted x86-64 type t states end at o, the
@@ -265,7 +263,7 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
   if (t >> 15 && !getRelocRow(sc.getMachine(), t))
     return false;
   uint16_t form = getCountedForm(t);
-  if (x64 && hasLLVMRelocFlag(t, RelocFlag::Counted) &&
+  if (x64 && hasRelocFlag(AMD64, t, RelocFlag::Counted) &&
       !hasPrefixes(c, o - 2, t, stays))
     return false;
   if (const SiteForm *f = getSiteForm(x64, form);
@@ -358,9 +356,11 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
     return modRm == 0xe9 || (o > 1 && op == 0x0f && (modRm & 0xf0) == 0x80);
   case IMAGE_REL_LLVM_JUMP8:
     return !b.empty() && (modRm == 0xeb || (modRm & 0xf0) == 0x70);
-  case IMAGE_REL_LLVM_FUSED_TEST:
-    return !x64 || (b.size() >= 5 && !b[4]);
-  case IMAGE_REL_LLVM_FUSED_TEST_REG: {
+  case IMAGE_REL_LLVM_FUSED_COMPARE:
+    return b.size() >= 5 && !b[4];
+  case IMAGE_REL_LLVM_FUSED_TEST: {
+    if (!x64)
+      return true;
     FusedInsn insn;
     stays = dec->decodeFused(b, insn) && insn.use == FusedUse::Test;
     return stays && insn.size == 3;
@@ -370,8 +370,7 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
   // TLS index's address as an access, on ARM64 ldr or ldrsw, an offset added
   // unscaled to another register.
   case IMAGE_REL_LLVM_FUSED_ACCESS:
-  case IMAGE_REL_LLVM_FUSED_INDEX:
-  case IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL: {
+  case IMAGE_REL_LLVM_FUSED_INDEX: {
     bool index = t == IMAGE_REL_LLVM_FUSED_INDEX;
     size_t i = &rel - sc.getRelocs().data();
     std::optional<uint64_t> fact = sc.file->getSiteFact(&sc, i, SiteFactIndex);
@@ -397,8 +396,7 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
   }
   // lea a(r), r of the stated length and constant, after a load into r;
   // ARM64 add xd, xn, #imm.
-  case IMAGE_REL_LLVM_FUSED_ADD:
-  case IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL: {
+  case IMAGE_REL_LLVM_FUSED_ADD: {
     if (!x64)
       return true;
     const coff_relocation *load = &rel - 1;
@@ -1238,7 +1236,7 @@ static std::optional<bool> getTestOutcome(const SectionChunk &sc, size_t i) {
   const coff_relocation &rel = rels[i];
   bool x64 = isX64(sc);
   if (rel.Type != IMAGE_REL_LLVM_FUSED_TEST &&
-      (!x64 || rel.Type != IMAGE_REL_LLVM_FUSED_TEST_REG))
+      (!x64 || rel.Type != IMAGE_REL_LLVM_FUSED_COMPARE))
     return std::nullopt;
   auto *li = dyn_cast_or_null<DefinedLocalImport>(sc.getRelocTarget(rel));
   if (!li || !bindsFusedSites(sc) || !checkSite(sc, rel))
@@ -1750,8 +1748,7 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
           continue;
         out.reserve(e);
         for (size_t j = 0; j != i; ++j)
-          out.push_back({rels[j].VirtualAddress, rels[j].Type, R_TYPE, false,
-                         sc.getRelocTarget(rels[j])});
+          out.push_back(getStated(sc, rels[j]));
       }
       out.push_back({rel.VirtualAddress, rel.Type, expr, false, sym});
       if (branch)
@@ -1759,9 +1756,7 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
     }
   }
   auto reset = [&](Part &p, size_t j, Symbol *sym = nullptr) {
-    const coff_relocation &rel = p.sc.getRelocs()[j];
-    p.out[j] = {rel.VirtualAddress, rel.Type, R_TYPE, false,
-                sym ? sym : p.sc.getRelocTarget(rel)};
+    p.out[j] = getStated(p.sc, p.sc.getRelocs()[j], R_TYPE, sym);
   };
 
   // An owned-model record chain relaxes whole or not at all: where a site of
@@ -1861,7 +1856,8 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
     ArrayRef<coff_relocation> rels = p.sc.getRelocs();
     for (size_t i = 0, e = rels.size(); i != e && !paged.empty(); ++i) {
       uint32_t index = rels[i].SymbolTableIndex;
-      if (relocationNamesNoSymbol(rels[i].Type) || !paged.contains(index) ||
+      if (relocationNamesNoSymbol(ARM64, rels[i].Type) ||
+          !paged.contains(index) ||
           (loaded.contains(index) && !kept.contains(index) &&
            (getUse(p.sc, rels[i].Type) != FusedUse::None ||
             (rels[i].Type == IMAGE_REL_LLVM_FUSED_READ && i &&
@@ -1877,7 +1873,7 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
           if (q.out[j].expr == R_PAGEOFF &&
               q.sc.getRelocs()[j].SymbolTableIndex == index)
             !loaded.contains(index) &&
-                    q.out[j].type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL
+                    q.out[j].type == IMAGE_REL_LLVM_FUSED_ACCESS
                 ? void(q.out[j].expr = R_LITERAL_ACCESS)
                 : reset(q, j);
     }
@@ -2022,13 +2018,23 @@ static void addWords(std::vector<ImportSlot> &from,
                    });
 }
 
-Relocation &lld::coff::getScannedAt(SectionChunk &sc, uint32_t o) {
+Relocation lld::coff::getStated(const SectionChunk &sc,
+                                const coff_relocation &rel, RelExpr expr,
+                                Symbol *sym) {
+  return {rel.VirtualAddress, rel.Type, expr, false,
+          sym ? sym : sc.getRelocTarget(rel)};
+}
+
+ScannedSection &lld::coff::getScanned(SectionChunk &sc) {
   auto [it, made] = sc.file->relocations.try_emplace(&sc);
   if (made)
     for (const coff_relocation &rel : sc.getRelocs())
-      it->second.relocs.push_back({rel.VirtualAddress, rel.Type, R_TYPE, false,
-                                   sc.getRelocTarget(rel)});
-  return *llvm::find_if(it->second.relocs,
+      it->second.relocs.push_back(getStated(sc, rel));
+  return it->second;
+}
+
+Relocation &lld::coff::getScannedAt(SectionChunk &sc, uint32_t o) {
+  return *llvm::find_if(getScanned(sc).relocs,
                         [&](const Relocation &r) { return r.offset == o; });
 }
 
@@ -2345,12 +2351,7 @@ static void applyBranchToBranch(COFFLinkerContext &ctx) {
         if (to == from || (FunctionOverride::get(to) &&
                            !isFunctionOverrideSite(*sc, rels[i], expr)))
           continue;
-        if (!s) {
-          s = &file->relocations[sc];
-          for (const coff_relocation &rel : rels)
-            s->relocs.push_back({rel.VirtualAddress, rel.Type, R_TYPE, false,
-                                 sc->getRelocTarget(rel)});
-        }
+        s = &getScanned(*sc);
         s->relocs[i].sym = to;
         if (!isX64(*sc))
           ctx.retargets[&s->relocs[i]] = from;

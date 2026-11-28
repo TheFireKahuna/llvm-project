@@ -204,7 +204,8 @@ bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
       if (r1.Type != r2.Type || r1.VirtualAddress != r2.VirtualAddress ||
           (r1.Type == COFF::IMAGE_REL_LLVM_ALIGN &&
            r1.SymbolTableIndex != r2.SymbolTableIndex) ||
-          (COFF::hasLLVMRelocFlag(r1.Type, COFF::RelocFlag::Fused) &&
+          (COFF::hasRelocFlag(a->getMachine(), r1.Type,
+                               COFF::RelocFlag::Fused) &&
            a->file->fusedChecked != b->file->fusedChecked))
         return false;
     return eqSym(a->getRelocTarget(r1), b->getRelocTarget(r2));

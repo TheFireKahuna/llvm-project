@@ -151,9 +151,9 @@
 # BAD-NEXT: error: bad.obj: .text+0x1d: IMAGE_REL_LLVM_FUSED_ADD
 # BAD-NEXT: error: bad.obj: .text+0x2f: IMAGE_REL_LLVM_FUSED_ADD
 # BAD-NEXT: error: bad.obj: .text+0x3a: IMAGE_REL_LLVM_FUSED_ACCESS
-# BAD-NEXT: error: bad.obj: .text+0x44: IMAGE_REL_LLVM_FUSED_TEST_REG
-# BAD-NEXT: error: bad.obj: .text+0x50: IMAGE_REL_LLVM_FUSED_TEST_REG
-# BAD-NEXT: error: bad.obj: .text+0x58: IMAGE_REL_LLVM_FUSED_TEST
+# BAD-NEXT: error: bad.obj: .text+0x44: IMAGE_REL_LLVM_FUSED_TEST
+# BAD-NEXT: error: bad.obj: .text+0x50: IMAGE_REL_LLVM_FUSED_TEST
+# BAD-NEXT: error: bad.obj: .text+0x58: IMAGE_REL_LLVM_FUSED_COMPARE
 
 # RUN: %{mc} -triple=aarch64-windows-itanium a64.s -o a64.obj
 # RUN: %{mc} -triple=aarch64-windows-itanium defs.s -o defs-a64.obj
@@ -249,8 +249,8 @@
 # RUN: not %{link} -out:bad-a64.exe bad-a64.obj defs-a64.obj 2>&1 | \
 # RUN:   FileCheck --check-prefix=BAD-A64 --implicit-check-not=error: %s
 
-# BAD-A64:      error: bad-a64.obj: .text+0x8: IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL
-# BAD-A64-NEXT: error: bad-a64.obj: .text+0xc: IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL
+# BAD-A64:      error: bad-a64.obj: .text+0x8: IMAGE_REL_LLVM_FUSED_ADD
+# BAD-A64-NEXT: error: bad-a64.obj: .text+0xc: IMAGE_REL_LLVM_FUSED_ACCESS
 # BAD-A64-NEXT: error: bad-a64.obj: .text+0x10: IMAGE_REL_LLVM_FUSED_TEST
 
 #--- x64.s
@@ -284,7 +284,7 @@ main:
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
   leaq 8(%rcx), %rcx
   movq __imp_u(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_u
   testq %rax, %rax
   je 1f
   movl (%rax), %ecx
@@ -305,7 +305,7 @@ same:
   movq __imp_w(%rip), %rcx
   testq %rcx, %rcx
   movq __imp_u@FUSED(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_u
   testq %rax, %rax
   je 1f
   nop
@@ -332,7 +332,7 @@ long:
   .globl test
 test:
   movq __imp_v@FUSED(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rax, %rax
   je 1f
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
@@ -341,7 +341,7 @@ test:
   cmpq $0, __imp_v@FUSED(%rip)
   jne main
   movq __imp_w@FUSED(%rip), %rdx
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_w
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_w
   testq %rdx, %rdx
   je 2f
   movq __imp_w@LOAD_CALL(%rip), %rdx
@@ -439,12 +439,12 @@ main:
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   movl 4(%rax), %ecx
   movq __imp_v@FUSED(%rip), %rdx
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rdx, %rdx
   je 1f
 1:
   movq __imp_v@FUSED(%rip), %rcx
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST_REG, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rcx, %rcx
   je 1f
 1:
@@ -462,7 +462,7 @@ main:
 main:
   adrp x8, __imp_v
   ldr x8, [x8, :fused_lo12:__imp_v]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w9, [x8]
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   cbz x8, 1f
@@ -473,18 +473,18 @@ main:
   blr x10
   adrp x8, __imp_u
   ldr x8, [x8, :fused_lo12:__imp_u]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_u
   add x0, x8, #4
   ret
 
   fn access, .text$a
   adrp x8, __imp_q
   ldr x8, [x8, :fused_lo12:__imp_q]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_q
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_q
   ldr w9, [x8]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_q
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_q
   str x9, [x8, #8]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_q
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_q
   ldp x1, x2, [x8, #16]
   ret
 
@@ -492,7 +492,7 @@ main:
   fn misaligned, .text$m
   adrp x8, __imp_v
   ldr x8, [x8, :fused_lo12:__imp_v]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   str x9, [x8]
   ret
 
@@ -500,7 +500,7 @@ main:
   fn own, .text$w
   adrp x8, __imp_e
   ldr x8, [x8, :fused_lo12:__imp_e]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_e
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_e
   str w0, [x8, #4]
   ret
 
@@ -508,7 +508,7 @@ main:
   fn reach, .text$f
   adrp x8, __imp_far
   ldr x8, [x8, :fused_lo12:__imp_far]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_far
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_far
   add x0, x8, #8
   ret
 
@@ -516,7 +516,7 @@ main:
   fn pair, .text$p
   adrp x8, __imp_e
   ldr x8, [x8, :fused_lo12:__imp_e]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_e
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_e
   ldp w1, w2, [x8]
   ret
 
@@ -524,15 +524,15 @@ main:
   fn misfit, .text$e
   adrp x8, __imp_e
   ldr x8, [x8, :fused_lo12:__imp_e]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_e
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_e
   add x0, x8, #8
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_e
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_e
   add x1, x8, #0
   ret
 
 ## No load of the pointer is in the add's section.
   fn noread, .text$n
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_u
   add x0, x8, #4
   ret
 
@@ -542,7 +542,7 @@ main:
   ldr x8, [x8, :lo12:__imp_u]
   adrp x8, __imp_u
   ldr x8, [x8, :fused_lo12:__imp_u]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_u
   add x0, x8, #4
   ret
 
@@ -550,7 +550,7 @@ main:
   fn same, .text$s
   adrp x8, __imp_u
   ldr x8, [x8, :fused_lo12:__imp_u]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_u
   add x0, x8, #4
   adrp x9, __imp_v
   ldr x9, [x9, :fused_lo12:__imp_v]
@@ -579,9 +579,9 @@ main:
 main:
   adrp x8, __imp_u
   ldr x8, [x8, :fused_lo12:__imp_u]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_u
   add x0, x8, #4
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_u
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_u
   ldr w9, [x8]
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_u
   cbz x8, .

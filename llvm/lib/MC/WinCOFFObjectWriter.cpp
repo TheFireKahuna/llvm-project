@@ -964,7 +964,7 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   // no symbol holds a number in its index.
   bool IsLiteral = mc::isRelocRelocation(Fixup.getKind());
   uint16_t Literal = getCOFFRelocType(Fixup.getKind());
-  if (IsLiteral && COFF::relocationNamesNoSymbol(Literal)) {
+  if (IsLiteral && COFF::relocationNamesNoSymbol(Header.Machine, Literal)) {
     COFFRelocation Reloc;
     Reloc.Data.VirtualAddress = Asm->getFragmentOffset(F) + Fixup.getOffset();
     Reloc.Data.SymbolTableIndex = Target.getConstant();

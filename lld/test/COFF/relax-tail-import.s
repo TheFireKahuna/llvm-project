@@ -84,7 +84,7 @@
 # RUN:   -debugtype:cv,fixup -pdb:fixup.pdb
 # RUN: llvm-pdbutil dump -fixups fixup.pdb | FileCheck --check-prefix=FIXUP %s
 
-# FIXUP: 804B | 0000  | 00001000 | 0000100C
+# FIXUP: 803C | 0000  | 00001000 | 0000100C
 
 #--- fn.inc
 .macro fn name, sect

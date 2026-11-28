@@ -93,7 +93,7 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       if (FixupKind == X86::reloc_riprel_4byte_movq_load_rex2)
         return COFF::IMAGE_REL_LLVM_FUSED_READ_P1;
       if (FixupKind == X86::reloc_riprel_4byte_test)
-        return COFF::IMAGE_REL_LLVM_FUSED_TEST;
+        return COFF::IMAGE_REL_LLVM_FUSED_COMPARE;
       Ctx.reportError(Fixup.getLoc(),
                       "@FUSED is on neither a 64-bit mov of a pointer nor "
                       "its 64-bit compare with zero");

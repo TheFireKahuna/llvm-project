@@ -4318,7 +4318,7 @@ void Writer::createFixups() {
       uint32_t site = 0;
       bool absolute = false;
       for (const coff_relocation &rel : rels) {
-        if (relocationNamesNoSymbol(rel.Type) ||
+        if (relocationNamesNoSymbol(sc->getMachine(), rel.Type) ||
             isDeleted(ss, &rel - rels.begin()))
           continue;
         // A site is recorded where relaxation left it, under the type of

@@ -490,7 +490,8 @@ static const char *const FusedKinds[] = {"",    "",       "call",  "jump",
 void MCWinCOFFStreamer::reportMisplacedFusedSite() {
   getContext().reportError(FusedSite.Loc,
                            Twine("fused ") + FusedKinds[size_t(FusedSite.Use)] +
-                               (COFF::relocationNamesNoSymbol(FusedSite.Type)
+                               (COFF::relocationNamesNoSymbol(getMachine(getContext()),
+                                                              FusedSite.Type)
                                     ? " is not at a "
                                     : " does not name a pointer at a ") +
                                FusedForms[size_t(FusedSite.Use)]);
@@ -528,7 +529,8 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
   // The type of a fused jump is that of its site, which records it, as it
   // does a marker whose index it gives.
   if (Use != COFF::FusedUse::Jump &&
-      (Use == COFF::FusedUse::None || !COFF::relocationNamesNoSymbol(Type)))
+      (Use == COFF::FusedUse::None ||
+       !COFF::relocationNamesNoSymbol(Machine, Type)))
     MCObjectStreamer::emitRelocDirective(Offset, Name, Expr, Loc);
   if (COFF::relocationMovesCode(Type))
     MovingSections.insert(getCurrentSectionOnly());
@@ -682,7 +684,9 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
     const char *Kind = FusedKinds[size_t(FusedSite.Use)];
     MCValue Site;
     bool Here =
-        (FusedSite.Pointer || COFF::relocationNamesNoSymbol(FusedSite.Type)) &&
+        (FusedSite.Pointer ||
+         COFF::relocationNamesNoSymbol(getMachine(getContext()),
+                                       FusedSite.Type)) &&
         IsHere(*FusedSite.Offset) &&
         FusedSite.Offset->evaluateAsRelocatable(Site, nullptr);
     if (Here && !Site.getConstant())

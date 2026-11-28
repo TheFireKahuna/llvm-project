@@ -247,7 +247,7 @@ sections:
       - { VirtualAddress: 267, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_READ_P1 }
       - { VirtualAddress: 275, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_ACCESS }
       - { VirtualAddress: 283, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_INDEX }
-      - { VirtualAddress: 291, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_TEST }
+      - { VirtualAddress: 291, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_COMPARE }
       - { VirtualAddress: 299, SymbolName: fn, Type: IMAGE_REL_LLVM_TPOFF32 }
       - { VirtualAddress: 307, SymbolName: fn, Type: IMAGE_REL_AMD64_SSPAN32 }
       - { VirtualAddress: 307, SymbolName: main, Type: IMAGE_REL_AMD64_PAIR }
@@ -325,8 +325,8 @@ sections:
       - { VirtualAddress: 160, SymbolName: fn, Type: IMAGE_REL_LLVM_MOVW_UABS_G0_NC }
       - { VirtualAddress: 168, SymbolName: fn, Type: IMAGE_REL_LLVM_MOVW_UABS_G1 }
       - { VirtualAddress: 176, SymbolName: fn, Type: IMAGE_REL_LLVM_LOGIMM }
-      - { VirtualAddress: 184, SymbolName: fn, Type: IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL }
-      - { VirtualAddress: 192, SymbolName: fn, Type: IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL }
+      - { VirtualAddress: 184, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_ACCESS }
+      - { VirtualAddress: 192, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_ADD }
       - { VirtualAddress: 200, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_CALL }
       - { VirtualAddress: 208, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_JUMP }
       - { VirtualAddress: 216, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_JUMP_TAIL }

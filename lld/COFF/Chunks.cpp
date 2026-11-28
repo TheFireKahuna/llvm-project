@@ -213,10 +213,7 @@ void SectionChunk::writeTo(uint8_t *buf) const {
 }
 
 bool SectionChunk::isPair(uint16_t type) const {
-  if (!COFF::mayHaveRelocFlag(type, COFF::RelocFlag::Pair))
-    return false;
-  const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), type);
-  return row && row->has(COFF::RelocFlag::Pair);
+  return COFF::hasRelocFlag(getMachine(), type, COFF::RelocFlag::Pair);
 }
 
 // Returns the PAIR naming the second operand B of rel, whose value is then
@@ -240,8 +237,8 @@ Symbol *SectionChunk::getTarget(size_t i, const ScannedSection *s) const {
 }
 
 Symbol *SectionChunk::getRelocTarget(const coff_relocation &rel) const {
-  if (relocationNamesNoSymbol(rel.Type) ||
-      (isPair(rel.Type) && !file->forkObject))
+  if (relocationNamesNoSymbol(getMachine(), rel.Type) ||
+      (!file->forkObject && isPair(rel.Type)))
     return nullptr;
   return file->getSymbol(rel.SymbolTableIndex);
 }
@@ -272,7 +269,7 @@ void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
   // for Windows Itanium or NT-POSIX may hold.
   COFFLinkerContext &ctx = file->symtab.ctx;
   const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
-  if (relocationNamesNoSymbol(rel.Type)) {
+  if (relocationNamesNoSymbol(getMachine(), rel.Type)) {
     if (rel.Type == IMAGE_REL_LLVM_TLS_BASE && !file->forkObject)
       Err(ctx) << file << ": IMAGE_REL_LLVM_TLS_BASE relocation in "
                << getSectionName()

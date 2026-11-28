@@ -61,7 +61,7 @@ body:             |
 # an access as one in the access's section does.
 # CHECK-LABEL: split:
 # CHECK:         ldr x8, [x8, :fused_lo12:__imp_v]
-# CHECK:         .reloc {{.*}}, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+# CHECK:         .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
 # CHECK-NEXT:    ldr w0, [x8]
 # CHECK-LABEL: split.cold:
 # CHECK:         ldr x8, [x8, :fused_lo12:__imp_v]
@@ -92,7 +92,7 @@ body:             |
 # CHECK:         ldr x8, [x8, :fused_lo12:__imp_v]
 # CHECK-NEXT:    mov x9, x8
 # CHECK-NEXT:  [[SITE:.Ltmp[0-9]+]]:
-# CHECK-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_v
+# CHECK-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
 # CHECK-NEXT:    ldp w0, w1, [x9, #8]
 ---
 name:            copied

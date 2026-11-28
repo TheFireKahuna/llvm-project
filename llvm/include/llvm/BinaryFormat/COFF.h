@@ -572,10 +572,6 @@ LLVM_ABI extern const RelocRows<64> AMD64NativeRows, ARM64NativeRows,
 LLVM_ABI extern const RelocRows<128> AMD64LLVMRows, ARM64LLVMRows;
 /// REL32_INSN's row; its K is the type's low four bits.
 LLVM_ABI extern const RelocRow Rel32InsnRow;
-/// For each native type number, and each LLVM type's low seven bits, the flags
-/// its rows have on any machine.
-LLVM_ABI extern const std::array<uint16_t, 64> AnyNativeFlags;
-LLVM_ABI extern const std::array<uint16_t, 128> AnyLLVMFlags;
 
 inline const RelocRow *getNativeRows(uint16_t Machine) {
   switch (Machine) {
@@ -616,25 +612,19 @@ inline const RelocRow *getRelocRow(uint16_t Machine, uint16_t Type) {
 LLVM_ABI void forEachRelocRow(uint16_t Machine,
                               function_ref<void(const RelocRow &)> F);
 
-/// Returns false where no machine's row of \p Type has \p Flag, which a
-/// test of one machine's row may then skip.
-inline bool mayHaveRelocFlag(uint16_t Type, uint16_t Flag);
-
-/// Returns true if the LLVM relocation type \p Type has \p Flag on a machine
-/// that has it.
-inline bool hasLLVMRelocFlag(uint16_t Type, uint16_t Flag) {
-  return (Type & 0xff80) == 0x8000 && detail::AnyLLVMFlags[Type & 0x7f] & Flag;
+/// Returns true if \p Machine has the relocation type \p Type and its row
+/// has \p Flag.
+inline bool hasRelocFlag(uint16_t Machine, uint16_t Type, uint16_t Flag) {
+  const RelocRow *R = getRelocRow(Machine, Type);
+  return R && R->has(Flag);
 }
 
-/// Returns the first number of the counted type \p Type is one of, the form
-/// with the fewest prefix bytes, or \p Type itself.
+/// Returns the first number of the AMD64 counted type \p Type is one of, the
+/// form with the fewest prefix bytes, or \p Type itself.
 inline uint16_t getCountedForm(uint16_t Type) {
-  return hasLLVMRelocFlag(Type, RelocFlag::Counted) ? Type & ~3 : Type;
-}
-
-inline bool mayHaveRelocFlag(uint16_t Type, uint16_t Flag) {
-  return Type < 64 ? detail::AnyNativeFlags[Type] & Flag
-                   : hasLLVMRelocFlag(Type, Flag);
+  return hasRelocFlag(IMAGE_FILE_MACHINE_AMD64, Type, RelocFlag::Counted)
+             ? Type & ~3
+             : Type;
 }
 
 /// Returns the name of the LLVM relocation type \p Type where \p Machine has
@@ -646,12 +636,13 @@ LLVM_ABI StringRef getLLVMRelocName(uint16_t Machine, uint16_t Type);
 LLVM_ABI uint16_t getLLVMRelocType(uint16_t Machine, StringRef Name);
 
 /// Returns true for a relocation type whose SymbolTableIndex names no symbol
-/// and must not be resolved: ABSOLUTE, type 0 on every machine, ALIGN, whose
-/// index is its parameters, TLS_BASE, and FUSED_ADD, whose index is the
-/// length of its lea in bits 0 to 3 and above them what the lea adds, with
-/// its sign in the lowest of those bits.
-inline bool relocationNamesNoSymbol(uint16_t Type) {
-  return Type == 0 || hasLLVMRelocFlag(Type, RelocFlag::NoSymbol);
+/// on \p Machine and must not be resolved: ABSOLUTE, type 0 on every machine,
+/// ALIGN, whose index is its parameters, TLS_BASE, and AMD64's FUSED_ADD,
+/// whose index is the length of its lea in bits 0 to 3 and above them what
+/// the lea adds, with its sign in the lowest of those bits.
+inline bool relocationNamesNoSymbol(uint16_t Machine, uint16_t Type) {
+  return Type == 0 ||
+         (Type >> 15 && hasRelocFlag(Machine, Type, RelocFlag::NoSymbol));
 }
 
 /// Returns how the instruction that a relocation of \p Type marks on
@@ -662,12 +653,20 @@ inline FusedUse getFusedMarkerUse(uint16_t Machine, uint16_t Type) {
   return R ? R->Use : FusedUse::None;
 }
 
-/// Returns the first relocation type of \p Machine that marks a fused site
-/// whose instruction reads its register as \p Use, or zero.
-LLVM_ABI uint16_t getFusedMarker(uint16_t Machine, FusedUse Use);
+/// Returns the relocation type that marks a fused site whose instruction
+/// reads its register as \p Use.
+constexpr uint16_t getFusedMarker(FusedUse Use) {
+  return 0x8040 + uint16_t(Use);
+}
+static_assert(getFusedMarker(FusedUse::Call) == IMAGE_REL_LLVM_FUSED_CALL &&
+              getFusedMarker(FusedUse::Jump) == IMAGE_REL_LLVM_FUSED_JUMP &&
+              getFusedMarker(FusedUse::Add) == IMAGE_REL_LLVM_FUSED_ADD &&
+              getFusedMarker(FusedUse::Access) == IMAGE_REL_LLVM_FUSED_ACCESS &&
+              getFusedMarker(FusedUse::Index) == IMAGE_REL_LLVM_FUSED_INDEX &&
+              getFusedMarker(FusedUse::Test) == IMAGE_REL_LLVM_FUSED_TEST);
 
-/// The field of an AMD64 MEM_LOAD, MEM_LOAD_REX2, FUSED_READ or
-/// FUSED_READ_REX2 relocation holds no addend. This bit of it says that the
+/// The field of an AMD64 MEM_LOAD or FUSED_READ relocation, of any count,
+/// holds no addend. This bit of it says that the
 /// flags are dead at the load, so that the linker may write a zero in the
 /// load's place with an instruction that changes them.
 enum : uint32_t { LoadFlagsDead = 0x20 };
@@ -821,7 +820,7 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
                  : (Add || Access) &&
                        (Low >> 10 & 0xfff) << Scale == (Hi >> 10 & 0xfff));
   }
-  if (!AMD64 && Type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL)
+  if (!AMD64 && Type == IMAGE_REL_LLVM_FUSED_ACCESS)
     return isTlsRecordPointerName(Symbol) ||
            (Symbol.consume_front("__imp_") && Symbol == TP::Key);
   const RelocRow *R = getRelocRow(Machine, Type);
@@ -837,7 +836,7 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
 /// of a load whose call through its register becomes a direct call, narrows
 /// the jumps that the spans name and shortens the jump that ends it.
 inline bool relocationMovesCode(uint16_t Type) {
-  return hasLLVMRelocFlag(Type, RelocFlag::Moves);
+  return hasRelocFlag(IMAGE_FILE_MACHINE_AMD64, Type, RelocFlag::Moves);
 }
 
 /// Returns true if the relocations in section \p SectionName may take the

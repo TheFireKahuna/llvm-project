@@ -46,7 +46,7 @@ using namespace lld::coff;
 // The offset in the page an ARM64 site of the type already adds.
 static uint32_t getSiteOffset(uint32_t insn, uint16_t type) {
   return ((insn >> 10) & 0xfff)
-         << (type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL
+         << (type == IMAGE_REL_LLVM_FUSED_ACCESS
                  ? getArm64LdrScale(insn)
                  : 0);
 }
@@ -57,7 +57,7 @@ static uint32_t getSiteOffset(uint32_t insn, uint16_t type) {
 // Returns false where the instruction cannot hold the sum.
 static bool addPageOffset(uint32_t &insn, uint16_t type, uint64_t s, bool own) {
   // A pair's offset has seven bits and a sign, scaled by its registers' size.
-  if (type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL &&
+  if (type == IMAGE_REL_LLVM_FUSED_ACCESS &&
       (insn & 0x3b800000) == 0x29000000) {
     unsigned scale = 2 + (insn & 0x04000000 ? insn >> 30 : insn >> 31);
     int64_t v = SignExtend64<7>(insn >> 15) * (1 << scale) + (s & 0xfff);
@@ -66,7 +66,7 @@ static bool addPageOffset(uint32_t &insn, uint16_t type, uint64_t s, bool own) {
     insn = (insn & ~(0x7f << 15)) | ((v >> scale) & 0x7f) << 15;
     return true;
   }
-  unsigned scale = type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL
+  unsigned scale = type == IMAGE_REL_LLVM_FUSED_ACCESS
                        ? getArm64LdrScale(insn)
                        : 0;
   uint64_t v = (getSiteOffset(insn, type) + (own ? s : s & 0xfff)) &
@@ -417,7 +417,7 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
     if (!isRead(r.type)) {
       x86::writeNop(insn, size);
       if ((r.type != IMAGE_REL_LLVM_FUSED_TEST &&
-           r.type != IMAGE_REL_LLVM_FUSED_TEST_REG) ||
+           r.type != IMAGE_REL_LLVM_FUSED_COMPARE) ||
           getTestJump(sc, i))
         return;
       uint8_t *jump = off + from;
@@ -550,7 +550,7 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
   // offset in that page, or the offset as its immediate.
   uint64_t s = rva();
   uint32_t w = read32le(off), d = w & 31, n = w >> 5 & 31, m = w >> 16 & 31;
-  bool load = r.type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL;
+  bool load = r.type == IMAGE_REL_LLVM_FUSED_ACCESS;
   uint64_t fact = load ? 0 : *file->getSiteFact(&sc, i, SiteFactIndex);
   bool first = fact & SiteFactViaFirst, tpoff = isa<DefinedImportData>(r.sym);
   TlsForm form = tpoff ? TlsForm::Place : getTlsForm(sc);
@@ -590,7 +590,7 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
       write32le(off, 0x90000000 | (w & 31)),
           relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
                         IMAGE_REL_ARM64_PAGEBASE_REL21, s, p);
-    else if (addPageOffset(w, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, s, false))
+    else if (addPageOffset(w, IMAGE_REL_LLVM_FUSED_ACCESS, s, false))
       write32le(off, w);
     else
       reportRange();
@@ -673,7 +673,7 @@ getFoldTarget(const SectionChunk &c, const ScannedSection &s, const Edit &e) {
     const Relocation &site = (&r)[1];
     return {cast<Defined>(site.sym)->getRVA() +
                 getSiteOffset(read32(c, r.offset + 4), site.type),
-            site.type == IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL};
+            site.type == IMAGE_REL_LLVM_FUSED_ADD};
   }
   auto *li = dyn_cast<DefinedLocalImport>(r.sym);
   // A local import pointer's ldr that reaches its target folds to the adr of
@@ -1085,7 +1085,7 @@ struct ReachedSymbols {
         if (auto *sc = dyn_cast<SectionChunk>(chunk);
             sc && !sc->getSectionName().starts_with(".debug"))
           for (const coff_relocation &rel : sc->getRelocs())
-            if (!relocationNamesNoSymbol(rel.Type))
+            if (!relocationNamesNoSymbol(sc->getMachine(), rel.Type))
               addIndex(rel.SymbolTableIndex);
       for (ArrayRef<SectionChunk *> tables :
            {f->getGuardFidChunks(), f->getGuardIATChunks(),
@@ -1238,7 +1238,7 @@ struct EditBuilder {
     }
     aarch64::Ldr l;
     bool fold =
-        relocs[i + 1].type == IMAGE_REL_LLVM_PAGEOFFSET_12A_IF_LOCAL ||
+        relocs[i + 1].type == IMAGE_REL_LLVM_FUSED_ADD ||
         (aarch64::parseLdr(read32le(&contents[o + 4]), l) && l.p2Size > 1 &&
          (l.extendType == aarch64::ZeroExtend ||
           (l.extendType == aarch64::Sign64 && l.p2Size == 2)));
@@ -1775,9 +1775,8 @@ static void keepSize(const SectionChunk &c) {
       if (it == loads.end() || s.relocs[j].expr != R_DEAD ||
           !isRead(rels[j].Type))
         continue;
-      s.relocs[j] = {rels[j].VirtualAddress, rels[j].Type,
-                     it->second ? R_LOCAL_LOAD : R_TYPE, false,
-                     it->second ? it->second : p.getRelocTarget(rels[j])};
+      s.relocs[j] =
+          getStated(p, rels[j], it->second ? R_LOCAL_LOAD : R_TYPE, it->second);
     }
     // Each symbol is where the object has it again, and each loop.
     if (s.aux)
@@ -1795,7 +1794,7 @@ static void settleTlsLoads(const SectionChunk &c, ScannedSection &s) {
   for (size_t i = 0, e = rels.size(); i != e; ++i) {
     Relocation &r = s.relocs[i];
     std::optional<uint64_t> v;
-    if (r.expr != R_TLS || r.type != IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL ||
+    if (r.expr != R_TLS || r.type != IMAGE_REL_LLVM_FUSED_ACCESS ||
         !c.file->getSiteFact(&c, i, SiteFactIndexedRead) ||
         !(v = ctx.tlsOffset(cast<Defined>(r.sym)->getRVA(),
                             ctx.tlsRuntime().empty())))

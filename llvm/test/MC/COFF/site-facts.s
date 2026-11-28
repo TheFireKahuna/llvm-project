@@ -33,9 +33,9 @@
 // X64-NEXT: 0x1F IMAGE_REL_LLVM_FUSED_INDEX __imp_x$tls
 // A64:      0x0 IMAGE_REL_ARM64_PAGEBASE_REL21 __imp_x$tls
 // A64-NEXT: 0x4 IMAGE_REL_LLVM_FUSED_READ __imp_x$tls
-// A64-NEXT: 0x8 IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL __imp_x$tls
+// A64-NEXT: 0x8 IMAGE_REL_LLVM_FUSED_ACCESS __imp_x$tls
 // A64-NEXT: 0xC IMAGE_REL_LLVM_FUSED_INDEX __imp_x$tls
-// A64-NEXT: 0x18 IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL __imp_x$tls
+// A64-NEXT: 0x18 IMAGE_REL_LLVM_FUSED_ACCESS __imp_x$tls
 // A64-NEXT: 0x1C IMAGE_REL_LLVM_FUSED_INDEX __imp_x$tls
 // A64-NEXT: 0x20 IMAGE_REL_LLVM_FUSED_INDEX __imp_x$tls
 
@@ -84,7 +84,7 @@
 .else
   adrp x8, __imp_x$tls
   ldr x8, [x8, :fused_lo12:__imp_x$tls]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_x$tls
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
   .site_fact 9, 0
   ldr x9, [x8]
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
@@ -92,7 +92,7 @@
   ldr w9, [x9]
   ldr x10, [x18, #88]
   ldr x9, [x10, x9, lsl #3]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_x$tls
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
   .site_fact 9, 0
   ldr w8, [x8, #8]
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
@@ -133,7 +133,7 @@
   adrp x8, __imp_x$tls
   ldr x8, [x8, :fused_lo12:__imp_x$tls]
   ldr x9, [x18, #88]
-  .reloc ., IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_x$tls
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
   ldr w8, [x8, #8]
 // A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused index does not name a pointer at a use of the word of a record that its fact states
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls

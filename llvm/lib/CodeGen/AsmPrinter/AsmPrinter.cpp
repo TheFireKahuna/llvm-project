@@ -6061,8 +6061,8 @@ void AsmPrinter::emitDerivedReads(
                            : COFF::IMAGE_FILE_MACHINE_ARM64;
     OutStreamer->emitRelocDirective(
         *MCSymbolRefExpr::create(Dot, OutContext),
-        COFF::getLLVMRelocName(
-            Machine, COFF::getFusedMarker(Machine, COFF::FusedUse::Index)),
+        COFF::getLLVMRelocName(Machine,
+                               COFF::getFusedMarker(COFF::FusedUse::Index)),
         MCSymbolRefExpr::create(GetPointer(*Read.Load), OutContext), SMLoc());
     OutStreamer->emitCOFFSiteFact(COFF::SiteFactIndex, Read.Code);
   }
@@ -6199,7 +6199,7 @@ void AsmPrinter::emitFusedSite(const FusedSite &Site, const MCSymbol *Pointer) {
                          : COFF::IMAGE_FILE_MACHINE_ARM64;
   OutStreamer->emitRelocDirective(
       *MCSymbolRefExpr::create(Dot, OutContext),
-      COFF::getLLVMRelocName(Machine, COFF::getFusedMarker(Machine, Use)),
+      COFF::getLLVMRelocName(Machine, COFF::getFusedMarker(Use)),
       Pointer ? MCSymbolRefExpr::create(Pointer, OutContext) : nullptr,
       SMLoc());
   if (Use == COFF::FusedUse::Index)

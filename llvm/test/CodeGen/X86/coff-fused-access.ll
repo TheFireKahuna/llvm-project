@@ -41,11 +41,11 @@ define void @write(i32 %a, i64 %b) {
 ; A64-LABEL: write:
 ; A64F:          ldr x8, [x8, :fused_lo12:__imp_s]
 ; A64F-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_s
+; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_s
 ; A64P:          ldr x8, [x8, :lo12:__imp_s]
 ; A64-NEXT:      str w0, [x8]
 ; A64F-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_s
+; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_s
 ; A64-NEXT:      str x1, [x8, #8]
   store i32 %a, ptr @s
   %f = getelementptr %struct, ptr @s, i32 0, i32 1
@@ -276,7 +276,7 @@ define i32 @value() {
 ; A64F-NEXT:     .site_fact 7, 0
 ; A64F-NEXT:     ldr x8, [x8, :fused_lo12:__imp_k]
 ; A64F-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_k
+; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_k
 ; A64F-NEXT:     .site_fact 7, 0
 ; A64F-NEXT:     ldr w0, [x8]
   %x = load i32, ptr @k
@@ -335,7 +335,7 @@ define i32 @taken() {
 ; A64F-LABEL: taken:
 ; A64F:          ldr x0, [x0, :lo12:__imp_k]
 ; A64F-NEXT:   [[SITE:.Ltmp[0-9]+]]:
-; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, __imp_k
+; A64F-NEXT:     .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_k
 ; A64F-NEXT:     .site_fact 12, 0
 ; A64F-NEXT:     ldr w19, [x0]
   %x = load i32, ptr @k
