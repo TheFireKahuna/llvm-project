@@ -239,6 +239,23 @@ inline unsigned getRelocFieldSize(RelocField F) {
   return detail::FieldsBits[size_t(F)].Bytes;
 }
 
+/// Returns N where a branch through a field of form \p F reaches a target
+/// whose distance is an N-bit signed integer, or 0 for a form no branch has.
+inline unsigned getBranchReach(RelocField F) {
+  switch (F) {
+  case RelocField::Br26:
+  case RelocField::Br19:
+  case RelocField::Br14:
+  case RelocField::ThumbBr20:
+  case RelocField::ThumbBr24: {
+    const detail::FieldBits &B = detail::FieldsBits[size_t(F)];
+    return detail::getWidth(B) + B.Shift;
+  }
+  default:
+    return 0;
+  }
+}
+
 namespace detail {
 // Returns false where Field does not hold the instructions a field of form F
 // is in: a movw and a movt, each with a Thumb-2 immediate.

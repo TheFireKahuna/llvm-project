@@ -28,6 +28,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Support/ARMWinEH.h"
 #include "llvm/Support/Endian.h"
@@ -280,17 +281,14 @@ private:
   void removeUnusedSections();
   void layoutSections();
   void assignAddresses();
-  bool isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
-                 MachineTypes machine);
   using ThunkMap = DenseMap<std::pair<uint64_t, StringRef>, Defined *>;
   std::pair<Defined *, bool> getThunk(ThunkMap &lastThunks, Defined *target,
                                       StringRef codes, uint64_t p,
-                                      uint16_t type, int margin,
+                                      const COFF::RelocRow &range, int margin,
                                       MachineTypes machine);
   bool createThunks(OutputSection *os, int margin);
-  bool isNarrowMiss(const SectionChunk &sc, bool own, uint64_t p,
-                    uint16_t type);
-  bool verifyRanges(const std::vector<Chunk *> chunks);
+  uint64_t getImageSpan();
+  bool verifyRanges();
   void createECCodeMap();
   void finalizeAddresses();
   void countRVATableEntries();
@@ -533,13 +531,75 @@ void OutputSection::splitECChunks() {
   });
 }
 
-// The type by which relocation i of a section, of the given type, is ranged:
-// a fused call or jump made direct is a branch.
-static uint16_t getRangeType(const ScannedSection *s, size_t i, uint16_t type) {
-  return s && (s->relocs[i].expr == R_LOCAL_CALL ||
-               s->relocs[i].expr == R_LOCAL_JUMP)
-             ? uint16_t(IMAGE_REL_ARM64_BRANCH26)
-             : type;
+// The row of the branch by which relocation i of a section of machine m, of
+// the given type, is ranged, or null where it reaches the whole image: the
+// marker of a fused ARM64 call or jump that the scan made direct is a bl or b.
+static const COFF::RelocRow *getRange(MachineTypes m, const ScannedSection *s,
+                                      size_t i, uint16_t type) {
+  const COFF::RelocRow *row = COFF::getRelocRow(m, type);
+  if (!row)
+    return nullptr;
+  if (row->Use != COFF::FusedUse::None && s && isAnyArm64(m) &&
+      (s->relocs[i].expr == R_LOCAL_CALL || s->relocs[i].expr == R_LOCAL_JUMP))
+    return COFF::getRelocRow(m, IMAGE_REL_ARM64_BRANCH26);
+  return COFF::getBranchReach(row->Field) ? row : nullptr;
+}
+
+// Whether a branch of the given range at p reaches s, with margin bytes to
+// spare on either side.
+static bool reaches(const COFF::RelocRow &range, uint64_t s, uint64_t p,
+                    int margin = 0) {
+  if (range.Expr == COFF::RelocExpr::PCEnd)
+    p += COFF::getRelocFieldSize(range.Field) + range.K;
+  return AbsoluteDifference(s, p) + margin <
+         uint64_t(1) << (COFF::getBranchReach(range.Field) - 1);
+}
+
+// Whether a branch of the given range is a narrow ARM64 one: a conditional
+// branch, a test and branch or a literal load.
+static bool isNarrow(const COFF::RelocRow &range) {
+  return range.Field == COFF::RelocField::Br19 ||
+         range.Field == COFF::RelocField::Br14;
+}
+
+// Calls fn(i, range, target, p) for each relocation i of sc, of the table
+// rels, that a layout may leave out of its target's reach, p being the
+// address the layout gives it. No two addresses of the image, nor an address
+// and the estimate of another, are bound bytes apart, so a branch to the
+// image that reaches that far is left out. So is a narrow branch to its own
+// chunk in resizable code, which keeps its size where the branch misses
+// (fixMisfits), unless the scan took it past jumps, and a branch to absolute
+// zero: the write reports it, or in a fork object makes it go to the next
+// instruction, and no thunk reaches it either.
+template <typename Fn>
+static void forEachBranch(COFFLinkerContext &ctx, const SectionChunk &sc,
+                          ScannedSection *ss, ArrayRef<coff_relocation> rels,
+                          const uint64_t &bound, Fn fn) {
+  MachineTypes m = sc.getMachine();
+  bool arm64 = isAnyArm64(m);
+  bool resized = sc.resizable && ss && ss->aux && ss->aux->resized;
+  bool retargets = ss && !ctx.retargets.empty();
+  for (size_t i = 0, e = rels.size(); i != e; ++i) {
+    const coff_relocation &rel = rels[i];
+    const COFF::RelocRow *range = getRange(m, ss, i, rel.Type);
+    if (!range || isDeleted(ss, i))
+      continue;
+    auto *sym = dyn_cast_or_null<Defined>(ss ? ss->relocs[i].sym
+                                             : sc.getRelocTarget(rel));
+    if (!sym)
+      continue;
+    if (auto *a = dyn_cast<DefinedAbsolute>(sym);
+        a ? arm64 && !a->getVA()
+          : !(bound >> (COFF::getBranchReach(range->Field) - 1)))
+      continue;
+    if (auto *d = dyn_cast<DefinedRegular>(sym);
+        d && sc.resizable && isNarrow(*range) && d->getChunk() == &sc &&
+        !(retargets && ctx.retargets.contains(&ss->relocs[i])))
+      continue;
+    uint32_t off = rel.VirtualAddress;
+    fn(i, *range, sym,
+       sc.getRVA() + (resized ? getOutputOffset(sc, *ss, off) : off));
+  }
 }
 
 // The ARM64 unwind codes in effect at a branch of sc at offset, r its scanned
@@ -555,19 +615,20 @@ static StringRef getBranchCodes(const SectionChunk &sc, uint32_t offset,
   return codes ? saver().save(*codes) : StringRef();
 }
 
-static bool isNarrowBranch(uint16_t type, MachineTypes machine) {
-  return isAnyArm64(machine) &&
-         (type == IMAGE_REL_ARM64_BRANCH19 || type == IMAGE_REL_ARM64_BRANCH14);
-}
-
 // Whether a narrow branch of sc at p that misses its target takes no thunk:
 // one to its own chunk in resizable code, which keeps its size instead
 // (fixMisfits), and one that a thunk after sc would not reach either.
-bool Writer::isNarrowMiss(const SectionChunk &sc, bool own, uint64_t p,
-                          uint16_t type) {
-  return own ? sc.resizable
-             : !isInRange(type, sc.getRVA() + sc.getSize(), p, 0,
-                          sc.getMachine());
+static bool isNarrowMiss(const SectionChunk &sc, bool own, uint64_t p,
+                         const COFF::RelocRow &range) {
+  return own ? sc.resizable : !reaches(range, sc.getRVA() + sc.getSize(), p);
+}
+
+// The end of the image's last section.
+uint64_t Writer::getImageSpan() {
+  uint64_t end = 0;
+  for (OutputSection *sec : ctx.outputSections)
+    end = std::max(end, sec->getRVA() + sec->getVirtualSize());
+  return end;
 }
 
 // Whether c ends in a deleted jump and falls into the chunk after it.
@@ -577,47 +638,22 @@ static bool fallsThrough(const Chunk *c) {
   return s && s->aux && s->aux->fallsThrough;
 }
 
-// Check whether the target address S is in range from a relocation
-// of type relType at address P.
-bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
-                       MachineTypes machine) {
-  if (machine == ARMNT) {
-    int64_t diff = AbsoluteDifference(s, p + 4) + margin;
-    switch (relType) {
-    case IMAGE_REL_ARM_BRANCH20T:
-      return isInt<21>(diff);
-    case IMAGE_REL_ARM_BRANCH24T:
-    case IMAGE_REL_ARM_BLX23T:
-      return isInt<25>(diff);
-    default:
-      return true;
-    }
-  } else if (isAnyArm64(machine)) {
-    int64_t diff = AbsoluteDifference(s, p) + margin;
-    switch (relType) {
-    case IMAGE_REL_ARM64_BRANCH26:
-    case IMAGE_REL_LLVM_BRANCH_TAIL:
-      return isInt<28>(diff);
-    case IMAGE_REL_ARM64_BRANCH19:
-      return isInt<21>(diff);
-    case IMAGE_REL_ARM64_BRANCH14:
-      return isInt<16>(diff);
-    default:
-      return true;
-    }
-  } else {
-    return true;
-  }
+// Sends r, a branch the scan took past jumps, back to the first jump.
+static void untarget(COFFLinkerContext &ctx, Relocation *r) {
+  auto it = ctx.retargets.find(r);
+  r->sym = it->second;
+  ctx.retargets.erase(it);
 }
 
-// Return the last thunk for the given target and unwind codes if it is in
-// range, or create a new one.
+// Return the last thunk for the given target and unwind codes if a branch of
+// the given range at p reaches it, or create a new one.
 std::pair<Defined *, bool> Writer::getThunk(ThunkMap &lastThunks,
                                             Defined *target, StringRef codes,
-                                            uint64_t p, uint16_t type,
+                                            uint64_t p,
+                                            const COFF::RelocRow &range,
                                             int margin, MachineTypes machine) {
   Defined *&lastThunk = lastThunks[{target->getRVA(), codes}];
-  if (lastThunk && isInRange(type, lastThunk->getRVA(), p, margin, machine))
+  if (lastThunk && reaches(range, lastThunk->getRVA(), p, margin))
     return {lastThunk, false};
   Chunk *c;
   switch (getMachineArchType(machine)) {
@@ -637,23 +673,28 @@ std::pair<Defined *, bool> Writer::getThunk(ThunkMap &lastThunks,
   return {d, true};
 }
 
-// This checks all relocations, and for any relocation which isn't in range
-// it adds a thunk after the section chunk that contains the relocation.
-// If the latest thunk for the specific target is in range, that is used
-// instead of creating a new thunk. All range checks are done with the
-// specified margin, to make sure that relocations that originally are in
-// range, but only barely, also get thunks - in case other added thunks makes
-// the target go out of range.
+// This checks all branches, and for any branch which isn't in range it adds a
+// thunk after the section chunk that contains it. If the latest thunk for the
+// specific target is in range, that is used instead of creating a new thunk.
+// All range checks are done with the specified margin, to make sure that
+// branches that originally are in range, but only barely, also get thunks - in
+// case other added thunks makes the target go out of range.
 //
-// After adding thunks, we verify that all relocations are in range (with
-// no extra margin requirements). If this failed, we restart (throwing away
-// the previously created thunks) and retry with a wider margin.
+// After adding thunks, we verify that all branches are in range (with no
+// extra margin requirements). If this failed, we restart (throwing away the
+// previously created thunks) and retry with a wider margin.
 bool Writer::createThunks(OutputSection *os, int margin) {
   bool addressesChanged = false;
   ThunkMap lastThunks;
   DenseMap<std::pair<ObjFile *, Defined *>, uint32_t> thunkSymtabIndices;
   size_t thunksSize = 0;
-  SmallVector<std::tuple<Relocation *, uint64_t, uint16_t, StringRef>, 0> late;
+  SmallVector<std::tuple<Relocation *, uint64_t, const COFF::RelocRow *,
+                         const SectionChunk *, uint32_t>,
+              0>
+      late;
+  // An estimate of P is off by thunksSize at most, and Thumb's P is the
+  // instruction's end.
+  uint64_t span = getImageSpan() + 4 + margin, bound = span;
   // Recheck Chunks.size() each iteration, since we can insert more
   // elements into it.
   for (size_t i = 0; i != os->chunks.size(); ++i) {
@@ -666,107 +707,105 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       }
       continue;
     }
-    MachineTypes machine = sc->getMachine();
-    // No thunk goes between a chunk and the one it falls into.
-    size_t thunkInsertionSpot = i + 1;
-    while (thunkInsertionSpot != os->chunks.size() &&
-           fallsThrough(os->chunks[thunkInsertionSpot - 1]))
-      ++thunkInsertionSpot;
-
-    // Try to get a good enough estimate of where new thunks will be placed.
-    // Offset this by the size of the new thunks added so far, to make the
-    // estimate slightly better.
-    size_t thunkInsertionRVA = sc->getRVA() + sc->getSize() + thunksSize;
+    // The relocations of the object: an unscanned section's current ones may
+    // name the thunks of a pass that was thrown away.
     ObjFile *file = sc->file;
-    std::vector<std::pair<uint32_t, uint32_t>> relocReplacements;
     ArrayRef<coff_relocation> originalRelocs =
         file->getCOFFObj()->getRelocations(sc->header);
+    if (originalRelocs.empty())
+      continue;
+    MachineTypes machine = sc->getMachine();
     ScannedSection *ss = sc->getScanned();
-    for (size_t j = 0, e = originalRelocs.size(); j < e; ++j) {
-      const coff_relocation &rel = originalRelocs[j];
-      // The object's target: an unscanned section's relocations may name the
-      // thunks of a pass that was thrown away.
-      Symbol *relocTarget = ss ? ss->relocs[j].sym : sc->getRelocTarget(rel);
-      if (isDeleted(ss, j))
-        continue;
-      uint16_t type = getRangeType(ss, j, rel.Type);
+    // Where the section's thunks go, once it has one: after it, but not
+    // between a chunk and the one it falls into. The estimate of their RVA is
+    // offset by the size of the thunks added so far.
+    size_t thunkInsertionSpot = 0;
+    size_t thunkInsertionRVA = sc->getRVA() + sc->getSize() + thunksSize;
+    SmallVector<std::pair<uint32_t, uint32_t>, 0> relocReplacements;
+    forEachBranch(
+        ctx, *sc, ss, originalRelocs, bound,
+        [&](size_t j, const COFF::RelocRow &range, Defined *sym, uint64_t p) {
+          // The estimate of the source address P + thunksSize should be pretty
+          // accurate, but we don't know whether the target Symbol address
+          // should be offset by thunksSize or not (or by some of it), giving us
+          // some uncertainty once we have added one thunk.
+          uint64_t s = sym->getRVA();
+          if (reaches(range, s, p) && reaches(range, s, p + thunksSize, margin))
+            return;
 
-      // The estimate of the source address P should be pretty accurate,
-      // but we don't know whether the target Symbol address should be
-      // offset by thunksSize or not (or by some of thunksSize but not all of
-      // it), giving us some uncertainty once we have added one thunk.
-      uint64_t p =
-          sc->getRVA() + sc->getOutputOffset(rel.VirtualAddress) + thunksSize;
+          // No thunk changes the distance to a target in the site's own chunk.
+          // A narrow branch is judged by its distance until a layout leaves it
+          // out of reach.
+          auto *d = dyn_cast<DefinedRegular>(sym);
+          bool own = d && d->getChunk() == sc;
+          bool retargeted = ss && ctx.retargets.contains(&ss->relocs[j]);
+          bool narrow = isNarrow(range);
+          if (narrow && !retargeted && isNarrowMiss(*sc, own, p, range))
+            return;
+          if (own || (narrow && !narrowMisses.contains({sc, uint32_t(j)}))
+                  ? reaches(range, s, p)
+                  : reaches(range, s, p + thunksSize, margin))
+            return;
 
-      Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
-      if (!sym)
-        continue;
+          // A branch the scan took past jumps waits for the pass's thunks.
+          uint32_t offset = originalRelocs[j].VirtualAddress;
+          if (retargeted) {
+            late.push_back(
+                {&ss->relocs[j], p + thunksSize, &range, sc, offset});
+            return;
+          }
+          StringRef codes =
+              thunkUnwind
+                  ? getBranchCodes(*sc, offset, ss ? &ss->relocs[j] : nullptr)
+                  : StringRef();
 
-      // No thunk reaches absolute zero either: the write reports the branch,
-      // or in a fork object makes it go to the next instruction.
-      if (isAnyArm64(machine) && isAbsoluteZero(sym))
-        continue;
-      uint64_t s = sym->getRVA();
+          // If the target isn't in range, hook it up to an existing or new
+          // thunk.
+          auto [thunk, wasNew] = getThunk(
+              lastThunks, sym, codes, p + thunksSize, range, margin, machine);
+          if (wasNew) {
+            if (!thunkInsertionSpot) {
+              thunkInsertionSpot = i + 1;
+              while (thunkInsertionSpot != os->chunks.size() &&
+                     fallsThrough(os->chunks[thunkInsertionSpot - 1]))
+                ++thunkInsertionSpot;
+            }
+            Chunk *thunkChunk = thunk->getChunk();
+            thunkChunk->setRVA(thunkInsertionRVA);
+            os->chunks.insert(os->chunks.begin() + thunkInsertionSpot++,
+                              thunkChunk);
+            thunksSize += thunkChunk->getSize();
+            thunkInsertionRVA += thunkChunk->getSize();
+            bound = span + thunksSize;
+            addressesChanged = true;
+          }
 
-      // No thunk changes the distance to a target in the site's own chunk.
-      // A narrow branch is judged by its distance until a layout leaves it
-      // out of reach.
-      auto *d = dyn_cast<DefinedRegular>(sym);
-      bool own = d && d->getChunk() == sc;
-      bool retargeted = ss && ctx.retargets.contains(&ss->relocs[j]);
-      if (isNarrowBranch(type, machine) && !retargeted &&
-          isNarrowMiss(*sc, own, p - thunksSize, type))
-        continue;
-      if (own || (isNarrowBranch(type, machine) &&
-                  !narrowMisses.contains({sc, uint32_t(j)}))
-              ? isInRange(type, s, p - thunksSize, 0, machine)
-              : isInRange(type, s, p, margin, machine))
-        continue;
+          // A scanned relocation is redirected in place, and back where the
+          // thunks are thrown away.
+          if (ss) {
+            thunkRedirects.emplace_back(&ss->relocs[j], ss->relocs[j].sym);
+            ss->relocs[j].sym = thunk;
+            return;
+          }
 
-      // A branch the scan took past jumps waits for the pass's thunks.
-      StringRef codes = thunkUnwind
-                            ? getBranchCodes(*sc, rel.VirtualAddress,
-                                             ss ? &ss->relocs[j] : nullptr)
-                            : StringRef();
-      if (retargeted) {
-        late.push_back({&ss->relocs[j], p, type, codes});
-        continue;
-      }
+          // To redirect the relocation, add a symbol to the parent object
+          // file's symbol table, and replace the relocation symbol table index
+          // with the new index.
+          auto insertion = thunkSymtabIndices.insert({{file, thunk}, ~0U});
+          uint32_t &thunkSymbolIndex = insertion.first->second;
+          if (insertion.second)
+            thunkSymbolIndex = file->addRangeThunkSymbol(thunk);
+          relocReplacements.emplace_back(j, thunkSymbolIndex);
+        });
 
-      // If the target isn't in range, hook it up to an existing or new thunk.
-      auto [thunk, wasNew] =
-          getThunk(lastThunks, sym, codes, p, type, margin, machine);
-      if (wasNew) {
-        Chunk *thunkChunk = thunk->getChunk();
-        thunkChunk->setRVA(
-            thunkInsertionRVA); // Estimate of where it will be located.
-        os->chunks.insert(os->chunks.begin() + thunkInsertionSpot, thunkChunk);
-        thunkInsertionSpot++;
-        thunksSize += thunkChunk->getSize();
-        thunkInsertionRVA += thunkChunk->getSize();
-        addressesChanged = true;
-      }
-
-      // A scanned relocation is redirected in place, and back where the
-      // thunks are thrown away.
-      if (ss) {
-        thunkRedirects.emplace_back(&ss->relocs[j], ss->relocs[j].sym);
-        ss->relocs[j].sym = thunk;
-        continue;
-      }
-
-      // To redirect the relocation, add a symbol to the parent object file's
-      // symbol table, and replace the relocation symbol table index with the
-      // new index.
-      auto insertion = thunkSymtabIndices.insert({{file, thunk}, ~0U});
-      uint32_t &thunkSymbolIndex = insertion.first->second;
-      if (insertion.second)
-        thunkSymbolIndex = file->addRangeThunkSymbol(thunk);
-      relocReplacements.emplace_back(j, thunkSymbolIndex);
-    }
-
+    // A section this pass redirects nothing of takes the object's
+    // relocations back.
     if (ss)
       continue;
+    if (relocReplacements.empty()) {
+      sc->setRelocs(originalRelocs);
+      continue;
+    }
 
     // Get a writable copy of this section's relocations so they can be
     // modified. If the relocations point into the object file, allocate new
@@ -785,32 +824,28 @@ bool Writer::createThunks(OutputSection *os, int margin) {
 
     // Copy each relocation, but replace the symbol table indices which need
     // thunks.
-    auto nextReplacement = relocReplacements.begin();
-    auto endReplacement = relocReplacements.end();
-    for (size_t i = 0, e = originalRelocs.size(); i != e; ++i) {
-      newRelocs[i] = originalRelocs[i];
-      if (nextReplacement != endReplacement && nextReplacement->first == i) {
-        newRelocs[i].SymbolTableIndex = nextReplacement->second;
-        ++nextReplacement;
-      }
-    }
-
+    llvm::copy(originalRelocs, newRelocs.begin());
+    for (auto [j, index] : relocReplacements)
+      newRelocs[j].SymbolTableIndex = index;
     sc->setRelocs(newRelocs);
   }
   // Then each takes a thunk of its target that it reaches, and otherwise goes
   // back to the first jump, which reaches the target and costs no thunk. A
   // pass that adds no thunk moves nothing.
   int m = thunksSize ? margin : 0;
-  for (auto [r, p, type, codes] : late) {
+  for (auto [r, p, range, sc, offset] : late) {
     auto *to = cast<Defined>(r->sym);
-    Defined *thunk = lastThunks.lookup({to->getRVA(), codes});
-    if (thunk && isInRange(type, thunk->getRVA(), p, m, ctx.config.machine)) {
+    Defined *thunk =
+        lastThunks.empty()
+            ? nullptr
+            : lastThunks.lookup(
+                  {to->getRVA(),
+                   thunkUnwind ? getBranchCodes(*sc, offset, r) : StringRef()});
+    if (thunk && reaches(*range, thunk->getRVA(), p, m)) {
       thunkRedirects.emplace_back(r, to);
       r->sym = thunk;
-    } else if (!isInRange(type, to->getRVA(), p, m, ctx.config.machine)) {
-      auto it = ctx.retargets.find(r);
-      r->sym = it->second;
-      ctx.retargets.erase(it);
+    } else if (!reaches(*range, to->getRVA(), p, m)) {
+      untarget(ctx, r);
     }
   }
   return addressesChanged || !late.empty();
@@ -858,50 +893,61 @@ void Writer::createECCodeMap() {
   cast<DefinedAbsolute>(tableCountSym)->setVA(codeMap.size());
 }
 
-// Verify that all relocations are in range, with no extra margin requirements.
+// Verify that all branches are in range, with no extra margin requirements.
 // Each narrow branch out of reach is noted; one that no thunk after its
 // section reaches is an error, and one to its own chunk in resizable code is
-// its fit check's.
-bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
+// its fit check's. Where no other branch misses, a branch the scan took past
+// jumps that misses its target goes back to the first jump, which moves
+// nothing.
+bool Writer::verifyRanges() {
   bool ok = true;
-  for (Chunk *c : chunks) {
-    SectionChunk *sc = dyn_cast<SectionChunk>(c);
-    if (!sc) {
-      ok &= cast<NonSectionChunk>(c)->verifyRanges();
-      continue;
-    }
-    MachineTypes machine = sc->getMachine();
-
-    ArrayRef<coff_relocation> relocs = sc->getRelocs();
-    ScannedSection *ss = sc->getScanned();
-    for (const coff_relocation &rel : relocs) {
-      uint32_t i = &rel - relocs.begin();
-      Defined *sym = dyn_cast_or_null<Defined>(sc->getTarget(i, ss));
-      if (!sym || isDeleted(ss, i))
+  // Thumb's P is the instruction's end.
+  uint64_t bound = getImageSpan() + 4;
+  SmallVector<std::tuple<Relocation *, const COFF::RelocRow *, uint64_t>, 0>
+      late;
+  for (OutputSection *os : ctx.outputSections) {
+    for (Chunk *c : os->chunks) {
+      SectionChunk *sc = dyn_cast<SectionChunk>(c);
+      if (!sc) {
+        ok &= cast<NonSectionChunk>(c)->verifyRanges();
         continue;
-
-      uint64_t p = sc->getRVA() + sc->getOutputOffset(rel.VirtualAddress);
-      if (isAnyArm64(machine) && isAbsoluteZero(sym))
-        continue;
-      uint16_t type = getRangeType(ss, i, rel.Type);
-      if (isInRange(type, sym->getRVA(), p, 0, machine))
-        continue;
-      if (isNarrowBranch(type, machine) &&
-          !(ss && ctx.retargets.contains(&ss->relocs[i]))) {
-        auto *d = dyn_cast<DefinedRegular>(sym);
-        bool own = d && d->getChunk() == sc;
-        bool first = narrowMisses.insert({sc, i}).second;
-        if (isNarrowMiss(*sc, own, p, type)) {
-          if (first && !own)
-            errAt(*sc, rel.VirtualAddress)
-                << "a branch to " << toString(ctx, *sym)
-                << " is out of range, and so is a range extension thunk "
-                   "after the section";
-          continue;
-        }
       }
-      ok = false;
+      ArrayRef<coff_relocation> relocs = sc->getRelocs();
+      if (relocs.empty())
+        continue;
+      ScannedSection *ss = sc->getScanned();
+      forEachBranch(
+          ctx, *sc, ss, relocs, bound,
+          [&](size_t i, const COFF::RelocRow &range, Defined *sym, uint64_t p) {
+            if (reaches(range, sym->getRVA(), p))
+              return;
+            if (ss && ctx.retargets.contains(&ss->relocs[i])) {
+              late.push_back({&ss->relocs[i], &range, p});
+              return;
+            }
+            if (isNarrow(range)) {
+              auto *d = dyn_cast<DefinedRegular>(sym);
+              bool own = d && d->getChunk() == sc;
+              bool first = narrowMisses.insert({sc, uint32_t(i)}).second;
+              if (isNarrowMiss(*sc, own, p, range)) {
+                if (first && !own)
+                  errAt(*sc, relocs[i].VirtualAddress)
+                      << "a branch to " << toString(ctx, *sym)
+                      << " is out of range, and so is a range extension thunk "
+                         "after the section";
+                return;
+              }
+            }
+            ok = false;
+          });
     }
+  }
+  if (!ok)
+    return false;
+  for (auto [r, range, p] : late) {
+    untarget(ctx, r);
+    if (auto *d = dyn_cast_or_null<Defined>(r->sym))
+      ok &= reaches(*range, d->getRVA(), p);
   }
   return ok;
 }
@@ -999,13 +1045,9 @@ void Writer::finalizeAddresses() {
     // First check whether we need thunks at all, or if the previous pass of
     // adding them turned out ok.
     bool rangesOk = true;
-    size_t numChunks = 0;
     if (thunks) {
       llvm::TimeTraceScope timeScope3("Verify ranges");
-      for (OutputSection *sec : ctx.outputSections) {
-        rangesOk &= verifyRanges(sec->chunks);
-        numChunks += sec->chunks.size();
-      }
+      rangesOk = verifyRanges();
     }
     if (rangesOk) {
       if (fixMisfits(ctx)) {
@@ -1038,9 +1080,13 @@ void Writer::finalizeAddresses() {
           continue;
         }
       }
-      if (pass > 0)
+      if (pass > 0) {
+        size_t numChunks = 0;
+        for (OutputSection *sec : ctx.outputSections)
+          numChunks += sec->chunks.size();
         Log(ctx) << "Added " << (numChunks - origNumChunks) << " thunks with "
                  << "margin " << margin << " in " << pass << " passes";
+      }
       return;
     }
 

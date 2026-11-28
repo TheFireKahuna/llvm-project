@@ -67,9 +67,10 @@
 # RUN: %{dump} | FileCheck --check-prefix=REACH %s
 
 ## The tbz that far leaves out of its reach goes back to the jump it was taken
-## past, with no thunk; the b.eq past the same jump and the tbz to near stay
-## retargeted.
-# REACH-LOG: Added 0 thunks with margin {{.*}} in 1 passes
+## past, with no thunk and no pass that adds them; the b.eq past the same jump
+## and the tbz to near stay retargeted.
+# REACH-LOG: Directives: reach.obj
+# REACH-LOG-NOT: thunks with margin
 # REACH-LABEL: <main>:
 # REACH-NEXT:  tbz w0, #0x0, 0x{{.*}} <jfar>
 # REACH-NEXT:  b.eq 0x{{.*}} <far>
