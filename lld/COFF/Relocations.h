@@ -366,15 +366,8 @@ uint32_t getRelaxedSite(const SectionChunk &sc, size_t i, uint16_t &type,
 // function override's site.
 uint32_t getFunctionOverrideField(const SectionChunk &sc, size_t i);
 
-// The A - B fields of the span types and ARM64 page offsets.
-bool spanFits(uint16_t type, int64_t v, ArrayRef<uint8_t> field, bool &aligned);
-int64_t readSpan(uint16_t type, ArrayRef<uint8_t> field);
-void writeSpan(uint16_t type, uint8_t *off, int64_t v, ArrayRef<uint8_t> field);
 // Writes the fields sc's spans state over resized code.
 void writeSpans(const SectionChunk &sc, uint8_t *buf);
-// The addend in an ARM64 instruction's field at a relocation of type: an adr
-// or adrp's byte offset, or a page offset.
-int64_t getPageOffsetImm(uint32_t insn, uint16_t type);
 } // namespace lld::coff
 
 #endif

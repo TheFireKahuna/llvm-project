@@ -684,8 +684,8 @@ getFoldTarget(const SectionChunk &c, const ScannedSection &s, const Edit &e) {
   // add that loads the word holding the address instead is a load of it.
   bool local = li && r.expr == R_AARCH64_LOCAL && li->getChunk()->isBypassed();
   return {(local ? li->getTarget() : cast<Defined>(r.sym))->getRVA() +
-              getPageOffsetImm(read32(c, r.offset - 4),
-                               IMAGE_REL_ARM64_PAGEBASE_REL21),
+              COFF::readRelocField(COFF::RelocField::Adr21,
+                                   c.getContents().drop_front(r.offset - 4)),
           local || (r.type == IMAGE_REL_ARM64_PAGEOFFSET_12A &&
                     r.expr != R_IMPORT_LOAD)};
 }
@@ -1985,6 +1985,9 @@ static bool writeSpanList(const SectionChunk &sc, const SpanList &l,
                     : kind < SpanData || kind == SpanAddend32
                         ? uint16_t(IMAGE_REL_AMD64_SSPAN32)
                         : SpanTypes[kind - SpanData];
+    // Span lists are AMD64's, whose types they name.
+    COFF::RelocField spanField =
+        COFF::getRelocRow(IMAGE_FILE_MACHINE_AMD64, type)->Field;
     // A field of 32 bits or more holds any distance in a section.
     if (!buf &&
         (type == IMAGE_REL_AMD64_SSPAN32 || type == IMAGE_REL_LLVM_SSPAN64))
@@ -2010,15 +2013,16 @@ static bool writeSpanList(const SectionChunk &sc, const SpanList &l,
       if (before == edits.end() || before->offset != offset ||
           before->index != -1u)
         continue;
-      v = map(offset + 4 + readSpan(type, field)) -
+      v = map(offset + 4 + COFF::readRelocField(spanField, field)) -
           (mapOffset(t, *s, offset, false, before) + 4);
       if (!inside && before->newSize == 2)
         continue;
     } else if (kind < SpanData) {
       int64_t b = offset + (kind == SpanRel8 ? 1 : 3 + kind);
-      v = map(b + readSpan(type, field)) - (mapAt(offset, before) + b - offset);
+      v = map(b + COFF::readRelocField(spanField, field)) -
+          (mapAt(offset, before) + b - offset);
     } else {
-      v = map(operand + readSpan(type, field)) - map(operand);
+      v = map(operand + COFF::readRelocField(spanField, field)) - map(operand);
     }
     if (inside) {
       errAt(sc, offset) << "a span names no point of " << t.getSectionName()
@@ -2031,11 +2035,11 @@ static bool writeSpanList(const SectionChunk &sc, const SpanList &l,
     if (kind == SpanAddend32) {
       if (loc)
         write32le(loc, read32le(loc) + v);
-    } else if (!spanFits(type, v, field, aligned) ||
+    } else if (!COFF::relocFieldFits(spanField, v, field, aligned) ||
                (type == IMAGE_REL_LLVM_SSPAN_EPILOGV2 && zero + 2 == offset)) {
       fits = false;
     } else if (loc) {
-      writeSpan(type, loc, v, field);
+      COFF::writeRelocField(spanField, {loc, field.size()}, v);
     }
     if (!v && type == IMAGE_REL_LLVM_SSPAN_EPILOGV2)
       zero = offset;
@@ -2223,18 +2227,18 @@ static bool fits(const SectionChunk &sc, const coff_relocation &rel) {
     return ss->relocs[i].expr != R_PAGEOFF ||
            addPageOffset(insn, rel.Type, a->getRVA(),
                          ownsPage(ss->relocs.data(), i));
+  const COFF::RelocRow *row = COFF::getRelocRow(sc.getMachine(), rel.Type);
+  bool aligned;
   if (sc.getPair(rel)) {
     Defined *b = getDefined(sc.getTarget(i + 1, ss));
     if (!b)
       return true;
     int64_t v = a->getRVA() - b->getRVA();
-    if (rel.Type == IMAGE_REL_ARM64_PAGEOFFSET_12A ||
-        rel.Type == IMAGE_REL_ARM64_PAGEOFFSET_12L)
-      v += getPageOffsetImm(insn, rel.Type);
-    bool aligned;
+    if (row->Expr != COFF::RelocExpr::Span)
+      v += COFF::readRelocField(row->Field, field);
     // A zero distance ends a version-2 epilogue list, so only the last
     // epilogue may be at the function's end.
-    return spanFits(rel.Type, v, field, aligned) && aligned &&
+    return COFF::relocFieldFits(row->Field, v, field, aligned) && aligned &&
            (v || rel.Type != IMAGE_REL_LLVM_SSPAN_EPILOGV2 ||
             llvm::none_of(sc.getRelocs(), [&](const coff_relocation &r) {
               return r.VirtualAddress == rel.VirtualAddress + 2 &&
@@ -2243,14 +2247,13 @@ static bool fits(const SectionChunk &sc, const coff_relocation &rel) {
   }
   // A branch to absolute zero goes to the next instruction.
   int64_t d = a->getRVA() - p;
-  switch (rel.Type) {
-  case IMAGE_REL_ARM64_BRANCH19:
-    return isAbsoluteZero(a) || isInt<21>(d);
-  case IMAGE_REL_ARM64_BRANCH14:
-    return isAbsoluteZero(a) || isInt<16>(d);
-  default:
-    return isInt<21>(d + getPageOffsetImm(insn, rel.Type));
-  }
+  if (rel.Type == IMAGE_REL_ARM64_BRANCH19 ||
+      rel.Type == IMAGE_REL_ARM64_BRANCH14)
+    return isAbsoluteZero(a) ||
+           COFF::relocFieldFits(row->Field, d, field, aligned);
+  return COFF::relocFieldFits(
+      COFF::RelocField::Adr21,
+      d + COFF::readRelocField(COFF::RelocField::Adr21, field), field, aligned);
 }
 
 // The ARM64 sites of c's function that take an offset in the page of what the

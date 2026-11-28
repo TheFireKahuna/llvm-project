@@ -336,10 +336,13 @@ bool ICF::addUnwindRecord(SectionChunk *c) {
         offset >= contents.size())
       return false;
     int64_t v = int64_t(a->getRVA()) - b->getRVA();
-    if (!spanFits(rels[i].Type, v, contents.drop_front(offset), aligned) ||
+    COFF::RelocField field =
+        COFF::getRelocRow(c->getMachine(), rels[i].Type)->Field;
+    if (!COFF::relocFieldFits(field, v, contents.drop_front(offset), aligned) ||
         !aligned)
       return false;
-    writeSpan(rels[i].Type, &record[offset], v, contents.drop_front(offset));
+    COFF::writeRelocField(field, {&record[offset], contents.size() - offset},
+                          v);
   }
   writeSpans(*c, record.data());
   records[c] = std::move(record);

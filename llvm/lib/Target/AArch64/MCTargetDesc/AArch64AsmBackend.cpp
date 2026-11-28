@@ -475,11 +475,11 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   if (IsResolved && Fixup.isPCRel() && hasCOFFPCRelType(Kind) &&
       !isPCRelFixupResolved(Target.getAddSym(), F))
     IsResolved = false;
-  bool IsWordSpan8 =
-      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN8_W);
-  bool IsWordSpan16 =
-      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN16_W);
-  bool IsWordSpan18 =
+  // A distance in instructions: a compressed jump table's entry, or the low
+  // 18 bits of an unwind record's word.
+  bool IsWordSpan =
+      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN8_W) ||
+      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN16_W) ||
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_SSPAN_WORDS18);
   if (!IsResolved && Target.getSubSym() &&
       TheTriple.isWindowsItaniumOrNTPOSIXEnvironment() &&
@@ -501,28 +501,24 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     Value = Target.getConstant();
     if (IsAdd ? !isUInt<12>(Value) : !isInt<12>(Target.getConstant()))
       getContext().reportError(Fixup.getLoc(), "fixup value out of range");
-  } else if (!Target.isAbsolute() ||
-             (!IsWordSpan8 && !IsWordSpan16 && !IsWordSpan18)) {
+  } else if (!Target.isAbsolute() || !IsWordSpan) {
     // A distance in instructions that the assembler folded has no relocation.
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   }
-  // The entry of a compressed jump table holds its distance in instructions
-  // as assembled, and so do the low 18 bits of an unwind record's word.
-  if (IsWordSpan8 || IsWordSpan16 || IsWordSpan18) {
+  // A distance in instructions that the assembler folded is written as
+  // assembled.
+  if (IsWordSpan) {
+    COFF::RelocField F = COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64,
+                                           getCOFFRelocType(Kind))
+                             ->Field;
+    MutableArrayRef<uint8_t> Field(Data, COFF::getRelocFieldSize(F));
+    bool Aligned;
     if (Target.getAddSym() && !Target.getSubSym())
       getContext().reportError(Fixup.getLoc(),
                                "expected relocatable expression");
-    else if (!isUIntN(IsWordSpan8    ? 10
-                      : IsWordSpan16 ? 18
-                                     : 20,
-                      Value) ||
-             Value & 3)
+    else if (!COFF::relocFieldFits(F, Value, Field, Aligned) || !Aligned)
       getContext().reportError(Fixup.getLoc(), "fixup value out of range");
-    Data[0] = Value >> 2;
-    if (!IsWordSpan8)
-      Data[1] = Value >> 10;
-    if (IsWordSpan18)
-      Data[2] = (Data[2] & 0xfc) | ((Value >> 18) & 3);
+    COFF::writeRelocField(F, Field, Value);
     return;
   }
   // An FT_LEB fragment's contents hold its value already.

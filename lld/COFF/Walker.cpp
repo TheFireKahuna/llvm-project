@@ -512,26 +512,8 @@ struct RawSection {
 
 // The bytes a relocation of the type fills; none for one that is not known.
 unsigned getWidth(uint16_t type) {
-  switch (type) {
-  case IMAGE_REL_AMD64_ADDR64:
-    return 8;
-  case IMAGE_REL_AMD64_ADDR32:
-  case IMAGE_REL_AMD64_ADDR32NB:
-  case IMAGE_REL_AMD64_REL32:
-  case IMAGE_REL_AMD64_REL32_1:
-  case IMAGE_REL_AMD64_REL32_2:
-  case IMAGE_REL_AMD64_REL32_3:
-  case IMAGE_REL_AMD64_REL32_4:
-  case IMAGE_REL_AMD64_REL32_5:
-  case IMAGE_REL_AMD64_SECREL:
-    return 4;
-  case IMAGE_REL_AMD64_SECTION:
-    return 2;
-  case IMAGE_REL_AMD64_SECREL7:
-    return 1;
-  default:
-    return 0;
-  }
+  const COFF::RelocRow *row = COFF::getRelocRow(IMAGE_FILE_MACHINE_AMD64, type);
+  return row ? COFF::getRelocFieldSize(row->Field) : 0;
 }
 
 bool isRel32(uint16_t type) {

@@ -122,138 +122,6 @@ uint32_t getArm64LdrScale(uint32_t insn) {
   return size;
 }
 
-int64_t getPageOffsetImm(uint32_t insn, uint16_t type) {
-  if (type == IMAGE_REL_ARM64_PAGEBASE_REL21 || type == IMAGE_REL_ARM64_REL21)
-    return SignExtend64<21>((insn >> 29 & 3) | (insn >> 3 & 0x1ffffc));
-  uint32_t imm = (insn >> 10) & 0xfff;
-  if (type == IMAGE_REL_ARM64_PAGEOFFSET_12L)
-    return SignExtend64<12>(imm << getArm64LdrScale(insn));
-  return imm;
-}
-
-// The length of the LEB128 field at the start of field, or 0 if it does not
-// end in it.
-static unsigned getLEB128Size(ArrayRef<uint8_t> field) {
-  const uint8_t *last =
-      llvm::find_if(field, [](uint8_t c) { return !(c & 0x80); });
-  return last == field.end() ? 0 : last - field.begin() + 1;
-}
-
-bool spanFits(uint16_t type, int64_t v, ArrayRef<uint8_t> field,
-              bool &aligned) {
-  aligned = true;
-  switch (type) {
-  case IMAGE_REL_LLVM_SSPAN8:
-    return isInt<8>(v);
-  case IMAGE_REL_LLVM_USPAN8:
-    return isUInt<8>(v);
-  case IMAGE_REL_LLVM_SSPAN16:
-    return isInt<16>(v);
-  case IMAGE_REL_LLVM_USPAN16:
-    return isUInt<16>(v);
-  case IMAGE_REL_LLVM_SSPAN32:
-    return isInt<32>(v);
-  case IMAGE_REL_LLVM_USPAN8_W:
-    aligned = !(v & 3);
-    return isUInt<10>(v);
-  case IMAGE_REL_LLVM_USPAN16_W:
-    aligned = !(v & 3);
-    return isUInt<18>(v);
-  case IMAGE_REL_LLVM_SSPAN_WORDS18:
-    aligned = !(v & 3);
-    return isUInt<20>(v);
-  // A LEB128 keeps its assembled length.
-  case IMAGE_REL_LLVM_SSPAN_ULEB: {
-    unsigned size = getLEB128Size(field);
-    return size && v >= 0 && isUIntN(7 * size, v);
-  }
-  case IMAGE_REL_LLVM_SSPAN_SLEB: {
-    unsigned size = getLEB128Size(field);
-    return size && isIntN(7 * size, v);
-  }
-  case IMAGE_REL_LLVM_SSPAN_EPILOGV2:
-    return isUInt<12>(v);
-  // A page offset is a byte offset that stays in the page.
-  case IMAGE_REL_ARM64_PAGEOFFSET_12A:
-    return isUInt<12>(v);
-  case IMAGE_REL_ARM64_PAGEOFFSET_12L:
-    aligned = !(v & ((1 << getArm64LdrScale(read32le(field.data()))) - 1));
-    return isUInt<12>(v);
-  default:
-    return true;
-  }
-}
-
-int64_t readSpan(uint16_t type, ArrayRef<uint8_t> field) {
-  switch (type) {
-  case IMAGE_REL_LLVM_SSPAN8:
-    return int8_t(field[0]);
-  case IMAGE_REL_LLVM_USPAN8:
-    return field[0];
-  case IMAGE_REL_LLVM_SSPAN16:
-    return int16_t(read16le(field.data()));
-  case IMAGE_REL_LLVM_USPAN16:
-    return read16le(field.data());
-  case IMAGE_REL_LLVM_SSPAN64:
-    return read64le(field.data());
-  case IMAGE_REL_LLVM_SSPAN_ULEB:
-    return decodeULEB128(field.data(), nullptr, field.end());
-  case IMAGE_REL_LLVM_SSPAN_SLEB:
-    return decodeSLEB128(field.data(), nullptr, field.end());
-  case IMAGE_REL_LLVM_SSPAN_EPILOGV2:
-    return field[0] | (field[1] >> 4) << 8;
-  default:
-    return int32_t(read32le(field.data()));
-  }
-}
-
-void writeSpan(uint16_t type, uint8_t *off, int64_t v,
-               ArrayRef<uint8_t> field) {
-  uint32_t insn = read32le(off);
-  switch (type) {
-  case IMAGE_REL_AMD64_SSPAN32:
-  case IMAGE_REL_LLVM_SSPAN32:
-    write32le(off, v);
-    return;
-  case IMAGE_REL_LLVM_SSPAN8:
-  case IMAGE_REL_LLVM_USPAN8:
-    *off = v;
-    return;
-  case IMAGE_REL_LLVM_SSPAN16:
-  case IMAGE_REL_LLVM_USPAN16:
-    write16le(off, v);
-    return;
-  // The word-scaled spans count instructions.
-  case IMAGE_REL_LLVM_USPAN8_W:
-    *off = v >> 2;
-    return;
-  case IMAGE_REL_LLVM_USPAN16_W:
-    write16le(off, v >> 2);
-    return;
-  case IMAGE_REL_LLVM_SSPAN_WORDS18:
-    write32le(off, (insn & ~0x3ffff) | v >> 2);
-    return;
-  case IMAGE_REL_LLVM_SSPAN64:
-    write64le(off, v);
-    return;
-  case IMAGE_REL_LLVM_SSPAN_ULEB:
-    encodeULEB128(v, off, getLEB128Size(field));
-    return;
-  case IMAGE_REL_LLVM_SSPAN_SLEB:
-    encodeSLEB128(v, off, getLEB128Size(field));
-    return;
-  // The offset's low byte is the unwind code's first byte, and its high
-  // four bits are the top of the second.
-  case IMAGE_REL_LLVM_SSPAN_EPILOGV2:
-    off[0] = v;
-    off[1] = (off[1] & 0xf) | (v >> 8) << 4;
-    return;
-  }
-  uint32_t scale =
-      type == IMAGE_REL_ARM64_PAGEOFFSET_12L ? getArm64LdrScale(insn) : 0;
-  write32le(off, (insn & ~(0xfff << 10)) | (v >> scale) << 10);
-}
-
 // Writes the value of a relocation of type at loc in code the linker makes,
 // for a target at s from place p, as an object's relocation would be.
 void relocateNoSym(uint16_t machine, uint8_t *loc, uint16_t type, uint64_t s,
@@ -344,37 +212,14 @@ bool SectionChunk::isPair(uint16_t type) const {
 // followed by a PAIR.
 const coff_relocation *SectionChunk::getPair(const coff_relocation &rel) const {
   const coff_relocation *next = &rel + 1;
-  if (next == relocsData + relocsSize || !isPair(next->Type))
+  const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
+  if (next == relocsData + relocsSize || !isPair(next->Type) || !row ||
+      !row->has(COFF::RelocFlag::Paired))
     return nullptr;
-  bool x64 = next->Type == IMAGE_REL_AMD64_PAIR;
-  switch (rel.Type) {
-  case IMAGE_REL_ARM64_PAGEOFFSET_12A:
-  case IMAGE_REL_ARM64_PAGEOFFSET_12L:
-    return x64 ? nullptr : next;
-  case IMAGE_REL_AMD64_SSPAN32:
-  case IMAGE_REL_LLVM_SSPAN_EPILOGV2:
-    if (!x64)
-      return nullptr;
-    break;
-  case IMAGE_REL_LLVM_SSPAN32:
-  case IMAGE_REL_LLVM_SSPAN_WORDS18:
-  case IMAGE_REL_LLVM_USPAN8_W:
-  case IMAGE_REL_LLVM_USPAN16_W:
-    if (x64)
-      return nullptr;
-    break;
-  case IMAGE_REL_LLVM_SSPAN8:
-  case IMAGE_REL_LLVM_SSPAN16:
-  case IMAGE_REL_LLVM_SSPAN64:
-  case IMAGE_REL_LLVM_USPAN8:
-  case IMAGE_REL_LLVM_USPAN16:
-  case IMAGE_REL_LLVM_SSPAN_ULEB:
-  case IMAGE_REL_LLVM_SSPAN_SLEB:
-    break;
-  default:
-    return nullptr;
-  }
-  return rel.VirtualAddress == next->VirtualAddress ? next : nullptr;
+  return row->Expr != COFF::RelocExpr::Span ||
+                 rel.VirtualAddress == next->VirtualAddress
+             ? next
+             : nullptr;
 }
 
 Symbol *SectionChunk::getTarget(size_t i, const ScannedSection *s) const {
@@ -399,35 +244,12 @@ static bool referencesStub(const SectionChunk *sc, uint16_t type,
   if (name.starts_with(".debug") || name.starts_with(".pdata") ||
       name.starts_with(".xdata"))
     return false;
-  if (sc->getArch() != Triple::aarch64)
-    return type == IMAGE_REL_LLVM_MEM_LOAD ||
-           type == IMAGE_REL_LLVM_MEM_LOAD_REX2 ||
-           type == IMAGE_REL_LLVM_MEM_LOAD_CALL ||
-           type == IMAGE_REL_LLVM_FUSED_READ ||
-           type == IMAGE_REL_LLVM_FUSED_READ_REX2 ||
-           (type == IMAGE_REL_AMD64_ADDR64 ? read64le(off)
-            : type == IMAGE_REL_LLVM_JUMP8 ? *off
-                                           : read32le(off)) == 0;
-  switch (type) {
-  case IMAGE_REL_ARM64_BRANCH26:
-  case IMAGE_REL_LLVM_BRANCH_TAIL:
-    return (read32le(off) & 0x3ffffff) == 0;
-  case IMAGE_REL_ARM64_ADDR64:
-    return read64le(off) == 0;
-  case IMAGE_REL_ARM64_PAGEBASE_REL21:
-  case IMAGE_REL_ARM64_REL21:
-    return (read32le(off) & 0x60ffffe0) == 0;
-  case IMAGE_REL_ARM64_PAGEOFFSET_12A:
-  case IMAGE_REL_ARM64_PAGEOFFSET_12L:
-  case IMAGE_REL_LLVM_FUSED_READ:
-    return (read32le(off) & 0x3ffc00) == 0;
-  case IMAGE_REL_ARM64_BRANCH19:
-    return (read32le(off) & 0xffffe0) == 0;
-  case IMAGE_REL_ARM64_BRANCH14:
-    return (read32le(off) & 0x7ffe0) == 0;
-  default:
+  const COFF::RelocRow *row = COFF::getRelocRow(sc->getMachine(), type);
+  if (!row || row->Field == COFF::RelocField::None)
     return read32le(off) == 0;
-  }
+  return row->has(COFF::RelocFlag::NoAddend) ||
+         COFF::readRelocField(row->Field,
+                              {off, COFF::getRelocFieldSize(row->Field)}) == 0;
 }
 
 void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
@@ -521,13 +343,12 @@ void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
   // a LEB128 keeping its assembled length, and is added to an ARM64 page
   // offset's immediate, a byte offset that must stay in the page.
   if (pair) {
-    int64_t v = s - b->getRVA();
-    if (rel.Type == IMAGE_REL_ARM64_PAGEOFFSET_12A ||
-        rel.Type == IMAGE_REL_ARM64_PAGEOFFSET_12L)
-      v += getPageOffsetImm(read32le(off), rel.Type);
-    bool aligned;
     ArrayRef<uint8_t> field = getContents().drop_front(rel.VirtualAddress);
-    if (!spanFits(rel.Type, v, field, aligned) || !aligned) {
+    int64_t v = s - b->getRVA();
+    if (row->Expr != COFF::RelocExpr::Span)
+      v += COFF::readRelocField(row->Field, field);
+    bool aligned;
+    if (!COFF::relocFieldFits(row->Field, v, field, aligned) || !aligned) {
       Err(ctx) << file << ": "
                << file->getCOFFObj()->getRelocationTypeName(rel.Type)
                << " relocation against " << toString(ctx, *sym)
@@ -535,7 +356,7 @@ void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
                << (aligned ? " is out of range" : " is misaligned");
       return;
     }
-    writeSpan(rel.Type, off, v, field);
+    COFF::writeRelocField(row->Field, {off, field.size()}, v);
     return;
   }
 
