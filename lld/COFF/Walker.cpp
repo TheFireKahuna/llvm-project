@@ -1314,17 +1314,12 @@ Walker::~Walker() = default;
 Site Walker::classify(const SectionChunk &sc, const coff_relocation &rel) {
   // An ARM64 relocation's type states the form of its instruction.
   if (sc.getArch() == Triple::aarch64) {
-    switch (rel.Type) {
-    case IMAGE_REL_ARM64_BRANCH26:
-    case IMAGE_REL_ARM64_BRANCH19:
-    case IMAGE_REL_ARM64_BRANCH14:
-      return SiteKind::Branch;
-    case IMAGE_REL_ARM64_PAGEBASE_REL21:
-    case IMAGE_REL_ARM64_PAGEOFFSET_12A:
-      return SiteKind::Address;
-    default:
-      return SiteKind::Operand;
-    }
+    const COFF::RelocRow *row = COFF::getRelocRow(sc.getMachine(), rel.Type);
+    return row && row->has(COFF::RelocFlag::Branch) ? SiteKind::Branch
+           : rel.Type == IMAGE_REL_ARM64_PAGEBASE_REL21 ||
+                   rel.Type == IMAGE_REL_ARM64_PAGEOFFSET_12A
+               ? SiteKind::Address
+               : SiteKind::Operand;
   }
   if (sc.getArch() != Triple::x86_64 || !isRel32(rel.Type))
     return SiteKind::Operand;

@@ -513,26 +513,12 @@ static bool isAddressPairPart(const SectionChunk &sc,
 
 // Whether rel is a direct call or jump to its symbol, with no addend.
 static bool isDirectBranch(const SectionChunk &sc, const coff_relocation &rel) {
-  switch (isX64(sc) ? rel.Type : rel.Type | 0x10000) {
-  case IMAGE_REL_LLVM_JUMP8:
-  case IMAGE_REL_LLVM_BRANCH32:
-  case IMAGE_REL_LLVM_JUMP32:
-  case IMAGE_REL_LLVM_BRANCH_TAIL:
-  case IMAGE_REL_ARM64_BRANCH26 | 0x10000:
-  case IMAGE_REL_LLVM_BRANCH_TAIL | 0x10000:
-  case IMAGE_REL_ARM64_BRANCH19 | 0x10000:
-  case IMAGE_REL_ARM64_BRANCH14 | 0x10000:
-    break;
-  default:
-    return false;
-  }
-  COFF::RelocField f = COFF::getRelocRow(isX64(sc) ? IMAGE_FILE_MACHINE_AMD64
-                                                   : IMAGE_FILE_MACHINE_ARM64,
-                                         rel.Type)
-                           ->Field;
+  const COFF::RelocRow *row = COFF::getRelocRow(sc.getMachine(), rel.Type);
   ArrayRef<uint8_t> b = sc.getContents().drop_front(
       std::min<size_t>(rel.VirtualAddress, sc.getContents().size()));
-  return b.size() >= COFF::getRelocFieldSize(f) && COFF::relocFieldIsZero(f, b);
+  return row && row->has(COFF::RelocFlag::Branch) &&
+         b.size() >= COFF::getRelocFieldSize(row->Field) &&
+         COFF::relocFieldIsZero(row->Field, b);
 }
 
 // Whether the link binds the fused sites of sc: those the assembler checked,

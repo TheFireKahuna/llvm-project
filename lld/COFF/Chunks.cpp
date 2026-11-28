@@ -125,6 +125,15 @@ uint32_t getArm64LdrScale(uint32_t insn) {
 
 // Writes the value of a relocation of type at loc in code the linker makes,
 // for a target at s from place p, as an object's relocation would be.
+void relocatePageNoSym(uint8_t *loc, uint64_t s, uint64_t p, bool load) {
+  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, loc, IMAGE_REL_ARM64_PAGEBASE_REL21,
+                s, p);
+  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, loc + 4,
+                load ? IMAGE_REL_ARM64_PAGEOFFSET_12L
+                     : IMAGE_REL_ARM64_PAGEOFFSET_12A,
+                s, 0);
+}
+
 void relocateNoSym(uint16_t machine, uint8_t *loc, uint16_t type, uint64_t s,
                    uint64_t p) {
   const COFF::RelocRow &row = *COFF::getRelocRow(machine, type);
@@ -880,7 +889,6 @@ void ImportThunkChunkARM::writeTo(uint8_t *buf) const {
 }
 
 void ImportThunkChunkARM64::writeTo(uint8_t *buf) const {
-  int64_t off = impSymbol->getRVA() & 0xfff;
   if (near()) {
     write32le(buf, 0x58000010); // ldr  x16, the pointer
     relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf, IMAGE_REL_ARM64_BRANCH19,
@@ -889,10 +897,7 @@ void ImportThunkChunkARM64::writeTo(uint8_t *buf) const {
     return;
   }
   memcpy(buf, importThunkARM64, sizeof(importThunkARM64));
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf, IMAGE_REL_ARM64_PAGEBASE_REL21,
-                impSymbol->getRVA(), rva);
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 4,
-                IMAGE_REL_ARM64_PAGEOFFSET_12L, off, 0);
+  relocatePageNoSym(buf, impSymbol->getRVA(), rva, true);
 }
 
 bool ImportThunkChunkARM64::near() const { return !far && ctx.hasForkObject; }
@@ -940,10 +945,7 @@ size_t RangeExtensionThunkARM64::getSize() const { return sizeof(arm64Thunk); }
 
 void RangeExtensionThunkARM64::writeTo(uint8_t *buf) const {
   memcpy(buf, arm64Thunk, sizeof(arm64Thunk));
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 0,
-                IMAGE_REL_ARM64_PAGEBASE_REL21, target->getRVA(), rva);
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 4,
-                IMAGE_REL_ARM64_PAGEOFFSET_12A, target->getRVA(), 0);
+  relocatePageNoSym(buf, target->getRVA(), rva, false);
 }
 
 void SameAddressThunkARM64EC::setDynamicRelocs(COFFLinkerContext &ctx) const {
@@ -1259,10 +1261,7 @@ size_t ImportThunkChunkARM64EC::getSize() const {
 
 void ImportThunkChunkARM64EC::writeTo(uint8_t *buf) const {
   memcpy(buf, importThunkARM64EC, sizeof(importThunkARM64EC));
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf, IMAGE_REL_ARM64_PAGEBASE_REL21,
-                file->impSym->getRVA(), rva);
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 4,
-                IMAGE_REL_ARM64_PAGEOFFSET_12L, file->impSym->getRVA(), 0);
+  relocatePageNoSym(buf, file->impSym->getRVA(), rva, true);
 
   // The exit thunk may be missing. This can happen if the application only
   // references a function by its address (in which case the thunk is never
@@ -1271,19 +1270,13 @@ void ImportThunkChunkARM64EC::writeTo(uint8_t *buf) const {
   // the exit thunk is ignored by __icall_helper_arm64ec). In such cases, MSVC
   // link.exe uses 0 as the RVA.
   uint32_t exitThunkRVA = exitThunk ? exitThunk->getRVA() : 0;
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 8,
-                IMAGE_REL_ARM64_PAGEBASE_REL21, exitThunkRVA, rva + 8);
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 12,
-                IMAGE_REL_ARM64_PAGEOFFSET_12A, exitThunkRVA, 0);
+  relocatePageNoSym(buf + 8, exitThunkRVA, rva + 8, false);
 
   Defined *helper = cast<Defined>(file->symtab.ctx.config.arm64ECIcallHelper);
   if (extended) {
     // Replace last instruction with an inline range extension thunk.
     memcpy(buf + 16, arm64Thunk, sizeof(arm64Thunk));
-    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 16,
-                  IMAGE_REL_ARM64_PAGEBASE_REL21, helper->getRVA(), rva + 16);
-    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 20,
-                  IMAGE_REL_ARM64_PAGEOFFSET_12A, helper->getRVA(), 0);
+    relocatePageNoSym(buf + 16, helper->getRVA(), rva + 16, false);
   } else {
     relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 16, IMAGE_REL_ARM64_BRANCH26,
                   helper->getRVA() - rva - 16, 0);
@@ -1476,18 +1469,10 @@ void OverrideThunk::writeTo(uint8_t *buf) const {
     return;
   }
   // adrp x16, target; add x16, x16, :lo12:target, or for an offer ldr; br x16
+  bool load = isa<DefinedImportData>(target);
   write32le(buf, 0x90000010);
-  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf, IMAGE_REL_ARM64_PAGEBASE_REL21,
-                s, p);
-  if (isa<DefinedImportData>(target)) {
-    write32le(buf + 4, 0xf9400210);
-    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 4,
-                  IMAGE_REL_ARM64_PAGEOFFSET_12L, s, 0);
-  } else {
-    write32le(buf + 4, 0x91000210);
-    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf + 4,
-                  IMAGE_REL_ARM64_PAGEOFFSET_12A, s, 0);
-  }
+  write32le(buf + 4, load ? 0xf9400210 : 0x91000210);
+  relocatePageNoSym(buf, s, p, load);
   write32le(buf + 8, 0xd61f0200);
 }
 

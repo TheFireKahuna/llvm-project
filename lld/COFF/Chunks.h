@@ -1311,6 +1311,9 @@ inline void Chunk::setEntryThunk(Defined *entryThunk) {
 
 // Writes a relocation of type on machine at loc in code the linker makes, for
 // a target at s from place p.
+// Writes the page of s into the ARM64 adrp at loc, an RVA p, and its offset in
+// the page into the next instruction: an ldr's where load, else an add's.
+void relocatePageNoSym(uint8_t *loc, uint64_t s, uint64_t p, bool load);
 void relocateNoSym(uint16_t machine, uint8_t *loc, uint16_t type, uint64_t s,
                    uint64_t p);
 // The log2 of the bytes an ARM64 load or store with an unsigned offset moves.

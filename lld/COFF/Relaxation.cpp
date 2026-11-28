@@ -295,11 +295,8 @@ static unsigned writeTlsBase(const SectionChunk &sc, const uint8_t *in,
   uint32_t t = read32le(in) & 31, tp = read32le(in + 8) >> 5 & 31;
   if (form == TlsForm::Direct) { // adrp and ldr of the place; add t, tp, t
     write32le(out, 0x90000000 | t);
-    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, out, IMAGE_REL_ARM64_PAGEBASE_REL21,
-                  place, rva);
     write32le(out + 4, 0xf9400000 | t << 5 | t);
-    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, out + 4,
-                  IMAGE_REL_ARM64_PAGEOFFSET_12L, place, 0);
+    relocatePageNoSym(out, place, rva, true);
     write32le(out + 8, getTlsAdd(in));
     n = 12;
   } else { // add t, tp, #C; ldr t, [tp, #H]
@@ -786,11 +783,8 @@ static void writeEdit(const SectionChunk &c, const ScannedSection &s,
       uint32_t reg = g->reg;
       for (auto [i, gate] : llvm::enumerate(g->gates)) {
         write32le(p, 0x90000000 | reg);
-        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, p,
-                      IMAGE_REL_ARM64_PAGEBASE_REL21, gate.gate->getRVA(), rva);
         write32le(p + 4, 0xf9400000 | reg * 33);
-        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, p + 4,
-                      IMAGE_REL_ARM64_PAGEOFFSET_12L, gate.gate->getRVA(), 0);
+        relocatePageNoSym(p, gate.gate->getRVA(), rva, true);
         int64_t v =
             g->getRVA() + i * g->getBlock() + 12 - (rva + 8 + 4 * g->far);
         if (g->far) {

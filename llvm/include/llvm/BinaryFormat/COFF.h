@@ -538,6 +538,8 @@ enum : uint16_t {
   Unsupported = 8192,
   /// One of the four numbers of a counted type (LLVM.def).
   Counted = 16384,
+  /// A direct call or jump to its symbol, its field holding no addend.
+  Branch = 32768,
 };
 } // namespace RelocFlag
 
