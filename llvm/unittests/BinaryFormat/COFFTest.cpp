@@ -158,4 +158,33 @@ TEST(COFFRelocTest, DataFields) {
   EXPECT_EQ(Leb[2] & 0x80, 0);
 }
 
+// A counted type is four numbers, each with its own name and the prefix bytes
+// before its opcode: a load has REX.W at the least, REX2 one byte more; a
+// jump through a pointer may have none. Only AMD64 counts them.
+TEST(COFFRelocTest, CountedTypes) {
+  const RelocRow *Load =
+      getRelocRow(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_MEM_LOAD);
+  const RelocRow *Rex2 =
+      getRelocRow(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_MEM_LOAD_P1);
+  ASSERT_TRUE(Load && Rex2);
+  EXPECT_EQ(Load->Prefixes, 1);
+  EXPECT_EQ(Rex2->Prefixes, 2);
+  EXPECT_STREQ(Rex2->Name, "IMAGE_REL_LLVM_MEM_LOAD_P1");
+  EXPECT_EQ(Rex2->Flags, Load->Flags);
+  const RelocRow *Jump =
+      getRelocRow(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3);
+  ASSERT_TRUE(Jump);
+  EXPECT_EQ(Jump->Prefixes, 3);
+  EXPECT_EQ(getCountedForm(IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3),
+            IMAGE_REL_LLVM_MEM_JUMP_TAIL);
+  EXPECT_EQ(getCountedForm(IMAGE_REL_LLVM_LEA_NARROW),
+            IMAGE_REL_LLVM_LEA_NARROW);
+  EXPECT_EQ(getLLVMRelocType(IMAGE_FILE_MACHINE_AMD64,
+                             "IMAGE_REL_LLVM_FUSED_READ_P1"),
+            IMAGE_REL_LLVM_FUSED_READ_P1);
+  EXPECT_TRUE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_FUSED_READ));
+  EXPECT_FALSE(
+      getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_FUSED_READ_P1));
+}
+
 } // namespace

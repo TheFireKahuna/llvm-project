@@ -16,6 +16,9 @@
 #ifndef COFF_LLVM_ROW
 #define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)
 #endif
+#ifndef COFF_LLVM_COUNTED_ROW
+#define COFF_LLVM_COUNTED_ROW(Name, Min, Field, Expr, Part, K, Use, Flags)
+#endif
 
 // clang-format off
 COFF_RELOC(ABSOLUTE,       0x0000, None,     None,   Whole, 0, None, NoSymbol)
@@ -79,3 +82,4 @@ COFF_LLVM_ROW(DTPOFF_LOW12L,           Imm12Ldr, SecRel, Whole, 0, None,   0)
 
 #undef COFF_RELOC
 #undef COFF_LLVM_ROW
+#undef COFF_LLVM_COUNTED_ROW

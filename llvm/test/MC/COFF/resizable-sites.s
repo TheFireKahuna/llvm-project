@@ -41,7 +41,7 @@
 // X64-NEXT:   0x10 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$memjumpp1 {
-// X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_P1 __imp_f
+// X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1 __imp_f
 // X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
@@ -51,7 +51,7 @@
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$loadrex2 {
-// X64-NEXT:   0x4 IMAGE_REL_LLVM_MEM_LOAD_REX2 __imp_f
+// X64-NEXT:   0x4 IMAGE_REL_LLVM_MEM_LOAD_P1 __imp_f
 // X64-NEXT:   0xB IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x12 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
@@ -60,7 +60,7 @@
 // X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$readrex2 {
-// X64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ_REX2 __imp_f
+// X64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ_P1 __imp_f
 // X64-NEXT:   0xB IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$test {
@@ -82,7 +82,7 @@
 // X64-NEXT:   0x1 IMAGE_REL_LLVM_BRANCH32 ext
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$lea {
-// X64-NEXT:   0x3 IMAGE_REL_LLVM_LEA_OFFSET ext
+// X64-NEXT:   0x3 IMAGE_REL_LLVM_LEA ext
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$tpoff {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_TPOFF32 tv

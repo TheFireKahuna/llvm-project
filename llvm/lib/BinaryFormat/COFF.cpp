@@ -139,12 +139,16 @@ static_assert(std::size(COFF::detail::FieldsBits) ==
 using COFF::detail::RelocRows;
 
 #define COFF_RELOC_ROW(Index, Type, Name, Field, Expr, Part, K, Use, Flags)    \
+  COFF_PREFIXED_ROW(Index, Type, Name, 0, Field, Expr, Part, K, Use, Flags)
+#define COFF_PREFIXED_ROW(Index, Type, Name, Prefixes, Field, Expr, Part, K,   \
+                          Use, Flags)                                          \
   T.R[Index] = {Type,                                                          \
                 COFF::RelocField::Field,                                       \
                 COFF::RelocExpr::Expr,                                         \
                 COFF::RelocPart::Part,                                         \
                 K,                                                             \
                 COFF::FusedUse::Use,                                           \
+                Prefixes,                                                      \
                 Flags,                                                         \
                 Name};
 static constexpr RelocRows<64> makeNativeRows(uint16_t Machine) {
@@ -207,6 +211,19 @@ static constexpr RelocRows<128> makeLLVMRows(uint16_t Machine) {
   COFF_RELOC_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f,                           \
                  COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, Field,  \
                  Expr, Part, K, Use, Flags)
+#define COFF_LLVM_COUNTED_MEMBER(Name, Suffix, P, Min, Field, Expr, Part, K,   \
+                                 Use, Flags)                                   \
+  COFF_PREFIXED_ROW(COFF::IMAGE_REL_LLVM_##Name##Suffix & 0x7f,                \
+                    COFF::IMAGE_REL_LLVM_##Name##Suffix,                       \
+                    "IMAGE_REL_LLVM_" #Name #Suffix, Min + P, Field, Expr,     \
+                    Part, K, Use, (Flags) | Counted)
+#define COFF_LLVM_COUNTED_ROW(Name, Min, Field, Expr, Part, K, Use, Flags)     \
+  COFF_LLVM_COUNTED_MEMBER(Name, , 0, Min, Field, Expr, Part, K, Use, Flags)   \
+  COFF_LLVM_COUNTED_MEMBER(Name, _P1, 1, Min, Field, Expr, Part, K, Use,       \
+                           Flags)                                              \
+  COFF_LLVM_COUNTED_MEMBER(Name, _P2, 2, Min, Field, Expr, Part, K, Use,       \
+                           Flags)                                              \
+  COFF_LLVM_COUNTED_MEMBER(Name, _P3, 3, Min, Field, Expr, Part, K, Use, Flags)
   if (Machine == COFF::IMAGE_FILE_MACHINE_AMD64) {
 #include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
   } else {
@@ -216,9 +233,11 @@ static constexpr RelocRows<128> makeLLVMRows(uint16_t Machine) {
                  Expr, Part, K, Use, Flags)
 #include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
   }
+#undef COFF_LLVM_COUNTED_MEMBER
   return T;
 }
 #undef COFF_RELOC_ROW
+#undef COFF_PREFIXED_ROW
 
 constexpr RelocRows<64> COFF::detail::AMD64NativeRows =
     makeNativeRows(COFF::IMAGE_FILE_MACHINE_AMD64);
@@ -262,6 +281,7 @@ constexpr COFF::RelocRow COFF::detail::Rel32InsnRow = {
     COFF::RelocPart::Whole,
     0,
     COFF::FusedUse::None,
+    0,
     0,
     "IMAGE_REL_LLVM_REL32_INSN"};
 

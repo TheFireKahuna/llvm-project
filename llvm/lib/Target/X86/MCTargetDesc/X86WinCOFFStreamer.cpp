@@ -367,8 +367,7 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
         JccTarget = &To->getSymbol();
     } else if (Over && !getCurrentWinFrameInfo() &&
                !Frag->getFixups().empty() &&
-               Frag->getFixups().back().getKind() ==
-                   X86::reloc_riprel_4byte_tail) {
+               X86::isRipRelTail(Frag->getFixups().back().getKind())) {
       OverTarget = Over;
       OverFrag = Frag;
       OverFixup = Frag->getFixups().size() - 1;
@@ -458,10 +457,7 @@ void X86WinCOFFStreamer::finishImpl() {
     auto IsMemJump = [&](const MCFragment &F) {
       return !F.getFixups().empty() &&
              F.getFixups().back().getOffset() + 4 == F.getSize() &&
-             (F.getFixups().back().getKind() == X86::reloc_riprel_4byte_jump ||
-              F.getFixups().back().getKind() ==
-                  X86::reloc_riprel_4byte_jump_p1 ||
-              F.getFixups().back().getKind() == X86::reloc_riprel_4byte_tail);
+             X86::isRipRelJump(F.getFixups().back().getKind());
     };
     auto Stays = [&](const MCFragment &F) -> uint64_t {
       if (F.getKind() == MCFragment::FT_Align ||
@@ -507,7 +503,7 @@ void X86WinCOFFStreamer::finishImpl() {
     }
     bool Tail = Last && any_of(Last->getFixups(), [](const MCFixup &Fixup) {
                   return Fixup.getKind() == X86::reloc_tail_4byte_pcrel ||
-                         Fixup.getKind() == X86::reloc_riprel_4byte_tail;
+                         X86::isRipRelTail(Fixup.getKind());
                 });
     // A jmp whose width the assembler has yet to choose.
     if (Last && Last->getKind() == MCFragment::FT_Relaxable)

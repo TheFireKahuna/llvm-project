@@ -56,29 +56,24 @@ uint32_t lld::coff::read32(const SectionChunk &sc, uint32_t o) {
   return read32le(&sc.getContents()[o]);
 }
 bool lld::coff::isRead(uint16_t t) {
-  return t == IMAGE_REL_LLVM_FUSED_READ || t == IMAGE_REL_LLVM_FUSED_READ_REX2;
+  return getCountedForm(t) == IMAGE_REL_LLVM_FUSED_READ;
 }
 bool lld::coff::isLoad(uint16_t t) {
-  return isRead(t) || t == IMAGE_REL_LLVM_MEM_LOAD ||
-         t == IMAGE_REL_LLVM_MEM_LOAD_REX2;
-}
-static bool isRex2(uint16_t t) {
-  return t == IMAGE_REL_LLVM_MEM_LOAD_REX2 ||
-         t == IMAGE_REL_LLVM_FUSED_READ_REX2 || t == IMAGE_REL_LLVM_LEA_REX2 ||
-         t == IMAGE_REL_LLVM_LEA_OFFSET_REX2;
+  return isRead(t) || getCountedForm(t) == IMAGE_REL_LLVM_MEM_LOAD;
 }
 // A typed lea of 64 bits relative to rip, of a symbol plus the offset its
-// field holds or of the symbol alone.
-static bool isLeaOffset(uint16_t t) {
-  return t == IMAGE_REL_LLVM_LEA_OFFSET || t == IMAGE_REL_LLVM_LEA_OFFSET_REX2;
-}
+// field holds.
 static bool isLea(uint16_t t) {
-  return isLeaOffset(t) || t == IMAGE_REL_LLVM_LEA ||
-         t == IMAGE_REL_LLVM_LEA_REX2;
+  return getCountedForm(t) == IMAGE_REL_LLVM_LEA;
+}
+// Whether an x86-64 load or lea is behind REX2, two prefix bytes.
+static bool isRex2(uint16_t t) {
+  const COFF::RelocRow *r = getRelocRow(AMD64, t);
+  return r && r->Prefixes == 2;
 }
 bool lld::coff::isMemJump(uint16_t t) {
-  return t == IMAGE_REL_LLVM_MEM_JUMP || t == IMAGE_REL_LLVM_MEM_JUMP_TAIL ||
-         t == IMAGE_REL_LLVM_MEM_JUMP_P1;
+  uint16_t f = getCountedForm(t);
+  return f == IMAGE_REL_LLVM_MEM_JUMP || f == IMAGE_REL_LLVM_MEM_JUMP_TAIL;
 }
 // An x86-64 call or jump through a pointer.
 static bool isPointerBranch(uint16_t t) {
@@ -94,7 +89,8 @@ namespace {
 // those from it on, the bytes before having mask and value, the first in the
 // low byte, and its field holding no addend but the bits of field; on ARM64
 // the instruction at the field having mask and value. A mask of zero is
-// checked apart.
+// checked apart. A counted type's form is its first's, from its opcode on,
+// its row giving the prefix bytes before.
 struct SiteForm {
   uint16_t type;
   bool x64;
@@ -105,17 +101,16 @@ struct SiteForm {
 
 // clang-format off
 static constexpr SiteForm siteForms[] = {
-  // mov r64, [rip+P] behind REX.W or REX2; the call through it after the load.
-  {IMAGE_REL_LLVM_MEM_LOAD,        1, 3, 4, 0xc7fff8,   0x058b48,   LoadFlagsDead},
-  {IMAGE_REL_LLVM_MEM_LOAD_REX2,   1, 4, 4, 0xc7ff08ff, 0x058b08d5, LoadFlagsDead},
-  {IMAGE_REL_LLVM_FUSED_READ,      1, 3, 4, 0xc7fff8,   0x058b48,   0x3f},
-  {IMAGE_REL_LLVM_FUSED_READ_REX2, 1, 4, 4, 0xc7ff08ff, 0x058b08d5, 0x3f},
+  // mov or lea r64, [rip+P] behind REX.W or REX2; the call through it after
+  // the load.
+  {IMAGE_REL_LLVM_MEM_LOAD,        1, 2, 4, 0xc7ff,     0x058b,     LoadFlagsDead},
+  {IMAGE_REL_LLVM_FUSED_READ,      1, 2, 4, 0xc7ff,     0x058b,     0x3f},
+  {IMAGE_REL_LLVM_LEA,             1, 2, 4, 0xc7ff,     0x058d,     ~0u},
   {IMAGE_REL_LLVM_MEM_LOAD_CALL,   1, 3, 6, 0xc7fffb,   0x058b48,   0},
-  // call or jmp [rip+P], after one prefix byte; cmp qword [rip+P], 0.
+  // call or jmp [rip+P]; cmp qword [rip+P], 0.
   {IMAGE_REL_LLVM_MEM_CALL,        1, 2, 4, 0xffff,     0x15ff,     0},
   {IMAGE_REL_LLVM_MEM_JUMP,        1, 2, 4, 0xffff,     0x25ff,     0},
   {IMAGE_REL_LLVM_MEM_JUMP_TAIL,   1, 2, 4, 0xffff,     0x25ff,     JumpOverJcc},
-  {IMAGE_REL_LLVM_MEM_JUMP_P1,     1, 3, 4, 0xffff00,   0x25ff00,   0},
   {IMAGE_REL_LLVM_FUSED_TEST,      1, 3, 5, 0xffffff,   0x3d8348,   0},
   {IMAGE_REL_LLVM_BRANCH_TAIL,     1, 1, 4, 0xff,       0xe9,       ~0u},
   // A jump of either form, and the instructions a decoder reads.
@@ -149,14 +144,16 @@ static const SiteForm *getSiteForm(bool x64, uint16_t type) {
 // type states them; a fused add's lea has the length its index states, and a
 // call follows a load through r8 to r11 a byte later.
 unsigned lld::coff::getBytesBefore(uint16_t type) {
-  const SiteForm *f = getSiteForm(true, type);
-  return f ? f->before : isRel32Insn(type) ? type >> 4 & 15 : 2;
+  const SiteForm *f = getSiteForm(true, getCountedForm(type));
+  return f                   ? f->before + getRelocRow(AMD64, type)->Prefixes
+         : isRel32Insn(type) ? type >> 4 & 15
+                             : 2;
 }
 unsigned lld::coff::getBytesFrom(const SectionChunk &sc,
                                  const coff_relocation &rel) {
   if (rel.Type == IMAGE_REL_LLVM_FUSED_ADD)
     return rel.SymbolTableIndex & 15;
-  const SiteForm *f = getSiteForm(true, rel.Type);
+  const SiteForm *f = getSiteForm(true, getCountedForm(rel.Type));
   return !f ? 4 + (isRel32Insn(rel.Type) ? rel.Type & 15 : 0)
          : rel.Type == IMAGE_REL_LLVM_MEM_LOAD_CALL
              ? 6 + bool(sc.getContents()[rel.VirtualAddress - 3] & 4)
@@ -226,6 +223,29 @@ static bool decodes(const SectionChunk &sc, uint16_t t) {
           t == IMAGE_REL_LLVM_FUSED_ACCESS || t == IMAGE_REL_LLVM_FUSED_INDEX);
 }
 
+// Whether the prefix bytes that a counted x86-64 type t states end at o, the
+// opcode's offset: a load's or lea's REX.W, or REX2 with W set, which holds
+// its register's high bits, or a jump's prefixes. stays says that a jump has
+// one that its direct form could not drop, which leaves it as compiled.
+static bool hasPrefixes(ArrayRef<uint8_t> c, size_t o, uint16_t t,
+                        bool &stays) {
+  unsigned n = getRelocRow(AMD64, t)->Prefixes;
+  if (o > c.size() || o < n)
+    return false;
+  if (isMemJump(t)) {
+    for (uint8_t p : c.slice(o - n, n)) {
+      if ((p & 0xf0) == 0x40 || StringRef("\x26\x2e\x36\x3e\xf2").contains(p))
+        continue;
+      stays = StringRef("\x64\x65\x66\x67\xf0\xf3").contains(p);
+      return false;
+    }
+    return true;
+  }
+  return n == 1   ? (c[o - 1] & 0xf8) == 0x48
+         : n == 2 ? c[o - 2] == 0xd5 && (c[o - 1] & 0x88) == 0x08
+                  : false;
+}
+
 // Whether the instructions at rel have the form its type states; stays says
 // that a fused site has it but no rewrite of it fits, and stays as compiled.
 static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
@@ -244,14 +264,18 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
   // A fork type of the other machine states no site of this one.
   if (t >> 15 && !getRelocRow(sc.getMachine(), t))
     return false;
-  if (const SiteForm *f = getSiteForm(x64, t);
+  uint16_t form = getCountedForm(t);
+  if (x64 && hasLLVMRelocFlag(t, RelocFlag::Counted) &&
+      !hasPrefixes(c, o - 2, t, stays))
+    return false;
+  if (const SiteForm *f = getSiteForm(x64, form);
       f && f->mask &&
       (x64 ? o < f->before ||
                  (read32le(&c[o - f->before]) & f->mask) != f->value ||
                  (w & ~f->field)
            : (w & f->mask) != f->value))
     return false;
-  switch (t) {
+  switch (form) {
   // The wide DLL's form of a base site, which names t and the thread
   // pointer, tp, and on ARM64 the key's register k (spec section 15.1):
   // x86-64 mov t, [rip+P]; mov t, [tp+t] (base and index either way, a zero
@@ -323,21 +347,13 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
            c[o + 4 + rex] == 0xff &&
            c[o + 5 + rex] == (0xd0 | (modRm >> 3 & 7));
   }
-  case IMAGE_REL_LLVM_MEM_JUMP_TAIL:
-    return !(w & JumpOverJcc) ||
-           (o >= 4 && (c[o - 4] & 0xf0) == 0x70 && (sc.movable || p == 6));
-  case IMAGE_REL_LLVM_MEM_JUMP_P1:
-    return (p & 0xf0) == 0x40 ||
-           StringRef("\x26\x2e\x36\x3e\x64\x65\x66\x67\xf0\xf2\xf3")
-               .contains(char(p));
+  case IMAGE_REL_LLVM_MEM_JUMP_TAIL: {
+    size_t at = o - getBytesBefore(t);
+    return !(w & JumpOverJcc) || (at >= 2 && (c[at - 2] & 0xf0) == 0x70 &&
+                                  (sc.movable || c[at - 1] == o + 4 - at));
+  }
   case IMAGE_REL_LLVM_FUSED_READ:
     return x64 || isPointerLdr(w);
-  case IMAGE_REL_LLVM_LEA:
-  case IMAGE_REL_LLVM_LEA_OFFSET:
-  case IMAGE_REL_LLVM_LEA_REX2:
-  case IMAGE_REL_LLVM_LEA_OFFSET_REX2:
-    return isRipLea64(c, o) && !w == !isLeaOffset(t) &&
-           (o >= 4 && c[o - 4] == 0xd5) >= isRex2(t);
   case IMAGE_REL_LLVM_JUMP32:
     return modRm == 0xe9 || (o > 1 && op == 0x0f && (modRm & 0xf0) == 0x80);
   case IMAGE_REL_LLVM_JUMP8:
@@ -388,8 +404,7 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
     const coff_relocation *load = &rel - 1;
     FusedInsn insn;
     return &rel != sc.getRelocs().begin() && o >= 7 &&
-           (load->Type == IMAGE_REL_LLVM_MEM_LOAD ||
-            load->Type == IMAGE_REL_LLVM_MEM_LOAD_REX2) &&
+           getCountedForm(load->Type) == IMAGE_REL_LLVM_MEM_LOAD &&
            load->VirtualAddress + 4 == o && dec->decodeFused(b, insn) &&
            insn.use == FusedUse::Add && insn.size == getBytesFrom(sc, rel) &&
            insn.disp == getFusedAddend(rel) &&
@@ -1048,12 +1063,12 @@ static RelExpr getGuardExpr(const SectionChunk &sc,
   uint32_t o = rel.VirtualAddress;
   ArrayRef<uint8_t> c = sc.getContents();
   return sc.movable &&
-                 (isX64(sc) ? (rel.Type == IMAGE_REL_LLVM_MEM_LOAD ||
-                               rel.Type == IMAGE_REL_LLVM_MEM_LOAD_REX2) &&
-                                  (read32(sc, o) & LoadFlagsDead)
-                            : o + 8 <= c.size() &&
-                                  relocationMayResizeCode(ARM64, rel.Type, "",
-                                                          read64le(&c[o])))
+                 (isX64(sc)
+                      ? getCountedForm(rel.Type) == IMAGE_REL_LLVM_MEM_LOAD &&
+                            (read32(sc, o) & LoadFlagsDead)
+                      : o + 8 <= c.size() &&
+                            relocationMayResizeCode(ARM64, rel.Type, "",
+                                                    read64le(&c[o])))
              ? R_GUARD
              : R_GUARD_CALL;
 }
@@ -1074,8 +1089,7 @@ getAddressExpr(const SectionChunk &sc, const coff_relocation &rel, Symbol *&sym,
   bool x64 = isX64(sc), guard = imp->file->observed;
   bool lea = isLea(rel.Type);
   bool adrp = rel.Type == IMAGE_REL_ARM64_PAGEBASE_REL21;
-  bool load = x64 ? rel.Type == IMAGE_REL_LLVM_MEM_LOAD ||
-                        rel.Type == IMAGE_REL_LLVM_MEM_LOAD_REX2
+  bool load = x64 ? getCountedForm(rel.Type) == IMAGE_REL_LLVM_MEM_LOAD
                   : adrp && sym == imp &&
                         llvm::any_of(sc.getRelocs(), [&](auto &r) {
                           return r.Type == IMAGE_REL_ARM64_PAGEOFFSET_12L &&
@@ -1086,14 +1100,17 @@ getAddressExpr(const SectionChunk &sc, const coff_relocation &rel, Symbol *&sym,
                       : sym == imp ? !(guard && load)
                           : !isAddressPairPart(sc, rel)))
     return std::nullopt;
+  // A lea's field holds its offset.
+  bool interior = false;
   if (!foreign && x64) {
     if (!checkSite(sc, rel))
       return R_TYPE;
-    if (isLeaOffset(rel.Type))
+    interior = lea && read32(sc, rel.VirtualAddress);
+    if (interior)
       sites.interior.push_back(
           {const_cast<SectionChunk *>(&sc), imp, rel.VirtualAddress, false});
   }
-  if (!isLeaOffset(rel.Type))
+  if (!interior)
     imp->file->uses |= isa<DefinedImportData>(sym)
                            ? ImportFile::Read
                            : ImportFile::Loaded | ImportFile::Read;
@@ -1108,7 +1125,7 @@ getAddressExpr(const SectionChunk &sc, const coff_relocation &rel, Symbol *&sym,
        uint32_t(&rel - sc.getRelocs().data()), 0, false,
        int8_t(x64 ? getLoadRegister(sc, rel.VirtualAddress, rex2)
                   : read32(sc, rel.VirtualAddress) & 31)});
-  sites.guarded.back().before = 3 + rex2;
+  sites.guarded.back().before = foreign ? 3 + rex2 : getBytesBefore(rel.Type);
   return getGuardExpr(sc, rel);
 }
 
@@ -1344,7 +1361,8 @@ static RelExpr getOwnDefaultExpr(const SectionChunk &sc,
   if ((!sc.file->symtab.ctx.config.dll &&
        !sc.file->symtab.replacedByOffer(o)) ||
       (!check && sc.file->forkObject &&
-       !(x64 ? isLea(rel.Type) && !isLeaOffset(rel.Type) && checkSite(sc, rel)
+       !(x64 ? isLea(rel.Type) && checkSite(sc, rel) &&
+                   !read32(sc, rel.VirtualAddress)
              : isAddressPairPart(sc, rel))))
     return R_TYPE;
   uses[o.address] |= LocalImportChunk::Read;
@@ -1577,9 +1595,9 @@ static RelExpr getDelayBoundExpr(const SectionChunk &sc,
   if (t - IMAGE_REL_AMD64_REL32 > 5u && !stated) {
     if ((!g.address && !isLoad(t)) || (expr == R_TYPE && !checkSite(sc, rel)))
       return expr;
-    if (isLeaOffset(t))
+    if (isLea(t))
       g.addend = read32(sc, o);
-    g.before = 3 + isRex2(t);
+    g.before = getBytesBefore(t);
     g.reg = getLoadRegister(sc, o, isRex2(t));
     sites.guarded.push_back(g);
     return getGuardExpr(sc, rel);
@@ -2368,15 +2386,16 @@ bool lld::coff::deletesEndJump(COFFLinkerContext &ctx, const SectionChunk &c,
   bool x64 = isX64(c);
   auto *d = dyn_cast_or_null<DefinedRegular>(r.sym);
   bool direct = r.type == IMAGE_REL_LLVM_BRANCH_TAIL && r.expr == R_TYPE;
-  bool bound =
-      r.expr == R_LOCAL_JUMP && (r.type == IMAGE_REL_LLVM_MEM_JUMP_TAIL ||
-                                 r.type == IMAGE_REL_LLVM_FUSED_JUMP_TAIL);
+  bool bound = r.expr == R_LOCAL_JUMP &&
+               (getCountedForm(r.type) == IMAGE_REL_LLVM_MEM_JUMP_TAIL ||
+                r.type == IMAGE_REL_LLVM_FUSED_JUMP_TAIL);
   begin = x64 ? r.offset - getBytesBefore(r.type) : r.offset;
   end = r.offset + 4;
   if ((!direct && !bound) || end != c.getContents().size() || !d ||
       d->getValue() || FunctionOverride::get(d) ||
       (direct && (read32(c, r.offset) & (x64 ? ~0u : 0x3ffffffu))) ||
-      (r.type == IMAGE_REL_LLVM_MEM_JUMP_TAIL && read32(c, r.offset)) ||
+      (getCountedForm(r.type) == IMAGE_REL_LLVM_MEM_JUMP_TAIL &&
+       read32(c, r.offset)) ||
       inside(begin, end))
     return false;
   return begin || (ctx.config.doICF != ICFLevel::None && !c.keepUnique);

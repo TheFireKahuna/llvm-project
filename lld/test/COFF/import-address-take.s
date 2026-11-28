@@ -99,7 +99,8 @@
 # HYBRID: [[#%x,]]010: ff 25
 
 # RUN: %{mc} -triple=x86_64-windows-itanium bad.s -o bad.obj
-## A lea's relocation over a mov, a lea with an offset, and no REX.W.
+## A lea's relocation over a mov and with no REX.W; a lea's field holds its
+## offset, an interior address the DLL must export.
 # DEFINE: %{bytes} = %{mc} -triple=x86_64-windows-itanium bytes.s --defsym
 # RUN: %{mc} -triple=x86_64-windows-itanium lea.s -o lea0.obj
 # RUN: %{bytes} REX=0x48 --defsym OP=0x8b --defsym DISP=0 -o mov.o
@@ -117,7 +118,7 @@
 # BAD-DAG: error: bad.obj: .text+0x3: addresses fn+8, but imp.dll exports neither fn$so8 nor fn$ap8
 # BAD-DAG: error: bad.obj: var is provided by imp.dll, but was compiled as local
 # BAD-DAG: error: lea.obj: .text+0x3: IMAGE_REL_LLVM_LEA
-# BAD-DAG: error: offset.obj: .text+0x3: IMAGE_REL_LLVM_LEA
+# BAD-DAG: error: offset.obj: .text+0x3: addresses fn+8, but imp.dll exports neither fn$so8 nor fn$ap8
 # BAD-DAG: error: narrow.obj: .text+0x3: IMAGE_REL_LLVM_LEA
 
 # RUN: %{mc} -triple=aarch64-windows-itanium bad-a64.s -o bad-a64.obj

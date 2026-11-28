@@ -536,6 +536,8 @@ enum : uint16_t {
   Pseudo = 4096,
   /// The linker does not apply it.
   Unsupported = 8192,
+  /// One of the four numbers of a counted type (LLVM.def).
+  Counted = 16384,
 };
 } // namespace RelocFlag
 
@@ -549,6 +551,8 @@ struct RelocRow {
   uint8_t K = 0;
   /// The FusedUse of a fused site's marker.
   FusedUse Use = FusedUse::None;
+  /// For a counted type, the prefix bytes before its instruction's opcode.
+  uint8_t Prefixes = 0;
   uint16_t Flags = 0;
   const char *Name = nullptr;
 
@@ -618,6 +622,12 @@ inline bool mayHaveRelocFlag(uint16_t Type, uint16_t Flag);
 /// that has it.
 inline bool hasLLVMRelocFlag(uint16_t Type, uint16_t Flag) {
   return (Type & 0xff80) == 0x8000 && detail::AnyLLVMFlags[Type & 0x7f] & Flag;
+}
+
+/// Returns the first number of the counted type \p Type is one of, the form
+/// with the fewest prefix bytes, or \p Type itself.
+inline uint16_t getCountedForm(uint16_t Type) {
+  return hasLLVMRelocFlag(Type, RelocFlag::Counted) ? Type & ~3 : Type;
 }
 
 inline bool mayHaveRelocFlag(uint16_t Type, uint16_t Flag) {
@@ -774,8 +784,7 @@ enum : uint64_t {
 inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
                                     StringRef Symbol = {}, uint64_t Pair = 0) {
   bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
-  if (AMD64 &&
-      (Type == IMAGE_REL_LLVM_MEM_LOAD || Type == IMAGE_REL_LLVM_MEM_LOAD_REX2))
+  if (AMD64 && getCountedForm(Type) == IMAGE_REL_LLVM_MEM_LOAD)
     return isBoundPointerName(Symbol);
   if (Type == IMAGE_REL_LLVM_FUSED_INDEX)
     return true;

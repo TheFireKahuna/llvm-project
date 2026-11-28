@@ -104,7 +104,7 @@
 
 # BAD:      error: bad.obj: .text+0x3: IMAGE_REL_LLVM_MEM_LOAD
 # BAD-NEXT: error: bad.obj: .text+0x9: IMAGE_REL_LLVM_MEM_CALL
-# BAD-NEXT: error: bad.obj: .text+0x10: IMAGE_REL_LLVM_MEM_JUMP_P1
+# BAD-NEXT: error: bad.obj: .text+0x10: IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1
 # BAD-NEXT: error: bad.obj: .text+0x17: IMAGE_REL_LLVM_MEM_LOAD
 # BAD-NEXT: error: bad.obj: .text+0x1d: IMAGE_REL_LLVM_MEM_JUMP_TAIL
 # BAD-NEXT: error: bad.obj: .text+0x24: IMAGE_REL_LLVM_MEM_LOAD_CALL

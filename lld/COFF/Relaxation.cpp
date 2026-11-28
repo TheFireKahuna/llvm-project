@@ -377,11 +377,11 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
         reportRange();
       insn[0] = 0xeb;
       insn[1] = v;
-    } else if (r.type == IMAGE_REL_LLVM_MEM_JUMP_TAIL &&
+    } else if (getCountedForm(r.type) == IMAGE_REL_LLVM_MEM_JUMP_TAIL &&
                (read32(sc, r.offset) & JumpOverJcc)) {
       x86::writeJcc(insn, x86::invertCondition(insn[-2] & 15), true);
-      write32le(insn, v + 2);
-      x86::writeNop(insn + 4, 2);
+      write32le(insn, v + size - 4);
+      x86::writeNop(insn + 4, size - 4);
     } else {
       x86::relaxGotJmp(insn + size - 4, v, size - 6, 0xcc);
     }
@@ -1182,8 +1182,8 @@ struct EditBuilder {
   // A tail jump made direct that a jcc jumps over: the two are one jcc of
   // the opposite condition.
   bool foldsJcc(const Relocation &r) {
-    return r.type == IMAGE_REL_LLVM_MEM_JUMP_TAIL && r.expr == R_LOCAL_JUMP &&
-           (read32(c, r.offset) & JumpOverJcc);
+    return getCountedForm(r.type) == IMAGE_REL_LLVM_MEM_JUMP_TAIL &&
+           r.expr == R_LOCAL_JUMP && (read32(c, r.offset) & JumpOverJcc);
   }
   bool isJump(const Relocation &r) {
     return r.expr == R_JUMP ||

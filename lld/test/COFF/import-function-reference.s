@@ -18,7 +18,7 @@
 # RUN: yaml2obj all-a64.yaml -o all-a64.obj
 # RUN: not %{link} imp.lib all.obj -out:all.dll 2>&1 | FileCheck %s \
 # RUN:   --check-prefix=ALL --implicit-check-not="needs an address" \
-# RUN:   --implicit-check-not='{{_(ADDR64|ADDR32NB_CALL|REL32_CALL|BRANCH_TAIL|BRANCH32|JUMP32|JUMP8|LEA|LEA_OFFSET) needs}}'
+# RUN:   --implicit-check-not='{{_(ADDR64|ADDR32NB_CALL|REL32_CALL|BRANCH_TAIL|BRANCH32|JUMP32|JUMP8|LEA) needs}}'
 # RUN: not %{link} imp-a64.lib all-a64.obj -out:all.dll 2>&1 | FileCheck %s \
 # RUN:   --check-prefix=ALL-A64 --implicit-check-not="needs an address" \
 # RUN:   --implicit-check-not='{{_(ADDR64|ADDR32NB_CALL|REL32_CALL|BRANCH_TAIL|BRANCH26|BRANCH19|BRANCH14|FUSED_CALL|FUSED_JUMP|FUSED_JUMP_TAIL) needs|text\+0x16[8c]:}}'
@@ -239,12 +239,12 @@ sections:
       - { VirtualAddress: 179, SymbolName: fn, Type: IMAGE_REL_LLVM_MEM_JUMP_P1 }
       - { VirtualAddress: 187, SymbolName: fn, Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL }
       - { VirtualAddress: 195, SymbolName: fn, Type: IMAGE_REL_LLVM_MEM_LOAD }
-      - { VirtualAddress: 203, SymbolName: fn, Type: IMAGE_REL_LLVM_MEM_LOAD_REX2 }
+      - { VirtualAddress: 203, SymbolName: fn, Type: IMAGE_REL_LLVM_MEM_LOAD_P1 }
       - { VirtualAddress: 211, SymbolName: fn, Type: IMAGE_REL_LLVM_LEA }
-      - { VirtualAddress: 219, SymbolName: fn, Type: IMAGE_REL_LLVM_LEA_OFFSET }
+      - { VirtualAddress: 219, SymbolName: fn, Type: IMAGE_REL_LLVM_LEA }
       - { VirtualAddress: 227, SymbolName: fn, Type: IMAGE_REL_LLVM_LEA_NARROW }
       - { VirtualAddress: 259, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_READ }
-      - { VirtualAddress: 267, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_READ_REX2 }
+      - { VirtualAddress: 267, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_READ_P1 }
       - { VirtualAddress: 275, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_ACCESS }
       - { VirtualAddress: 283, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_INDEX }
       - { VirtualAddress: 291, SymbolName: fn, Type: IMAGE_REL_LLVM_FUSED_TEST }

@@ -15,10 +15,10 @@
 // The types of branches are pinned in reloc-types-tail-jump.s.
 // The form is stated for a reference to a symbol through RIP with no segment
 // register, and for a call, jump or load only where it has no offset. A
-// call's prefixes are not part of its form. An lea of 64 bits is LEA, or
-// LEA_OFFSET where it has an offset, each _REX2 behind REX2, and one of 16
-// or 32 bits LEA_NARROW, which the bytes before its opcode would not tell
-// the linker. Any other
+// call's prefixes are not part of its form. A load or an lea of 64 bits is
+// MEM_LOAD or LEA, _P1 behind REX2, the lea's field holding its offset, and
+// an lea of 16 or 32 bits LEA_NARROW, which the bytes before its opcode
+// would not tell the linker. Any other
 // field relative to rip is REL32_INSN, which states where its instruction
 // begins (reloc-types-insn.s); one relative to eip and a data field are
 // REL32, as every one is elsewhere.
@@ -28,14 +28,14 @@
 // CHECK:      Section ({{[0-9]+}}) .text {
 // CHECK-NEXT:   0x2 IMAGE_REL_LLVM_MEM_CALL __imp_g
 // CHECK-NEXT:   0x8 IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_g
-// CHECK-NEXT:   0xF IMAGE_REL_LLVM_MEM_JUMP_P1 __imp_g
+// CHECK-NEXT:   0xF IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1 __imp_g
 // CHECK-NEXT:   0x16 IMAGE_REL_LLVM_MEM_LOAD __imp_g
 // CHECK-NEXT:   0x1D IMAGE_REL_LLVM_MEM_LOAD __imp_g
-// CHECK-NEXT:   0x25 IMAGE_REL_LLVM_MEM_LOAD_REX2 __imp_g
+// CHECK-NEXT:   0x25 IMAGE_REL_LLVM_MEM_LOAD_P1 __imp_g
 // CHECK-NEXT:   0x2C IMAGE_REL_LLVM_LEA g
-// CHECK-NEXT:   0x34 IMAGE_REL_LLVM_LEA_REX2 g
-// CHECK-NEXT:   0x3B IMAGE_REL_LLVM_LEA_OFFSET g
-// CHECK-NEXT:   0x43 IMAGE_REL_LLVM_LEA_OFFSET_REX2 g
+// CHECK-NEXT:   0x34 IMAGE_REL_LLVM_LEA_P1 g
+// CHECK-NEXT:   0x3B IMAGE_REL_LLVM_LEA g
+// CHECK-NEXT:   0x43 IMAGE_REL_LLVM_LEA_P1 g
 // CHECK-NEXT:   0x49 IMAGE_REL_LLVM_LEA_NARROW g
 // CHECK-NEXT:   0x50 IMAGE_REL_LLVM_LEA_NARROW g
 // CHECK-NEXT:   0x56 IMAGE_REL_LLVM_LEA_NARROW g
@@ -44,7 +44,7 @@
 // CHECK-NEXT:   0x6B IMAGE_REL_LLVM_REL32_INSN __imp_g
 // CHECK-NEXT:   0x72 IMAGE_REL_LLVM_REL32_INSN __imp_g
 // CHECK-NEXT:   0x7A IMAGE_REL_LLVM_REL32_INSN __imp_g
-// CHECK-NEXT:   0x82 IMAGE_REL_LLVM_REL32_INSN __imp_g
+// CHECK-NEXT:   0x82 IMAGE_REL_LLVM_MEM_JUMP_TAIL_P2 __imp_g
 // CHECK-NEXT:   0x8A IMAGE_REL_LLVM_REL32_INSN __imp_g
 // CHECK-NEXT:   0x91 IMAGE_REL_LLVM_REL32_INSN __imp_g
 // CHECK-NEXT:   0x98 IMAGE_REL_LLVM_REL32_INSN __imp_g
@@ -55,8 +55,8 @@
 // CHECK-NEXT:   0xB5 IMAGE_REL_AMD64_ADDR64 h
 // CHECK-NEXT: }
 // CHECK:      Section ({{[0-9]+}}) .text$p {
-// CHECK-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_P1 __imp_g
-// CHECK-NEXT:   0xB IMAGE_REL_LLVM_REL32_INSN __imp_g
+// CHECK-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1 __imp_g
+// CHECK-NEXT:   0xB IMAGE_REL_LLVM_MEM_JUMP_TAIL_P2 __imp_g
 // CHECK-NEXT:   0x12 IMAGE_REL_AMD64_REL32 __imp_g
 // CHECK-NEXT: }
 
@@ -98,8 +98,8 @@ f:
   .quad h
 
 // A jump's prefixes include a prefix-only instruction before it, and data
-// before it may be prefixes: one prefix is MEM_JUMP_P1, never MEM_JUMP_TAIL,
-// more are REL32_INSN's, and after data the jump keeps REL32.
+// before it may be prefixes: up to three are counted, _P1 to _P3, and after
+// data the jump keeps REL32.
   .section .text$p,"xr"
   ds
   jmpq *__imp_g(%rip)

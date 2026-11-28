@@ -651,7 +651,12 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"reloc_riprel_4byte_call", 0, 32, 0},
       {"reloc_riprel_4byte_jump", 0, 32, 0},
       {"reloc_riprel_4byte_jump_p1", 0, 32, 0},
+      {"reloc_riprel_4byte_jump_p2", 0, 32, 0},
+      {"reloc_riprel_4byte_jump_p3", 0, 32, 0},
       {"reloc_riprel_4byte_tail", 0, 32, 0},
+      {"reloc_riprel_4byte_tail_p1", 0, 32, 0},
+      {"reloc_riprel_4byte_tail_p2", 0, 32, 0},
+      {"reloc_riprel_4byte_tail_p3", 0, 32, 0},
       {"reloc_riprel_4byte_lea", 0, 32, 0},
       {"reloc_riprel_4byte_lea_rex2", 0, 32, 0},
       {"reloc_riprel_4byte_narrow", 0, 32, 0},
@@ -680,7 +685,7 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 }
 
 static unsigned getFixupKindSize(unsigned Kind) {
-  if (X86::isRipRelInsn(Kind))
+  if (X86::isRipRelInsn(Kind) || X86::isRipRelJump(Kind))
     return 4;
   switch (Kind) {
   default:
@@ -700,9 +705,6 @@ static unsigned getFixupKindSize(unsigned Kind) {
   case X86::reloc_riprel_4byte_imm2:
   case X86::reloc_riprel_4byte_imm4:
   case X86::reloc_riprel_4byte_call:
-  case X86::reloc_riprel_4byte_jump:
-  case X86::reloc_riprel_4byte_jump_p1:
-  case X86::reloc_riprel_4byte_tail:
   case X86::reloc_riprel_4byte_lea:
   case X86::reloc_riprel_4byte_lea_rex2:
   case X86::reloc_riprel_4byte_narrow:
@@ -830,9 +832,7 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // relocation beside the span, as does one through a pointer that the
   // linker may write as such a jump.
   if (!IsResolved && States && F.isLinkerRelaxable() &&
-      (IsJump || Fixup.getKind() == X86::reloc_riprel_4byte_jump ||
-       Fixup.getKind() == X86::reloc_riprel_4byte_jump_p1 ||
-       Fixup.getKind() == X86::reloc_riprel_4byte_tail)) {
+      (IsJump || X86::isRipRelJump(Fixup.getKind()))) {
     IsJump = true;
     StatesSpan();
   }

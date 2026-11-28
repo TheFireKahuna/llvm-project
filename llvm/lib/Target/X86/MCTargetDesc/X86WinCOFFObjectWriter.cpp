@@ -91,7 +91,7 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       if (FixupKind == X86::reloc_riprel_4byte_movq_load)
         return COFF::IMAGE_REL_LLVM_FUSED_READ;
       if (FixupKind == X86::reloc_riprel_4byte_movq_load_rex2)
-        return COFF::IMAGE_REL_LLVM_FUSED_READ_REX2;
+        return COFF::IMAGE_REL_LLVM_FUSED_READ_P1;
       if (FixupKind == X86::reloc_riprel_4byte_test)
         return COFF::IMAGE_REL_LLVM_FUSED_TEST;
       Ctx.reportError(Fixup.getLoc(),
@@ -133,6 +133,13 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     if (X86::isRipRelInsn(FixupKind))
       return COFF::IMAGE_REL_LLVM_REL32_INSN |
              (FixupKind - X86::reloc_riprel_4byte_insn);
+    // A jump through a pointer states the prefix bytes before it.
+    if (X86::isRipRelTail(FixupKind))
+      return COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL +
+             (FixupKind - X86::reloc_riprel_4byte_tail);
+    if (X86::isRipRelJump(FixupKind))
+      return COFF::IMAGE_REL_LLVM_MEM_JUMP +
+             (FixupKind - X86::reloc_riprel_4byte_jump);
     switch (FixupKind) {
     case X86::reloc_riprel_4byte_imm1:
       return COFF::IMAGE_REL_AMD64_REL32_1;
@@ -142,19 +149,11 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_REL32_4;
     case X86::reloc_riprel_4byte_call:
       return COFF::IMAGE_REL_LLVM_MEM_CALL;
-    case X86::reloc_riprel_4byte_jump:
-      return COFF::IMAGE_REL_LLVM_MEM_JUMP;
-    case X86::reloc_riprel_4byte_jump_p1:
-      return COFF::IMAGE_REL_LLVM_MEM_JUMP_P1;
-    case X86::reloc_riprel_4byte_tail:
-      return COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL;
-    // The target's constant is the offset less the field's four bytes.
+    // The field of a lea holds its offset.
     case X86::reloc_riprel_4byte_lea:
-      return Target.getConstant() == -4 ? COFF::IMAGE_REL_LLVM_LEA
-                                        : COFF::IMAGE_REL_LLVM_LEA_OFFSET;
+      return COFF::IMAGE_REL_LLVM_LEA;
     case X86::reloc_riprel_4byte_lea_rex2:
-      return Target.getConstant() == -4 ? COFF::IMAGE_REL_LLVM_LEA_REX2
-                                        : COFF::IMAGE_REL_LLVM_LEA_OFFSET_REX2;
+      return COFF::IMAGE_REL_LLVM_LEA_P1;
     case X86::reloc_riprel_4byte_narrow:
       return COFF::IMAGE_REL_LLVM_LEA_NARROW;
     case X86::reloc_jump_4byte_pcrel:
@@ -169,7 +168,7 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_REL32;
     case X86::reloc_riprel_4byte_movq_load_rex2:
       if (HasSiteTypes)
-        return COFF::IMAGE_REL_LLVM_MEM_LOAD_REX2;
+        return COFF::IMAGE_REL_LLVM_MEM_LOAD_P1;
       return COFF::IMAGE_REL_AMD64_REL32;
     case X86::reloc_branch_4byte_pcrel:
       if (HasSiteTypes)

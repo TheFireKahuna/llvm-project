@@ -1,10 +1,12 @@
 # REQUIRES: x86, aarch64
 
 ## A tail jump through a pointer, made direct, is deleted where its target's
-## section follows; framed's (after a pop) and an address-significant
-## forwarder's stay short, a jcc over one is one jcc of the opposite condition
-## in a resized section (over, overmoved), and in a fixed section it stays
-## direct.
+## section follows, with the prefixes its type counts (prefixed); framed's
+## (after a pop) and an address-significant forwarder's stay short, a jcc over
+## one is one jcc of the opposite condition in a resized section (over,
+## overmoved, overprefixed), and in a fixed section it stays direct. A jump
+## behind a prefix that its direct form could not drop stays as compiled
+## (locked).
 
 # RUN: rm -rf %t && split-file %s %t && cd %t
 # DEFINE: %{link} = lld-link -entry:main -subsystem:console -debug:symtab
@@ -29,6 +31,10 @@
 # X64:       <forwarder>:
 # X64-NEXT:  : eb 00 jmp {{.*}} <last>
 # X64-EMPTY:
+# X64:       <overprefixed>:
+# X64-NEXT:  testl %ecx, %ecx
+# X64-NEXT:  : 74 {{..}} je {{.*}} <last>
+# X64-NEXT:  retq
 # X64:       <over>:
 # X64-NEXT:  testl %ecx, %ecx
 # X64-NEXT:  : 74 {{..}} je {{.*}} <last>
@@ -37,6 +43,14 @@
 # X64-NEXT:  testl %ecx, %ecx
 # X64-NEXT:  : 74 {{..}} je {{.*}} <last>
 # X64-NEXT:  retq
+# X64:       <prefixed>:
+# X64-NEXT:  xorl %edx, %edx
+# X64-EMPTY:
+# X64-NEXT:  <post>:
+# X64-NEXT:  retq
+# X64:       <locked>:
+# X64-NEXT:  lock
+# X64-NEXT:  : ff 25 {{.*}} jmpq *{{.*}}
 
 # RUN: llvm-mc -filetype=obj -triple=x86_64-windows-itanium keep.s -o keep.obj
 # RUN: %{link} keep.obj -out:keep.exe
@@ -70,7 +84,7 @@
 # RUN:   -debugtype:cv,fixup -pdb:fixup.pdb
 # RUN: llvm-pdbutil dump -fixups fixup.pdb | FileCheck --check-prefix=FIXUP %s
 
-# FIXUP: 8047 | 0000  | 00001000 | 0000100C
+# FIXUP: 804B | 0000  | 00001000 | 0000100C
 
 #--- fn.inc
 .macro fn name, sect
@@ -126,6 +140,22 @@ overmoved:
   jmpq *__imp_last(%rip)
 1:
   ret
+  fn prefixed, .text$j
+  xorl %edx, %edx
+  rex64 jmpq *__imp_post(%rip)
+  fn post, .text$k
+  ret
+  .section .text$ga,"xr"
+  .globl overprefixed
+overprefixed:
+  testl %ecx, %ecx
+  jne 1f
+  notrack rex64 jmpq *__imp_last(%rip)
+1:
+  ret
+  fn locked, .text$m
+  lock
+  jmpq *__imp_last(%rip)
 
 ## Without the dead read the padding grows and the je no longer reaches.
 #--- keep.s

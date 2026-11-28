@@ -10,7 +10,9 @@
 //   COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags) for a native type,
 //     IMAGE_REL_AMD64_##Name;
 //   COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags) for one of
-//     RelocationTypesLLVM, IMAGE_REL_LLVM_##Name, whose number LLVM.def gives.
+//     RelocationTypesLLVM, IMAGE_REL_LLVM_##Name, whose number LLVM.def gives;
+//   COFF_LLVM_COUNTED_ROW(Name, Min, ...) for the four of a counted type, Min
+//     being the prefix bytes before the opcode of its first.
 // Field is a RelocField, Expr a RelocExpr, Part the RelocPart of the value the
 // field holds, K the bytes between the end of the field
 // and the point a PC-relative value counts from, Use the FusedUse of a fused
@@ -23,6 +25,9 @@
 #endif
 #ifndef COFF_LLVM_ROW
 #define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)
+#endif
+#ifndef COFF_LLVM_COUNTED_ROW
+#define COFF_LLVM_COUNTED_ROW(Name, Min, Field, Expr, Part, K, Use, Flags)
 #endif
 
 // clang-format off
@@ -61,19 +66,13 @@ COFF_LLVM_ROW(BRANCH32,        S32,  PCEnd, Whole,    0, None, 0)
 COFF_LLVM_ROW(JUMP32,          S32,  PCEnd, Whole,    0, None, Resizes)
 COFF_LLVM_ROW(JUMP8,           S8,   PCEnd, Whole,    0, None, Resizes)
 COFF_LLVM_ROW(MEM_CALL,        S32,  PCEnd, Whole,    0, None, Resizes)
-COFF_LLVM_ROW(MEM_JUMP,        S32,  PCEnd, Whole,    0, None, Resizes)
-COFF_LLVM_ROW(MEM_JUMP_P1,     S32,  PCEnd, Whole,    0, None, Resizes)
-COFF_LLVM_ROW(MEM_LOAD,        S32,  PCEnd, Whole,    0, None, Address | NoAddend)
-COFF_LLVM_ROW(MEM_LOAD_REX2,   S32,  PCEnd, Whole,    0, None, Address | NoAddend)
-COFF_LLVM_ROW(LEA,             S32,  PCEnd, Whole,    0, None, Address)
-COFF_LLVM_ROW(LEA_OFFSET,      S32,  PCEnd, Whole,    0, None, Address)
-COFF_LLVM_ROW(MEM_JUMP_TAIL,   S32,  PCEnd, Whole,    0, None, Resizes | NoAddend)
+COFF_LLVM_COUNTED_ROW(MEM_JUMP,      0, S32, PCEnd, Whole, 0, None, Resizes)
+COFF_LLVM_COUNTED_ROW(MEM_JUMP_TAIL, 0, S32, PCEnd, Whole, 0, None, Resizes | NoAddend)
+COFF_LLVM_COUNTED_ROW(MEM_LOAD,      1, S32, PCEnd, Whole, 0, None, Address | NoAddend)
+COFF_LLVM_COUNTED_ROW(LEA,           1, S32, PCEnd, Whole, 0, None, Address)
 COFF_LLVM_ROW(LEA_NARROW,      S32,  PCEnd, Whole,    0, None, Address)
 COFF_LLVM_ROW(MEM_LOAD_CALL,   S32,  PCEnd, Whole,    0, None, Resizes | NoAddend)
-COFF_LLVM_ROW(LEA_REX2,        S32,  PCEnd, Whole,    0, None, Address)
-COFF_LLVM_ROW(LEA_OFFSET_REX2, S32,  PCEnd, Whole,    0, None, Address)
-COFF_LLVM_ROW(FUSED_READ,      S32,  PCEnd, Whole,    0, None, Resizes | Moves | Fused | NoAddend)
-COFF_LLVM_ROW(FUSED_READ_REX2, S32,  PCEnd, Whole,    0, None, Resizes | Moves | Fused | NoAddend)
+COFF_LLVM_COUNTED_ROW(FUSED_READ,    1, S32, PCEnd, Whole, 0, None, Resizes | Moves | Fused | NoAddend)
 COFF_LLVM_ROW(FUSED_ACCESS,    None, None, Whole,  0, Access, Resizes | Moves | Fused)
 COFF_LLVM_ROW(FUSED_INDEX,     None, None, Whole,  0, Index, Moves | Fused)
 COFF_LLVM_ROW(FUSED_TEST,      S32,  PCEnd, Whole,    1, None, Resizes | Moves | Fused)
@@ -86,3 +85,4 @@ COFF_LLVM_ROW(GOTTPOFF32,      S32,  PCEnd, Whole, 0, None, Got)
 
 #undef COFF_RELOC
 #undef COFF_LLVM_ROW
+#undef COFF_LLVM_COUNTED_ROW

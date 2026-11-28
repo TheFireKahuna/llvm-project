@@ -610,7 +610,7 @@ void X86MCCodeEmitter::emitMemModRMByte(
     emitByte(modRMByte(0, RegOpcodeField, 5), CB);
 
     unsigned Opcode = MI.getOpcode();
-    unsigned FixupKind = [&]() {
+    unsigned FixupKind = [&]() -> unsigned {
       // On Windows Itanium and NT-POSIX the relocation type states the form of
       // a call, jump, load or lea that refers to a symbol through RIP with no
       // segment register, and of any other such field where its instruction
@@ -647,12 +647,13 @@ void X86MCCodeEmitter::emitMemModRMByte(
         case X86::JMP64m:
         case X86::JMP64m_REX:
         case X86::JMP64m_NT:
-          if (!HasOffset && NumPrefixes == 0)
-            return MI.getFlags() & X86::IP_TAIL_JUMP
-                       ? X86::reloc_riprel_4byte_tail
-                       : X86::reloc_riprel_4byte_jump;
-          if (!HasOffset && NumPrefixes == 1)
-            return X86::reloc_riprel_4byte_jump_p1;
+          // Data before it may be prefixes of unknown number.
+          if (!HasOffset && NumPrefixes <= 3 &&
+              !(MI.getFlags() & X86::IP_AFTER_UNKNOWN))
+            return (MI.getFlags() & X86::IP_TAIL_JUMP
+                        ? X86::reloc_riprel_4byte_tail
+                        : X86::reloc_riprel_4byte_jump) +
+                   NumPrefixes;
           break;
         // The test of a pointer for zero that states itself as fused.
         case X86::CMP64mi8:
@@ -2081,9 +2082,7 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
     unsigned FixupKind = Fixups.back().getKind();
     if (Opcode == X86::JMP_1 || Opcode == X86::JCC_1 ||
         FixupKind == X86::reloc_riprel_4byte_call ||
-        FixupKind == X86::reloc_riprel_4byte_jump ||
-        FixupKind == X86::reloc_riprel_4byte_jump_p1 ||
-        FixupKind == X86::reloc_riprel_4byte_tail ||
+        X86::isRipRelJump(FixupKind) ||
         FixupKind == X86::reloc_riprel_4byte_test ||
         FixupKind == X86::reloc_tail_4byte_pcrel)
       Fixups.back().setLinkerRelaxable();
