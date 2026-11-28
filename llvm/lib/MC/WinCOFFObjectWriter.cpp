@@ -1156,77 +1156,13 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
 
   Reloc.Data.VirtualAddress += Fixup.getOffset();
 
-  // The *_REL32 relocations are relative to the end of the relocation,
-  // not to the start; AMD64's REL32_1 to REL32_5 to 1 to 5 bytes after it, as
-  // is its fused test, to the byte of immediate after it. So are the
-  // PC-relative LLVM types, whose field has four bytes or, for JUMP8, one. An
-  // AMD64 fused read's field holds no addend, and what its fixup adds is
-  // written as it is.
-  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
-      Reloc.Data.Type >= COFF::IMAGE_REL_AMD64_REL32 &&
-      Reloc.Data.Type <= COFF::IMAGE_REL_AMD64_REL32_5)
-    FixedValue += 4 + Reloc.Data.Type - COFF::IMAGE_REL_AMD64_REL32;
-  else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
-           COFF::isRel32Insn(Reloc.Data.Type))
-    FixedValue += 4 + (Reloc.Data.Type & 15);
-  else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
-           Reloc.Data.Type == COFF::IMAGE_REL_LLVM_BRANCH_TAIL)
-    FixedValue += 4;
-  else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
-           Reloc.Data.Type == COFF::IMAGE_REL_LLVM_FUSED_TEST)
-    FixedValue += 5;
-  else if ((Header.Machine == COFF::IMAGE_FILE_MACHINE_I386 &&
-            Reloc.Data.Type == COFF::IMAGE_REL_I386_REL32) ||
-           (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT &&
-            Reloc.Data.Type == COFF::IMAGE_REL_ARM_REL32) ||
-           (COFF::isAnyArm64(Header.Machine) &&
-            Reloc.Data.Type == COFF::IMAGE_REL_ARM64_REL32) ||
-           Reloc.Data.Type == COFF::IMAGE_REL_LLVM_REL32_CALL ||
-           (Reloc.Data.Type >= COFF::IMAGE_REL_LLVM_BRANCH32 &&
-            Reloc.Data.Type <= COFF::IMAGE_REL_LLVM_LEA_OFFSET_REX2) ||
-           (Header.Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
-            (Reloc.Data.Type == COFF::IMAGE_REL_LLVM_FUSED_READ ||
-             Reloc.Data.Type == COFF::IMAGE_REL_LLVM_FUSED_READ_REX2 ||
-             Reloc.Data.Type == COFF::IMAGE_REL_LLVM_GOTTPOFF32)))
-    FixedValue += Reloc.Data.Type == COFF::IMAGE_REL_LLVM_JUMP8 ? 1 : 4;
-
-  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT) {
-    switch (Reloc.Data.Type) {
-    case COFF::IMAGE_REL_ARM_ABSOLUTE:
-    case COFF::IMAGE_REL_ARM_ADDR32:
-    case COFF::IMAGE_REL_ARM_ADDR32NB:
-    case COFF::IMAGE_REL_ARM_TOKEN:
-    case COFF::IMAGE_REL_ARM_SECTION:
-    case COFF::IMAGE_REL_ARM_SECREL:
-      break;
-    case COFF::IMAGE_REL_ARM_BRANCH11:
-    case COFF::IMAGE_REL_ARM_BLX11:
-    // IMAGE_REL_ARM_BRANCH11 and IMAGE_REL_ARM_BLX11 are only used for
-    // pre-ARMv7, which implicitly rules it out of ARMNT (it would be valid
-    // for Windows CE).
-    case COFF::IMAGE_REL_ARM_BRANCH24:
-    case COFF::IMAGE_REL_ARM_BLX24:
-    case COFF::IMAGE_REL_ARM_MOV32A:
-      // IMAGE_REL_ARM_BRANCH24, IMAGE_REL_ARM_BLX24, IMAGE_REL_ARM_MOV32A are
-      // only used for ARM mode code, which is documented as being unsupported
-      // by Windows on ARM.  Empirical proof indicates that masm is able to
-      // generate the relocations however the rest of the MSVC toolchain is
-      // unable to handle it.
-      llvm_unreachable("unsupported relocation");
-      break;
-    case COFF::IMAGE_REL_ARM_MOV32T:
-      break;
-    case COFF::IMAGE_REL_ARM_BRANCH20T:
-    case COFF::IMAGE_REL_ARM_BRANCH24T:
-    case COFF::IMAGE_REL_ARM_BLX23T:
-      // IMAGE_REL_BRANCH20T, IMAGE_REL_ARM_BRANCH24T, IMAGE_REL_ARM_BLX23T all
-      // perform a 4 byte adjustment to the relocation.  Relative branches are
-      // offset by 4 on ARM, however, because there is no RELA relocations, all
-      // branches are offset by 4.
-      FixedValue = FixedValue + 4;
-      break;
-    }
-  }
+  // A PC-relative field counts from its end, or from some bytes after it.
+  if (const COFF::RelocRow *Row =
+          COFF::getRelocRow(Header.Machine, Reloc.Data.Type);
+      Row && Row->Expr == COFF::RelocExpr::PCEnd)
+    FixedValue +=
+        COFF::getRelocFieldSize(Row->Field) +
+        (COFF::isRel32Insn(Reloc.Data.Type) ? Reloc.Data.Type & 15 : Row->K);
 
   // The fixed value never makes sense for section indices, ignore it.
   if (Fixup.getKind() == FK_SecRel_2)

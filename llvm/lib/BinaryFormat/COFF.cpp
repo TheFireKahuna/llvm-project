@@ -93,33 +93,17 @@ bool llvm::COFF::isGuardCFAddressTakingSection(StringRef SectionName) {
          !SectionName.ends_with("_$fo_rvas$");
 }
 
-bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
-                                                  uint16_t Type) {
-  if (relocationNamesNoSymbol(Type))
-    return false;
-  switch (Machine) {
-  case IMAGE_FILE_MACHINE_I386:
-    return Type != IMAGE_REL_I386_REL32;
-  case IMAGE_FILE_MACHINE_AMD64:
-  case IMAGE_FILE_MACHINE_ARM64:
-    // A type's row states whether it does; a fork type of another machine
-    // takes no address.
-    if (const RelocRow *R = getRelocRow(Machine, Type))
-      return R->has(RelocFlag::Address);
-    return !(Type >> 15);
-  default:
-    return true;
-  }
-}
-
 namespace {
-// A field of up to two bit ranges in a little-endian word: the value's low
-// Width0 bits at bit Low0, the next Width1 bits at Low1, counting units of
-// 1 << Scale bytes.
+// A field of up to eight bit ranges in a little-endian word, filled from the
+// value's low bits up, after Shift low bits are dropped; a value must be a
+// multiple of 1 << AlignLog2. A Thumb branch's J1 and J2 bits are the
+// complements of its I1 and I2 bits exclusive-or its sign.
 struct FieldBits {
-  uint8_t Bytes, Scale;
-  bool Signed;
-  uint8_t Low0, Width0, Low1, Width1;
+  uint8_t Bytes, Shift, AlignLog2;
+  bool Signed, ThumbJ;
+  struct {
+    uint8_t Low, Width;
+  } Ranges[8];
 };
 } // namespace
 
@@ -127,36 +111,59 @@ struct FieldBits {
 // field read otherwise.
 // clang-format off
 static constexpr FieldBits FieldsBits[] = {
-    {0, 0, false, 0, 0, 0, 0},   // None
-    {0, 0, false, 0, 0, 0, 0},   // Unsupported
-    {1, 0, true, 0, 8, 0, 0},    // S8
-    {1, 0, false, 0, 8, 0, 0},   // U8
-    {2, 0, true, 0, 16, 0, 0},   // S16
-    {2, 0, false, 0, 16, 0, 0},  // U16
-    {4, 0, true, 0, 32, 0, 0},   // S32
-    {4, 0, false, 0, 32, 0, 0},  // U32
-    {8, 0, true, 0, 64, 0, 0},   // S64
-    {1, 2, false, 0, 8, 0, 0},   // Words8
-    {2, 2, false, 0, 16, 0, 0},  // Words16
-    {4, 2, false, 0, 18, 0, 0},  // Words18
-    {2, 0, false, 0, 8, 12, 4},  // Epilog
-    {0, 0, false, 0, 0, 0, 0},   // ULEB
-    {0, 0, false, 0, 0, 0, 0},   // SLEB
-    {4, 0, false, 10, 12, 0, 0}, // Imm12
-    {0, 0, false, 0, 0, 0, 0},   // Imm12Ldr
-    {4, 0, true, 29, 2, 5, 19},  // Adr21
-    {4, 2, true, 0, 26, 0, 0},   // Br26
-    {4, 2, true, 5, 19, 0, 0},   // Br19
-    {4, 2, true, 5, 14, 0, 0},   // Br14
-    {4, 0, false, 5, 16, 0, 0},  // Movw16
-    {0, 0, false, 0, 0, 0, 0},   // LogImm
+    {0, 0, 0, false, false, {}},                          // None
+    {1, 0, 0, true, false, {{0, 8}}},                     // S8
+    {1, 0, 0, false, false, {{0, 8}}},                    // U8
+    {1, 0, 0, false, false, {{0, 7}}},                    // U7
+    {2, 0, 0, true, false, {{0, 16}}},                    // S16
+    {2, 0, 0, false, false, {{0, 16}}},                   // U16
+    {4, 0, 0, true, false, {{0, 32}}},                    // S32
+    {4, 0, 0, false, false, {{0, 32}}},                   // U32
+    {8, 0, 0, true, false, {{0, 64}}},                    // S64
+    {1, 2, 2, false, false, {{0, 8}}},                    // Words8
+    {2, 2, 2, false, false, {{0, 16}}},                   // Words16
+    {4, 2, 2, false, false, {{0, 18}}},                   // Words18
+    {2, 0, 0, false, false, {{0, 8}, {12, 4}}},           // Epilog
+    {0, 0, 0, false, false, {}},                          // ULEB
+    {0, 0, 0, false, false, {}},                          // SLEB
+    {4, 0, 0, false, false, {{10, 12}}},                  // Imm12
+    {0, 0, 0, false, false, {}},                          // Imm12Ldr
+    {4, 0, 0, true, false, {{29, 2}, {5, 19}}},           // Adr21
+    {4, 2, 2, true, false, {{0, 26}}},                    // Br26
+    {4, 2, 2, true, false, {{5, 19}}},                    // Br19
+    {4, 2, 2, true, false, {{5, 14}}},                    // Br14
+    {4, 0, 0, false, false, {{5, 16}}},                   // Movw16
+    {0, 0, 0, false, false, {}},                          // LogImm
+    {4, 1, 0, true, false,
+     {{16, 11}, {0, 6}, {27, 1}, {29, 1}, {10, 1}}},      // ThumbBr20
+    {4, 1, 0, true, true,
+     {{16, 11}, {0, 10}, {27, 1}, {29, 1}, {10, 1}}},     // ThumbBr24
+    {8, 0, 0, false, false,
+     {{16, 8}, {28, 3}, {10, 1}, {0, 4},
+      {48, 8}, {60, 3}, {42, 1}, {32, 4}}},               // ThumbMov32
+    {4, 2, 2, false, false, {{0, 26}}},                   // MipsJmp
+    {2, 16, 0, false, false, {{0, 16}}},                  // Hi16
 };
 // clang-format on
-static_assert(std::size(FieldsBits) == size_t(COFF::RelocField::LogImm) + 1);
+static_assert(std::size(FieldsBits) == size_t(COFF::RelocField::Hi16) + 1);
 
 static const FieldBits *getFieldBits(COFF::RelocField F) {
   const FieldBits &B = FieldsBits[size_t(F)];
   return B.Bytes ? &B : nullptr;
+}
+
+static unsigned getWidth(const FieldBits &B) {
+  unsigned W = 0;
+  for (auto R : B.Ranges)
+    W += R.Width;
+  return W;
+}
+
+// A Thumb branch's I1 and I2, bits 22 and 21 of its halfword count, are
+// stored as J1 and J2; the map is its own inverse.
+static uint64_t flipThumbJ(uint64_t X) {
+  uint64_t S = X >> 23 & 1;
+  return X ^ ((S ^ 1) * 0x600000);
 }
 
 static uint64_t readWord(const uint8_t *P, unsigned Bytes) {
@@ -189,9 +196,11 @@ int64_t COFF::readRelocField(RelocField F, ArrayRef<uint8_t> Field) {
     return decodeULEB128(Field.data(), nullptr, Field.end());
   case RelocField::SLEB:
     return decodeSLEB128(Field.data(), nullptr, Field.end());
+  // A load or store's offset, as the addend of a PAIR, is a signed byte
+  // count of 12 bits; a page offset takes its low 12 bits alike.
   case RelocField::Imm12Ldr: {
     uint32_t Insn = support::endian::read32le(Field.data());
-    return int64_t((Insn >> 10) & 0xfff) << getLdrScale(Insn);
+    return SignExtend64<12>(((Insn >> 10) & 0xfff) << getLdrScale(Insn));
   }
   default:
     break;
@@ -199,12 +208,17 @@ int64_t COFF::readRelocField(RelocField F, ArrayRef<uint8_t> Field) {
   const FieldBits *B = getFieldBits(F);
   if (!B)
     return 0;
-  uint64_t W = readWord(Field.data(), B->Bytes);
-  uint64_t X = W >> B->Low0 & maskTrailingOnes<uint64_t>(B->Width0);
-  if (B->Width1)
-    X |= (W >> B->Low1 & maskTrailingOnes<uint64_t>(B->Width1)) << B->Width0;
-  unsigned Width = B->Width0 + B->Width1;
-  return (B->Signed ? SignExtend64(X, Width) : int64_t(X)) * (1 << B->Scale);
+  uint64_t W = readWord(Field.data(), B->Bytes), X = 0;
+  unsigned At = 0;
+  for (auto R : B->Ranges) {
+    if (R.Width)
+      X |= (W >> R.Low & maskTrailingOnes<uint64_t>(R.Width)) << At;
+    At += R.Width;
+  }
+  if (B->ThumbJ)
+    X = flipThumbJ(X);
+  return (B->Signed ? SignExtend64(X, At) : int64_t(X)) *
+         (int64_t(1) << B->Shift);
 }
 
 bool COFF::relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
@@ -236,9 +250,9 @@ bool COFF::relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
   const FieldBits *B = getFieldBits(F);
   if (!B)
     return true;
-  Aligned = !(V & ((1 << B->Scale) - 1));
-  int64_t W = V >> B->Scale;
-  unsigned Width = B->Width0 + B->Width1;
+  Aligned = !(V & ((1 << B->AlignLog2) - 1));
+  int64_t W = V >> B->Shift;
+  unsigned Width = getWidth(*B);
   return B->Signed ? isIntN(Width, W) : isUIntN(Width, W);
 }
 
@@ -272,14 +286,258 @@ void COFF::writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
   const FieldBits *B = getFieldBits(F);
   if (!B)
     return;
-  uint64_t X = uint64_t(V >> B->Scale);
-  uint64_t M0 = maskTrailingOnes<uint64_t>(B->Width0);
-  uint64_t M1 = maskTrailingOnes<uint64_t>(B->Width1);
+  uint64_t X = uint64_t(V >> B->Shift);
+  if (B->ThumbJ)
+    X = flipThumbJ(X);
   uint64_t W = readWord(P, B->Bytes);
-  W = (W & ~(M0 << B->Low0)) | (X & M0) << B->Low0;
-  if (B->Width1)
-    W = (W & ~(M1 << B->Low1)) | (X >> B->Width0 & M1) << B->Low1;
+  for (auto R : B->Ranges) {
+    if (!R.Width)
+      break;
+    uint64_t M = maskTrailingOnes<uint64_t>(R.Width);
+    W = (W & ~(M << R.Low)) | (X & M) << R.Low;
+    X = R.Width == 64 ? 0 : X >> R.Width;
+  }
   writeWord(P, B->Bytes, W);
+}
+
+// Each machine's rows, indexed by number: the native types', and AMD64's and
+// ARM64's LLVM types' by their low seven bits.
+template <size_t N> struct RelocRows {
+  COFF::RelocRow R[N];
+};
+
+#define COFF_RELOC_ROW(Index, Type, Name, Field, Expr, Part, K, Use, Flags)    \
+  T.R[Index] = {Type,                                                          \
+                COFF::RelocField::Field,                                       \
+                COFF::RelocExpr::Expr,                                         \
+                COFF::RelocPart::Part,                                         \
+                K,                                                             \
+                COFF::FusedUse::Use,                                           \
+                Flags,                                                         \
+                Name};
+static constexpr RelocRows<64> makeNativeRows(uint16_t Machine) {
+  using namespace COFF::RelocFlag;
+  RelocRows<64> T;
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
+                 Flags)
+  switch (Machine) {
+  case COFF::IMAGE_FILE_MACHINE_AMD64: {
+#define MachinePrefix "IMAGE_REL_AMD64_"
+#include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
+#undef MachinePrefix
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_ARM64: {
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
+                 Flags)
+#define MachinePrefix "IMAGE_REL_ARM64_"
+#include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
+#undef MachinePrefix
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_I386: {
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
+                 Flags)
+#define MachinePrefix "IMAGE_REL_I386_"
+#include "llvm/BinaryFormat/COFFRelocs/I386.def"
+#undef MachinePrefix
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_ARMNT: {
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
+                 Flags)
+#define MachinePrefix "IMAGE_REL_ARM_"
+#include "llvm/BinaryFormat/COFFRelocs/ARM.def"
+#undef MachinePrefix
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_R4000: {
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
+                 Flags)
+#define MachinePrefix "IMAGE_REL_MIPS_"
+#include "llvm/BinaryFormat/COFFRelocs/MIPS.def"
+#undef MachinePrefix
+    break;
+  }
+  }
+  return T;
+}
+
+static constexpr RelocRows<128> makeLLVMRows(uint16_t Machine) {
+  using namespace COFF::RelocFlag;
+  RelocRows<128> T;
+#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)                  \
+  COFF_RELOC_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f,                           \
+                 COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, Field,  \
+                 Expr, Part, K, Use, Flags)
+  if (Machine == COFF::IMAGE_FILE_MACHINE_AMD64) {
+#include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
+  } else {
+#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)                  \
+  COFF_RELOC_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f,                           \
+                 COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, Field,  \
+                 Expr, Part, K, Use, Flags)
+#include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
+  }
+  return T;
+}
+#undef COFF_RELOC_ROW
+
+static constexpr RelocRows<64> AMD64Native =
+    makeNativeRows(COFF::IMAGE_FILE_MACHINE_AMD64);
+static constexpr RelocRows<64> ARM64Native =
+    makeNativeRows(COFF::IMAGE_FILE_MACHINE_ARM64);
+static constexpr RelocRows<64> I386Native =
+    makeNativeRows(COFF::IMAGE_FILE_MACHINE_I386);
+static constexpr RelocRows<64> ARMNative =
+    makeNativeRows(COFF::IMAGE_FILE_MACHINE_ARMNT);
+static constexpr RelocRows<64> MIPSNative =
+    makeNativeRows(COFF::IMAGE_FILE_MACHINE_R4000);
+static constexpr RelocRows<128> AMD64LLVM =
+    makeLLVMRows(COFF::IMAGE_FILE_MACHINE_AMD64);
+static constexpr RelocRows<128> ARM64LLVM =
+    makeLLVMRows(COFF::IMAGE_FILE_MACHINE_ARM64);
+
+// REL32_INSN's row; its K is the type's low four bits.
+static constexpr COFF::RelocRow Rel32InsnRow = {COFF::IMAGE_REL_LLVM_REL32_INSN,
+                                                COFF::RelocField::S32,
+                                                COFF::RelocExpr::PCEnd,
+                                                COFF::RelocPart::Whole,
+                                                0,
+                                                COFF::FusedUse::None,
+                                                0,
+                                                "IMAGE_REL_LLVM_REL32_INSN"};
+
+namespace {
+struct MachineRows {
+  const COFF::RelocRow *Native = nullptr, *LLVM = nullptr;
+};
+} // namespace
+
+static MachineRows getMachineRows(uint16_t Machine) {
+  switch (Machine) {
+  case COFF::IMAGE_FILE_MACHINE_AMD64:
+    return {AMD64Native.R, AMD64LLVM.R};
+  case COFF::IMAGE_FILE_MACHINE_I386:
+    return {I386Native.R, nullptr};
+  case COFF::IMAGE_FILE_MACHINE_ARMNT:
+    return {ARMNative.R, nullptr};
+  case COFF::IMAGE_FILE_MACHINE_R4000:
+    return {MIPSNative.R, nullptr};
+  default:
+    if (COFF::isAnyArm64(Machine))
+      return {ARM64Native.R, ARM64LLVM.R};
+    return {};
+  }
+}
+
+const COFF::RelocRow *COFF::getRelocRow(uint16_t Machine, uint16_t Type) {
+  MachineRows M = getMachineRows(Machine);
+  const RelocRow *R =
+      !M.Native                             ? nullptr
+      : Type < 64                           ? &M.Native[Type]
+      : (Type & 0xff80) == 0x8000 && M.LLVM ? &M.LLVM[Type & 0x7f]
+      : Machine == IMAGE_FILE_MACHINE_AMD64 && isRel32Insn(Type) ? &Rel32InsnRow
+                                                                 : nullptr;
+  return R && R->Name ? R : nullptr;
+}
+
+void COFF::forEachRelocRow(uint16_t Machine,
+                           function_ref<void(const RelocRow &)> F) {
+  MachineRows M = getMachineRows(Machine);
+  for (const RelocRow *Rows : {M.Native, M.LLVM})
+    for (size_t I = 0, E = Rows == M.LLVM ? 128 : 64; Rows && I != E; ++I)
+      if (Rows[I].Name)
+        F(Rows[I]);
+}
+
+bool COFF::hasLLVMRelocFlag(uint16_t Type, uint16_t Flag) {
+  if ((Type & 0xff80) != 0x8000)
+    return false;
+  const RelocRow &A = AMD64LLVM.R[Type & 0x7f], &B = ARM64LLVM.R[Type & 0x7f];
+  return (A.Name && A.has(Flag)) || (B.Name && B.has(Flag));
+}
+
+bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
+                                                  uint16_t Type) {
+  if (relocationNamesNoSymbol(Type))
+    return false;
+  // A type's row states whether it does; a fork type of another machine
+  // takes no address. ARM64EC and ARM64X objects count every type.
+  if (isAnyArm64(Machine) && Machine != IMAGE_FILE_MACHINE_ARM64)
+    return true;
+  if (const RelocRow *R = getRelocRow(Machine, Type))
+    return R->has(RelocFlag::Address);
+  return !(Type >> 15) || !getMachineRows(Machine).Native;
+}
+
+unsigned COFF::getRelocFieldSize(RelocField F) {
+  if (F == RelocField::Imm12Ldr || F == RelocField::LogImm)
+    return 4;
+  return FieldsBits[size_t(F)].Bytes;
+}
+
+// Returns false where Field does not hold the instructions a field of form F
+// is in: a movw and a movt, each with a Thumb-2 immediate.
+static bool hasFieldInstructions(COFF::RelocField F, ArrayRef<uint8_t> Field) {
+  if (F != COFF::RelocField::ThumbMov32)
+    return true;
+  using support::endian::read16le;
+  auto IsMov = [&](unsigned At, uint16_t Op) {
+    return (read16le(&Field[At]) & 0xfbf0) == Op &&
+           !(read16le(&Field[At + 2]) & 0x8000);
+  };
+  return IsMov(0, 0xf240) && IsMov(4, 0xf2c0);
+}
+
+COFF::RelocFit COFF::applyReloc(const RelocRow &Row, uint16_t Type,
+                                MutableArrayRef<uint8_t> Field, int64_t S,
+                                int64_t P, uint64_t ImageBase) {
+  if (!hasFieldInstructions(Row.Field, Field))
+    return RelocFit::BadInstruction;
+  int64_t V =
+      S + (Row.has(RelocFlag::NoAddend) ? 0 : readRelocField(Row.Field, Field));
+  switch (Row.Expr) {
+  case RelocExpr::VA:
+    V += ImageBase;
+    break;
+  case RelocExpr::PC:
+    V -= P;
+    break;
+  case RelocExpr::PCEnd:
+    V -= P + getRelocFieldSize(Row.Field) +
+         (isRel32Insn(Type) ? Type & 15 : Row.K);
+    break;
+  case RelocExpr::Page:
+    V = (V >> 12) - (P >> 12);
+    break;
+  default:
+    break;
+  }
+  switch (Row.Part) {
+  case RelocPart::Whole:
+    break;
+  case RelocPart::Lo12:
+    V &= 0xfff;
+    break;
+  case RelocPart::Hi12:
+    V >>= 12;
+    break;
+  case RelocPart::Hi16:
+    V >>= 16;
+    break;
+  }
+  bool Aligned;
+  bool Fits = relocFieldFits(Row.Field, V, Field, Aligned);
+  writeRelocField(Row.Field, Field, V);
+  return !Aligned                            ? RelocFit::Misaligned
+         : Fits || Row.has(RelocFlag::Wraps) ? RelocFit::Fits
+                                             : RelocFit::OutOfRange;
 }
 
 llvm::StringRef llvm::COFF::getLLVMRelocName(uint16_t Machine, uint16_t Type) {

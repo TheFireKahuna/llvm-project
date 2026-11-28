@@ -618,14 +618,20 @@ public:
       else if (machine == AMD64)
         write32le(loc, s - p - 4);
       else if ((insn & 0x1f000000) == 0x10000000)
-        applyArm64Addr(loc, s, p, insn >> 31 ? 12 : 0);
+        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, loc,
+                      insn >> 31 ? IMAGE_REL_ARM64_PAGEBASE_REL21
+                                 : IMAGE_REL_ARM64_REL21,
+                      s, p);
       else if ((insn & 0x7c000000) == 0x14000000) {
         write32le(loc, insn & 0xfc000000);
-        applyArm64Branch26(loc, s - p);
+        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, loc, IMAGE_REL_ARM64_BRANCH26,
+                      s - p, 0);
       } else if ((insn & 0x3b000000) == 0x39000000)
-        applyArm64Ldr(loc, s & 0xfff);
+        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, loc,
+                      IMAGE_REL_ARM64_PAGEOFFSET_12L, s, 0);
       else
-        applyArm64Imm(loc, s & 0xfff, 0);
+        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, loc,
+                      IMAGE_REL_ARM64_PAGEOFFSET_12A, s, 0);
     }
   }
 
@@ -727,8 +733,10 @@ public:
 
   void writeTo(uint8_t *buf) const override {
     memcpy(buf, thunkARM, sizeof(thunkARM));
-    applyMOV32T(buf + 0, imp->getRVA() + ctx.config.imageBase);
-    applyBranch24T(buf + 8, tailMerge->getRVA() - rva - 12);
+    relocateNoSym(ARMNT, buf + 0, IMAGE_REL_ARM_MOV32T,
+                  imp->getRVA() + ctx.config.imageBase, 0);
+    relocateNoSym(ARMNT, buf + 8, IMAGE_REL_ARM_BRANCH24T, tailMerge->getRVA(),
+                  rva + 8);
   }
 
   void getBaserels(std::vector<Baserel> *res) override {
@@ -754,8 +762,10 @@ public:
 
   void writeTo(uint8_t *buf) const override {
     memcpy(buf, tailMergeARM, sizeof(tailMergeARM));
-    applyMOV32T(buf + 14, desc->getRVA() + ctx.config.imageBase);
-    applyBranch24T(buf + 22, helper->getRVA() - rva - 26);
+    relocateNoSym(ARMNT, buf + 14, IMAGE_REL_ARM_MOV32T,
+                  desc->getRVA() + ctx.config.imageBase, 0);
+    relocateNoSym(ARMNT, buf + 22, IMAGE_REL_ARM_BRANCH24T, helper->getRVA(),
+                  rva + 22);
   }
 
   void getBaserels(std::vector<Baserel> *res) override {
@@ -1364,14 +1374,18 @@ void DelayGuardA64Chunk::writeTo(uint8_t *buf) const {
   };
   auto adrp = [&](uint32_t insn, uint64_t s, bool add) {
     put(insn);
-    applyArm64Addr(buf - 4, s, p - 4, 12);
+    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf - 4,
+                  IMAGE_REL_ARM64_PAGEBASE_REL21, s, p - 4);
     if (add)
-      put(0x91000000 | reg * 33), applyArm64Imm(buf - 4, s & 0xfff, 0);
+      put(0x91000000 | reg * 33),
+          relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf - 4,
+                        IMAGE_REL_ARM64_PAGEOFFSET_12A, s, 0);
   };
   for (const DelayGuardChunk::Gate &g : gates) {
     adrp(0x90000000 | reg, g.gate->getRVA(), false);
     put(0xf9400000 | reg * 33);
-    applyArm64Ldr(buf - 4, g.gate->getRVA() & 0xfff);
+    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf - 4,
+                  IMAGE_REL_ARM64_PAGEOFFSET_12L, g.gate->getRVA(), 0);
     put(0x36000000 | (getBlock() / 4 - 2) << 5 | reg);
     if (farAdr) {
       adrp(0x90000000 | reg, site, true);
@@ -1379,19 +1393,22 @@ void DelayGuardA64Chunk::writeTo(uint8_t *buf) const {
       if (!isInt<21>(site - p))
         Err(sc->file->symtab.ctx) << sc->getSectionName() << " of " << sc->file
                                   << " is over 1 MB, beyond its guard's adr";
-      put(0x10000000 | reg), applyArm64Addr(buf - 4, site, p - 4, 0);
+      put(0x10000000 | reg), relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf - 4,
+                                           IMAGE_REL_ARM64_REL21, site, p - 4);
     }
     put(0xa9bf03fe | reg << 10);
     put(0x94000000);
-    applyArm64Branch26(buf - 4,
-                       (farCall ? getRVA() + getSize() - 12 * (gates.end() - &g)
-                                : g.ensure->getRVA()) -
-                           (p - 4));
+    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf - 4, IMAGE_REL_ARM64_BRANCH26,
+                  (farCall ? getRVA() + getSize() - 12 * (gates.end() - &g)
+                           : g.ensure->getRVA()) -
+                      (p - 4),
+                  0);
     put(0xf84107fe);
   }
   adrp(read32le(sc->getContents().data() + r.offset), target->getRVA(), false);
   put(0x14000000);
-  applyArm64Branch26(buf - 4, back - (p - 4));
+  relocateNoSym(IMAGE_FILE_MACHINE_ARM64, buf - 4, IMAGE_REL_ARM64_BRANCH26,
+                back - (p - 4), 0);
   for (const DelayGuardChunk::Gate &g :
        farCall ? gates : ArrayRef<DelayGuardChunk::Gate>()) {
     adrp(0x90000000 | reg, g.ensure->getRVA(), true);

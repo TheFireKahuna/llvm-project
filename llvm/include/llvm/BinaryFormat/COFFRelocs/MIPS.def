@@ -1,0 +1,35 @@
+//===- COFFRelocs/MIPS.def - MIPS COFF relocation types ---------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Every relocation type of a MIPS object, in AMD64.def's form.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef COFF_RELOC
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)
+#endif
+
+// clang-format off
+COFF_RELOC(ABSOLUTE,  0x0000, None,        None,   Whole, 0, None, NoSymbol)
+COFF_RELOC(REFHALF,   0x0001, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(REFWORD,   0x0002, S32,         VA,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(JMPADDR,   0x0003, MipsJmp,     VA,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(REFHI,     0x0004, Hi16,        VA,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(REFLO,     0x0005, U16,         VA,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(GPREL,     0x0006, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(LITERAL,   0x0007, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(SECTION,   0x000A, U16,         SecIdx, Whole, 0, None, Address | Wraps)
+COFF_RELOC(SECREL,    0x000B, U32,         SecRel, Whole, 0, None, Address)
+COFF_RELOC(SECRELLO,  0x000C, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(SECRELHI,  0x000D, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(JMPADDR16, 0x0010, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(REFWORDNB, 0x0022, S32,         RVA,    Whole, 0, None, Address | Wraps)
+COFF_RELOC(PAIR,      0x0025, None,        None,   Whole, 0, None, Address)
+// clang-format on
+
+#undef COFF_RELOC

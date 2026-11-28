@@ -29,7 +29,11 @@ TEST(COFFRelocTest, RowsByMachine) {
   // An LLVM type is a row only on the machines that have it.
   EXPECT_TRUE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_SSPAN32));
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_SSPAN32));
-  EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_I386, IMAGE_REL_I386_DIR32));
+  EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_POWERPC, 1));
+  const RelocRow *Mov =
+      getRelocRow(IMAGE_FILE_MACHINE_ARMNT, IMAGE_REL_ARM_MOV32T);
+  ASSERT_TRUE(Mov);
+  EXPECT_STREQ(Mov->Name, "IMAGE_REL_ARM_MOV32T");
   // REL32_INSN states its K in its low bits.
   const RelocRow *I =
       getRelocRow(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_REL32_INSN | 0x31);

@@ -294,9 +294,11 @@ static unsigned writeTlsBase(const SectionChunk &sc, const uint8_t *in,
   uint32_t t = read32le(in) & 31, tp = read32le(in + 8) >> 5 & 31;
   if (form == TlsForm::Direct) { // adrp and ldr of the place; add t, tp, t
     write32le(out, 0x90000000 | t);
-    applyArm64Addr(out, place, rva, 12);
+    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, out, IMAGE_REL_ARM64_PAGEBASE_REL21,
+                  place, rva);
     write32le(out + 4, 0xf9400000 | t << 5 | t);
-    applyArm64Ldr(out + 4, place & 0xfff);
+    relocateNoSym(IMAGE_FILE_MACHINE_ARM64, out + 4,
+                  IMAGE_REL_ARM64_PAGEOFFSET_12L, place, 0);
     write32le(out + 8, getTlsAdd(in));
     n = 12;
   } else { // add t, tp, #C; ldr t, [tp, #H]
@@ -356,7 +358,8 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
                                           0x03ffffff));
     if (!x64) {
       write32le(off, call ? 0x94000000 : 0x14000000);
-      return applyArm64Branch26(off, rva() - p);
+      return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                           IMAGE_REL_ARM64_BRANCH26, rva() - p, 0);
     }
     const coff_relocation &rel = sc.getRelocs()[i];
     unsigned size = before + getBytesFrom(sc, rel);
@@ -478,10 +481,12 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
            : write32le(off,
                        0xd2800000 | abs->getVA() << 5 | (read32le(off) & 31));
     else if (adrp)
-      applyArm64Addr(off, target->getRVA(), p, 12);
+      relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                    IMAGE_REL_ARM64_PAGEBASE_REL21, target->getRVA(), p);
     else
       write32le(off, 0x91000000 | (read32le(off) & 0x3ff)),
-          applyArm64Imm(off, target->getRVA() & 0xfff, 0);
+          relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                        IMAGE_REL_ARM64_PAGEOFFSET_12A, target->getRVA(), 0);
     return;
   }
   case R_PAGEOFF: {
@@ -491,9 +496,9 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
     return write32le(off, insn);
   }
   case R_SITE_PAGE:
-    return applyArm64Addr(
-        off, rva() + getSiteOffset(read32(sc, r.offset + 8), (&r)[2].type), p,
-        12);
+    return relocateNoSym(
+        IMAGE_FILE_MACHINE_ARM64, off, IMAGE_REL_ARM64_PAGEBASE_REL21,
+        rva() + getSiteOffset(read32(sc, r.offset + 8), (&r)[2].type), p);
   // A literal load of what the access reads, where it has that form in reach.
   case R_LITERAL_ACCESS: {
     aarch64::Ldr l;
@@ -515,15 +520,18 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
       return write32le(off, rva() - p - 4);
     }
     if (r.type == IMAGE_REL_ARM64_PAGEBASE_REL21)
-      return applyArm64Addr(off, rva(), p, 12);
+      return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                           IMAGE_REL_ARM64_PAGEBASE_REL21, rva(), p);
     write32le(off, 0xf9400000 | (read32le(off) & 0x3ff));
-    return applyArm64Ldr(off, rva() & 0xfff);
+    return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                         IMAGE_REL_ARM64_PAGEOFFSET_12L, rva(), 0);
   // A guarded site is a call of its guard's leaf, then padding; an ARM64
   // adrp a b to its guard.
   case R_GUARD_CALL: {
     if (!x64) {
       write32le(off, 0x14000000);
-      return applyArm64Branch26(off, rva() - p);
+      return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                           IMAGE_REL_ARM64_BRANCH26, rva() - p, 0);
     }
     DelayGuardChunk *g = toDelayGuard(r.sym);
     unsigned before = g->before,
@@ -564,7 +572,8 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
   switch (load ? ChainSite::None : getChainSite(sc, i)) {
   case ChainSite::Place: // ldr place, [p, :lo12:place]
     write32le(off, 0xf9400000 | n << 5 | d);
-    return applyArm64Ldr(off, s & 0xfff);
+    return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                         IMAGE_REL_ARM64_PAGEOFFSET_12L, s, 0);
   case ChainSite::Base: // add t, tp, #C
     return write32le(off, 0x91000000 | (place > 0xfff) << 22 |
                               (place > 0xfff ? place >> 12 : place) << 10 |
@@ -575,11 +584,14 @@ static void writeSite(const SectionChunk &sc, size_t i, const Relocation &r,
   if (load &&
       (r.sym == file->symtab.keySym || isa<DefinedLocalImport>(r.sym))) {
     write32le(off, 0xf9400000 | (w & 0x3ff));
-    return applyArm64Ldr(off, s & 0xfff);
+    return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                         IMAGE_REL_ARM64_PAGEOFFSET_12L, s, 0);
   }
   if (load ? w >> 30 == 3 : !(fact & 12)) {
     if (load)
-      write32le(off, 0x90000000 | (w & 31)), applyArm64Addr(off, s, p, 12);
+      write32le(off, 0x90000000 | (w & 31)),
+          relocateNoSym(IMAGE_FILE_MACHINE_ARM64, off,
+                        IMAGE_REL_ARM64_PAGEBASE_REL21, s, p);
     else if (addPageOffset(w, IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL, s, false))
       write32le(off, w);
     else
@@ -773,15 +785,18 @@ static void writeEdit(const SectionChunk &c, const ScannedSection &s,
       uint32_t reg = g->reg;
       for (auto [i, gate] : llvm::enumerate(g->gates)) {
         write32le(p, 0x90000000 | reg);
-        applyArm64Addr(p, gate.gate->getRVA(), rva, 12);
+        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, p,
+                      IMAGE_REL_ARM64_PAGEBASE_REL21, gate.gate->getRVA(), rva);
         write32le(p + 4, 0xf9400000 | reg * 33);
-        applyArm64Ldr(p + 4, gate.gate->getRVA() & 0xfff);
+        relocateNoSym(IMAGE_FILE_MACHINE_ARM64, p + 4,
+                      IMAGE_REL_ARM64_PAGEOFFSET_12L, gate.gate->getRVA(), 0);
         int64_t v =
             g->getRVA() + i * g->getBlock() + 12 - (rva + 8 + 4 * g->far);
         if (g->far) {
           write32le(p + 8, 0x36000000 | 2 << 5 | reg);
           write32le(p + 12, 0x14000000);
-          applyArm64Branch26(p + 12, v);
+          relocateNoSym(IMAGE_FILE_MACHINE_ARM64, p + 12,
+                        IMAGE_REL_ARM64_BRANCH26, v, 0);
         } else {
           if (!isInt<16>(v))
             errAt(c, e.offset) << "a delay-load guard is out of range";
@@ -790,7 +805,9 @@ static void writeEdit(const SectionChunk &c, const ScannedSection &s,
         p += 12 + 4 * g->far, rva += 12 + 4 * g->far;
       }
       memcpy(p, in, 4);
-      return applyArm64Addr(p, g->target->getRVA(), rva, 12);
+      return relocateNoSym(IMAGE_FILE_MACHINE_ARM64, p,
+                           IMAGE_REL_ARM64_PAGEBASE_REL21, g->target->getRVA(),
+                           rva);
     }
     DelayGuardChunk *g = toDelayGuard(s.relocs[e.index].sym);
     unsigned n = e.before + 4;

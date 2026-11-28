@@ -1,0 +1,37 @@
+//===- COFFRelocs/ARM.def - ARM COFF relocation types -----------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Every relocation type of an ARM (Thumb) object, in AMD64.def's form.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef COFF_RELOC
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)
+#endif
+
+// clang-format off
+COFF_RELOC(ABSOLUTE,  0x0000, None,        None,   Whole, 0, None, NoSymbol)
+COFF_RELOC(ADDR32,    0x0001, S32,         VA,     Whole, 0, None, Address | Wraps | Thumb | Based | Pseudo)
+COFF_RELOC(ADDR32NB,  0x0002, S32,         RVA,    Whole, 0, None, Address | Wraps | Thumb)
+COFF_RELOC(BRANCH24,  0x0003, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(BRANCH11,  0x0004, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(TOKEN,     0x0005, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(BLX24,     0x0008, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(BLX11,     0x0009, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(REL32,     0x000A, S32,         PCEnd,  Whole, 0, None, Address | Wraps | Thumb)
+COFF_RELOC(SECTION,   0x000E, U16,         SecIdx, Whole, 0, None, Address | Wraps)
+COFF_RELOC(SECREL,    0x000F, U32,         SecRel, Whole, 0, None, Address)
+COFF_RELOC(MOV32A,    0x0010, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(MOV32T,    0x0011, ThumbMov32,  VA,     Whole, 0, None, Address | Wraps | Thumb | Based)
+COFF_RELOC(BRANCH20T, 0x0012, ThumbBr20,   PCEnd,  Whole, 0, None, Address | Thumb | NoAddend)
+COFF_RELOC(BRANCH24T, 0x0014, ThumbBr24,   PCEnd,  Whole, 0, None, Address | Thumb | NoAddend)
+COFF_RELOC(BLX23T,    0x0015, ThumbBr24,   PCEnd,  Whole, 0, None, Address | Thumb | NoAddend)
+COFF_RELOC(PAIR,      0x0016, None, None,   Whole, 0, None, Address | Unsupported)
+// clang-format on
+
+#undef COFF_RELOC

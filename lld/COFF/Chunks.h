@@ -296,16 +296,6 @@ public:
                        uint32_t offset, const Relocation *r) const;
   bool isPair(uint16_t type) const;
   const coff_relocation *getPair(const coff_relocation &rel) const;
-  bool applyRelX64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelX86(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelARM(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  bool applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                     uint64_t p, uint64_t imageBase) const;
-  void applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                    uint64_t p, uint64_t imageBase) const;
 
   void getRuntimePseudoRelocs(std::vector<RuntimePseudoReloc> &res);
 
@@ -1319,18 +1309,12 @@ inline void Chunk::setEntryThunk(Defined *entryThunk) {
     c->entryThunk = entryThunk;
 }
 
-void applyMOV32T(uint8_t *off, uint32_t v);
-void applyBranch24T(uint8_t *off, int32_t v);
-
-void applyArm64Addr(uint8_t *off, uint64_t s, uint64_t p, int shift);
-void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit);
-void applyArm64Ldr(uint8_t *off, uint64_t imm);
-void applyArm64Branch26(uint8_t *off, int64_t v);
-void applyArm64Ldr(uint8_t *off, uint64_t imm);
+// Writes a relocation of type on machine at loc in code the linker makes, for
+// a target at s from place p.
+void relocateNoSym(uint16_t machine, uint8_t *loc, uint16_t type, uint64_t s,
+                   uint64_t p);
 // The log2 of the bytes an ARM64 load or store with an unsigned offset moves.
 uint32_t getArm64LdrScale(uint32_t insn);
-// Whether the relocation type counts from a section's or a template's start.
-bool isSecRel(llvm::Triple::ArchType arch, uint16_t type);
 
 // Convenience class for initializing a coff_section with specific flags.
 class FakeSection {

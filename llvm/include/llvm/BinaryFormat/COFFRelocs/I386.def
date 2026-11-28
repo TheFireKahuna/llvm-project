@@ -1,0 +1,31 @@
+//===- COFFRelocs/I386.def - i386 COFF relocation types ---------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Every relocation type of an i386 object, in AMD64.def's form.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef COFF_RELOC
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)
+#endif
+
+// clang-format off
+COFF_RELOC(ABSOLUTE, 0x0000, None,        None,   Whole, 0, None, NoSymbol)
+COFF_RELOC(DIR16,    0x0001, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(REL16,    0x0002, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(DIR32,    0x0006, S32,         VA,     Whole, 0, None, Address | Wraps | Based | Pseudo)
+COFF_RELOC(DIR32NB,  0x0007, S32,         RVA,    Whole, 0, None, Address | Wraps)
+COFF_RELOC(SEG12,    0x0009, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(SECTION,  0x000A, U16,         SecIdx, Whole, 0, None, Address | Wraps)
+COFF_RELOC(SECREL,   0x000B, U32,         SecRel, Whole, 0, None, Address)
+COFF_RELOC(TOKEN,    0x000C, None, None,   Whole, 0, None, Address | Unsupported)
+COFF_RELOC(SECREL7,  0x000D, U7, SecRel, Whole, 0, None, Address | Unsupported)
+COFF_RELOC(REL32,    0x0014, S32,         PCEnd,  Whole, 0, None, Wraps | Pseudo)
+// clang-format on
+
+#undef COFF_RELOC

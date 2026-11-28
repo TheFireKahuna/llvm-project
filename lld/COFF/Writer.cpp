@@ -4327,7 +4327,9 @@ void Writer::createFixups() {
               count = mid;
           }
           rva = table.first->getRVA() + entry * entrySize + site % entrySize;
-        } else if (isSecRel(sc->getArch(), rel.Type) &&
+        } else if (const COFF::RelocRow *row =
+                       COFF::getRelocRow(sc->getMachine(), rel.Type);
+                   row && row->Expr == COFF::RelocExpr::SecRel &&
                    ctx.tlsOffset(d->getRVA(), /*loader=*/true)) {
           flags |= 0x2000;
         }

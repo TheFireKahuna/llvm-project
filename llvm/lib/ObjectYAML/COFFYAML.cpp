@@ -156,17 +156,7 @@ void ScalarEnumerationTraits<COFF::SymbolComplexType>::enumeration(
 
 void ScalarEnumerationTraits<COFF::RelocationTypeI386>::enumeration(
     IO &IO, COFF::RelocationTypeI386 &Value) {
-  ECase(IMAGE_REL_I386_ABSOLUTE);
-  ECase(IMAGE_REL_I386_DIR16);
-  ECase(IMAGE_REL_I386_REL16);
-  ECase(IMAGE_REL_I386_DIR32);
-  ECase(IMAGE_REL_I386_DIR32NB);
-  ECase(IMAGE_REL_I386_SEG12);
-  ECase(IMAGE_REL_I386_SECTION);
-  ECase(IMAGE_REL_I386_SECREL);
-  ECase(IMAGE_REL_I386_TOKEN);
-  ECase(IMAGE_REL_I386_SECREL7);
-  ECase(IMAGE_REL_I386_REL32);
+  enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_I386);
 }
 
 void ScalarEnumerationTraits<COFF::RelocationTypeAMD64>::enumeration(
@@ -178,42 +168,12 @@ void ScalarEnumerationTraits<COFF::RelocationTypeAMD64>::enumeration(
 
 void ScalarEnumerationTraits<COFF::RelocationTypesMips>::enumeration(
     IO &IO, COFF::RelocationTypesMips &Value) {
-  ECase(IMAGE_REL_MIPS_ABSOLUTE);
-  ECase(IMAGE_REL_MIPS_REFHALF);
-  ECase(IMAGE_REL_MIPS_REFWORD);
-  ECase(IMAGE_REL_MIPS_JMPADDR);
-  ECase(IMAGE_REL_MIPS_REFHI);
-  ECase(IMAGE_REL_MIPS_REFLO);
-  ECase(IMAGE_REL_MIPS_GPREL);
-  ECase(IMAGE_REL_MIPS_LITERAL);
-  ECase(IMAGE_REL_MIPS_SECTION);
-  ECase(IMAGE_REL_MIPS_SECREL);
-  ECase(IMAGE_REL_MIPS_SECRELLO);
-  ECase(IMAGE_REL_MIPS_SECRELHI);
-  ECase(IMAGE_REL_MIPS_JMPADDR16);
-  ECase(IMAGE_REL_MIPS_REFWORDNB);
-  ECase(IMAGE_REL_MIPS_PAIR);
+  enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_R4000);
 }
 
 void ScalarEnumerationTraits<COFF::RelocationTypesARM>::enumeration(
     IO &IO, COFF::RelocationTypesARM &Value) {
-  ECase(IMAGE_REL_ARM_ABSOLUTE);
-  ECase(IMAGE_REL_ARM_ADDR32);
-  ECase(IMAGE_REL_ARM_ADDR32NB);
-  ECase(IMAGE_REL_ARM_BRANCH24);
-  ECase(IMAGE_REL_ARM_BRANCH11);
-  ECase(IMAGE_REL_ARM_TOKEN);
-  ECase(IMAGE_REL_ARM_BLX24);
-  ECase(IMAGE_REL_ARM_BLX11);
-  ECase(IMAGE_REL_ARM_REL32);
-  ECase(IMAGE_REL_ARM_SECTION);
-  ECase(IMAGE_REL_ARM_SECREL);
-  ECase(IMAGE_REL_ARM_MOV32A);
-  ECase(IMAGE_REL_ARM_MOV32T);
-  ECase(IMAGE_REL_ARM_BRANCH20T);
-  ECase(IMAGE_REL_ARM_BRANCH24T);
-  ECase(IMAGE_REL_ARM_BLX23T);
-  ECase(IMAGE_REL_ARM_PAIR);
+  enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_ARMNT);
 }
 
 void ScalarEnumerationTraits<COFF::RelocationTypesARM64>::enumeration(
