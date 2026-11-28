@@ -17,11 +17,13 @@
 #include <cstring>
 
 #define ECase(X) IO.enumCase(Value, #X, COFF::X);
-// The RelocationTypesLLVM cases of the relocation types of a machine.
-#define COFF_LLVM_RELOC(Name, Number, Props, Use)                              \
-  if (COFF::getLLVMRelocProperties(Number) & Machine)                          \
-    IO.enumCase(Value, "IMAGE_REL_LLVM_" #Name,                                \
-                static_cast<std::decay_t<decltype(Value)>>(Number));
+// The cases of every relocation type of a machine.
+template <typename T>
+static void enumRelocTypes(llvm::yaml::IO &IO, T &Value, uint16_t Machine) {
+  llvm::COFF::forEachRelocRow(Machine, [&](const llvm::COFF::RelocRow &R) {
+    IO.enumCase(Value, R.Name, static_cast<T>(R.Type));
+  });
+}
 
 namespace llvm {
 
@@ -169,26 +171,7 @@ void ScalarEnumerationTraits<COFF::RelocationTypeI386>::enumeration(
 
 void ScalarEnumerationTraits<COFF::RelocationTypeAMD64>::enumeration(
     IO &IO, COFF::RelocationTypeAMD64 &Value) {
-  ECase(IMAGE_REL_AMD64_ABSOLUTE);
-  ECase(IMAGE_REL_AMD64_ADDR64);
-  ECase(IMAGE_REL_AMD64_ADDR32);
-  ECase(IMAGE_REL_AMD64_ADDR32NB);
-  ECase(IMAGE_REL_AMD64_REL32);
-  ECase(IMAGE_REL_AMD64_REL32_1);
-  ECase(IMAGE_REL_AMD64_REL32_2);
-  ECase(IMAGE_REL_AMD64_REL32_3);
-  ECase(IMAGE_REL_AMD64_REL32_4);
-  ECase(IMAGE_REL_AMD64_REL32_5);
-  ECase(IMAGE_REL_AMD64_SECTION);
-  ECase(IMAGE_REL_AMD64_SECREL);
-  ECase(IMAGE_REL_AMD64_SECREL7);
-  ECase(IMAGE_REL_AMD64_TOKEN);
-  ECase(IMAGE_REL_AMD64_SREL32);
-  ECase(IMAGE_REL_AMD64_PAIR);
-  ECase(IMAGE_REL_AMD64_SSPAN32);
-  ECase(IMAGE_REL_AMD64_EHANDLER);
-  uint8_t Machine = COFF::LLVMReloc::AMD64;
-#include "llvm/BinaryFormat/COFFRelocs/LLVM.def"
+  enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_AMD64);
   // A type of IMAGE_REL_LLVM_REL32_INSN is its number, which states its kind.
   IO.enumFallback<Hex16>(Value);
 }
@@ -235,27 +218,7 @@ void ScalarEnumerationTraits<COFF::RelocationTypesARM>::enumeration(
 
 void ScalarEnumerationTraits<COFF::RelocationTypesARM64>::enumeration(
     IO &IO, COFF::RelocationTypesARM64 &Value) {
-  ECase(IMAGE_REL_ARM64_ABSOLUTE);
-  ECase(IMAGE_REL_ARM64_ADDR32);
-  ECase(IMAGE_REL_ARM64_ADDR32NB);
-  ECase(IMAGE_REL_ARM64_BRANCH26);
-  ECase(IMAGE_REL_ARM64_PAGEBASE_REL21);
-  ECase(IMAGE_REL_ARM64_REL21);
-  ECase(IMAGE_REL_ARM64_PAGEOFFSET_12A);
-  ECase(IMAGE_REL_ARM64_PAGEOFFSET_12L);
-  ECase(IMAGE_REL_ARM64_SECREL);
-  ECase(IMAGE_REL_ARM64_SECREL_LOW12A);
-  ECase(IMAGE_REL_ARM64_SECREL_HIGH12A);
-  ECase(IMAGE_REL_ARM64_SECREL_LOW12L);
-  ECase(IMAGE_REL_ARM64_TOKEN);
-  ECase(IMAGE_REL_ARM64_SECTION);
-  ECase(IMAGE_REL_ARM64_ADDR64);
-  ECase(IMAGE_REL_ARM64_BRANCH19);
-  ECase(IMAGE_REL_ARM64_BRANCH14);
-  ECase(IMAGE_REL_ARM64_REL32);
-  ECase(IMAGE_REL_ARM64_PAIR);
-  uint8_t Machine = COFF::LLVMReloc::ARM64;
-#include "llvm/BinaryFormat/COFFRelocs/LLVM.def"
+  enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_ARM64);
 }
 
 void ScalarEnumerationTraits<COFF::WindowsSubsystem>::enumeration(
@@ -276,7 +239,6 @@ void ScalarEnumerationTraits<COFF::WindowsSubsystem>::enumeration(
   ECase(IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION);
 }
 #undef ECase
-#undef COFF_LLVM_RELOC
 
 #define BCase(X) IO.bitSetCase(Value, #X, COFF::X);
 void ScalarBitSetTraits<COFF::Characteristics>::bitset(

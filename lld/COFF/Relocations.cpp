@@ -241,8 +241,7 @@ static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
   uint8_t p = o >= 3 ? c[o - 3] : 0, op = o >= 2 ? c[o - 2] : 0,
           modRm = o ? c[o - 1] : 0;
   // A fork type of the other machine states no site of this one.
-  if (t >> 15 &&
-      !(getLLVMRelocProperties(t) & getLLVMRelocMachine(sc.getMachine())))
+  if (t >> 15 && !getRelocRow(sc.getMachine(), t))
     return false;
   if (const SiteForm *f = getSiteForm(x64, t);
       f && f->mask &&

@@ -362,24 +362,8 @@ enum RelocationTypeI386 : unsigned {
 };
 
 enum RelocationTypeAMD64 : unsigned {
-  IMAGE_REL_AMD64_ABSOLUTE = 0x0000,
-  IMAGE_REL_AMD64_ADDR64 = 0x0001,
-  IMAGE_REL_AMD64_ADDR32 = 0x0002,
-  IMAGE_REL_AMD64_ADDR32NB = 0x0003,
-  IMAGE_REL_AMD64_REL32 = 0x0004,
-  IMAGE_REL_AMD64_REL32_1 = 0x0005,
-  IMAGE_REL_AMD64_REL32_2 = 0x0006,
-  IMAGE_REL_AMD64_REL32_3 = 0x0007,
-  IMAGE_REL_AMD64_REL32_4 = 0x0008,
-  IMAGE_REL_AMD64_REL32_5 = 0x0009,
-  IMAGE_REL_AMD64_SECTION = 0x000A,
-  IMAGE_REL_AMD64_SECREL = 0x000B,
-  IMAGE_REL_AMD64_SECREL7 = 0x000C,
-  IMAGE_REL_AMD64_TOKEN = 0x000D,
-  IMAGE_REL_AMD64_SREL32 = 0x000E,
-  IMAGE_REL_AMD64_PAIR = 0x000F,
-  IMAGE_REL_AMD64_SSPAN32 = 0x0010,
-  IMAGE_REL_AMD64_EHANDLER = 0x0011
+#define COFF_RELOC(Name, Value, ...) IMAGE_REL_AMD64_##Name = Value,
+#include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
 };
 
 enum RelocationTypesARM : unsigned {
@@ -403,25 +387,8 @@ enum RelocationTypesARM : unsigned {
 };
 
 enum RelocationTypesARM64 : unsigned {
-  IMAGE_REL_ARM64_ABSOLUTE = 0x0000,
-  IMAGE_REL_ARM64_ADDR32 = 0x0001,
-  IMAGE_REL_ARM64_ADDR32NB = 0x0002,
-  IMAGE_REL_ARM64_BRANCH26 = 0x0003,
-  IMAGE_REL_ARM64_PAGEBASE_REL21 = 0x0004,
-  IMAGE_REL_ARM64_REL21 = 0x0005,
-  IMAGE_REL_ARM64_PAGEOFFSET_12A = 0x0006,
-  IMAGE_REL_ARM64_PAGEOFFSET_12L = 0x0007,
-  IMAGE_REL_ARM64_SECREL = 0x0008,
-  IMAGE_REL_ARM64_SECREL_LOW12A = 0x0009,
-  IMAGE_REL_ARM64_SECREL_HIGH12A = 0x000A,
-  IMAGE_REL_ARM64_SECREL_LOW12L = 0x000B,
-  IMAGE_REL_ARM64_TOKEN = 0x000C,
-  IMAGE_REL_ARM64_SECTION = 0x000D,
-  IMAGE_REL_ARM64_ADDR64 = 0x000E,
-  IMAGE_REL_ARM64_BRANCH19 = 0x000F,
-  IMAGE_REL_ARM64_BRANCH14 = 0x0010,
-  IMAGE_REL_ARM64_REL32 = 0x0011,
-  IMAGE_REL_ARM64_PAIR = 0x0012,
+#define COFF_RELOC(Name, Value, ...) IMAGE_REL_ARM64_##Name = Value,
+#include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
 };
 
 enum RelocationTypesMips : unsigned {
@@ -446,7 +413,7 @@ enum RelocationTypesMips : unsigned {
 /// has one meaning on both machines, and a type is named on the machines that
 /// have it.
 enum RelocationTypesLLVM : unsigned {
-#define COFF_LLVM_RELOC(Name, Value, Props, Use) IMAGE_REL_LLVM_##Name = Value,
+#define COFF_LLVM_RELOC(Name, Value) IMAGE_REL_LLVM_##Name = Value,
 #include "llvm/BinaryFormat/COFFRelocs/LLVM.def"
 #undef COFF_LLVM_RELOC
   /// An AMD64 REL32 or REL32_1 to REL32_5 at the field of an instruction
@@ -460,29 +427,6 @@ enum RelocationTypesLLVM : unsigned {
 inline bool isRel32Insn(uint16_t Type) {
   return (Type & 0xff00) == IMAGE_REL_LLVM_REL32_INSN;
 }
-
-/// What COFFRelocs/LLVM.def says of a type of RelocationTypesLLVM.
-namespace LLVMReloc {
-enum : uint8_t {
-  /// The machines that have the type.
-  AMD64 = 1,
-  ARM64 = 2,
-  Both = AMD64 | ARM64,
-  /// Its SymbolTableIndex names no symbol (relocationNamesNoSymbol).
-  NoSymbol = 4,
-  /// The linker may change the size of the code at it, on the machines that
-  /// have it (relocationMayResizeCode).
-  Resizes = 8,
-  /// The linker moves the AMD64 code after it (relocationMovesCode).
-  Moves = 16,
-  /// It may take the address of the function it names
-  /// (isGuardCFAddressTakingRelocation).
-  Address = 32,
-  /// It is a fused site or a fused read, which bind only where the assembler
-  /// checked them.
-  Fused = 64,
-};
-} // namespace LLVMReloc
 
 /// The owned thread-local model's names: each one's symbol, and for an export
 /// of the runtime, Id##Import, the import symbol an image reads it through.
@@ -498,47 +442,6 @@ inline constexpr unsigned FaultProbeAddrSpace = 280;
 /// overwritten.
 inline constexpr unsigned ThreadPointerCheckFailure = 2;
 } // namespace TP
-
-/// Returns the LLVMReloc properties of \p Type, or zero for a type that is
-/// none of RelocationTypesLLVM.
-inline uint8_t getLLVMRelocProperties(uint16_t Type) {
-  using namespace LLVMReloc;
-  if (isRel32Insn(Type))
-    return AMD64;
-  switch (Type) {
-#define COFF_LLVM_RELOC(Name, Value, Props, Use)                               \
-  case Value:                                                                  \
-    return Props;
-#include "llvm/BinaryFormat/COFFRelocs/LLVM.def"
-#undef COFF_LLVM_RELOC
-  }
-  return 0;
-}
-
-/// Returns the LLVMReloc machine of \p Machine, or zero for a machine that has
-/// no LLVM relocation types.
-inline uint8_t getLLVMRelocMachine(uint16_t Machine) {
-  return Machine == IMAGE_FILE_MACHINE_AMD64 ? LLVMReloc::AMD64
-         : isAnyArm64(Machine)               ? LLVMReloc::ARM64
-                                             : 0;
-}
-
-/// Returns the name of the LLVM relocation type \p Type where \p Machine has
-/// it, and an empty string otherwise.
-LLVM_ABI StringRef getLLVMRelocName(uint16_t Machine, uint16_t Type);
-
-/// Returns the LLVM relocation type of \p Machine that \p Name names, or
-/// zero.
-LLVM_ABI uint16_t getLLVMRelocType(uint16_t Machine, StringRef Name);
-
-/// Returns true for a relocation type whose SymbolTableIndex names no symbol
-/// and must not be resolved: ABSOLUTE, type 0 on every machine, ALIGN, whose
-/// index is its parameters, TLS_BASE, and FUSED_ADD, whose index is the
-/// length of its lea in bits 0 to 3 and above them what the lea adds, with
-/// its sign in the lowest of those bits.
-inline bool relocationNamesNoSymbol(uint16_t Type) {
-  return Type == 0 || getLLVMRelocProperties(Type) & LLVMReloc::NoSymbol;
-}
 
 /// How an instruction reads the register that a load of a pointer wrote,
 /// where an object that LLVM writes for Windows Itanium or NT-POSIX states it
@@ -564,23 +467,238 @@ enum class FusedUse : uint8_t {
   Test,
 };
 
+/// Where a relocation's value lies in its field and how it is encoded. S and
+/// U are little-endian integers checked as signed or unsigned; Words count
+/// 4-byte units, Words18 in the low 18 bits of a word; Epilog is a version-2
+/// epilogue offset, its low byte in the first byte and its top four bits in
+/// the second's high nibble; ULEB and SLEB keep their assembled length. The
+/// rest are ARM64 instruction fields: Imm12 at bit 10 of an add, Imm12Ldr the
+/// same scaled by the load or store's size, a byte offset of at most 12 bits
+/// either way; Adr21 an adr or adrp's split immediate; Br26, Br19 and Br14 a
+/// branch's word distance; Movw16 a movz or movk's immediate; LogImm a
+/// bitmask immediate.
+enum class RelocField : uint8_t {
+  None,
+  Unsupported,
+  S8,
+  U8,
+  S16,
+  U16,
+  S32,
+  U32,
+  S64,
+  Words8,
+  Words16,
+  Words18,
+  Epilog,
+  ULEB,
+  SLEB,
+  Imm12,
+  Imm12Ldr,
+  Adr21,
+  Br26,
+  Br19,
+  Br14,
+  Movw16,
+  LogImm,
+};
+
+/// What a relocation computes from its symbol's RVA S, its place's RVA P, the
+/// addend A its field holds and, for a span, the RVA B its PAIR names: VA is
+/// S + A plus the image base, RVA S + A, PC S + A - P, PCEnd S + A - P less
+/// the field's size and the row's K, Page the distance in pages from P's page
+/// to that of S + A, SecRel S's offset in its section plus A, SecIdx the
+/// index of S's section, TpOff S's offset from the thread pointer plus A, and
+/// Span S + A - B.
+enum class RelocExpr : uint8_t {
+  None,
+  VA,
+  RVA,
+  PC,
+  PCEnd,
+  Page,
+  SecRel,
+  SecIdx,
+  TpOff,
+  Span,
+};
+
+/// The part of the value that the field holds: the whole value, its low 12
+/// bits, or what is left above its low 12 or 16 bits.
+enum class RelocPart : uint8_t { Whole, Lo12, Hi12, Hi16 };
+
+namespace RelocFlag {
+enum : uint16_t {
+  /// Its SymbolTableIndex names no symbol (relocationNamesNoSymbol).
+  NoSymbol = 1,
+  /// The linker may change the size of the code at it
+  /// (relocationMayResizeCode).
+  Resizes = 2,
+  /// The linker moves the AMD64 code after it (relocationMovesCode).
+  Moves = 4,
+  /// It may take the address of the function it names
+  /// (isGuardCFAddressTakingRelocation).
+  Address = 8,
+  /// It is a fused site or a fused read, which bind only where the assembler
+  /// checked them.
+  Fused = 16,
+  /// Its field holds facts of the site and no addend.
+  Facts = 32,
+  /// A PAIR may follow it at the same offset, or on ARM64 after it, naming B.
+  Paired = 64,
+  /// It is a PAIR.
+  Pair = 128,
+  /// The field takes the low bits of a value that does not fit it.
+  Wraps = 256,
+  /// Its symbol stands for the word the link makes of it: a thread-local's
+  /// offset from the thread pointer.
+  Got = 512,
+};
+} // namespace RelocFlag
+
+/// What a relocation type is on one machine.
+struct RelocRow {
+  uint16_t Type = 0;
+  RelocField Field = RelocField::None;
+  RelocExpr Expr = RelocExpr::None;
+  RelocPart Part = RelocPart::Whole;
+  /// For PCEnd, the bytes of the instruction after the field.
+  uint8_t K = 0;
+  /// The FusedUse of a fused site's marker.
+  FusedUse Use = FusedUse::None;
+  uint16_t Flags = 0;
+  const char *Name = nullptr;
+
+  bool has(uint16_t Flag) const { return Flags & Flag; }
+};
+
+namespace detail {
+struct RelocTable {
+  RelocRow Native[32];
+  RelocRow LLVM[128];
+};
+
+#define COFF_RELOC_ROW(Table, Index, Type, Name, Field, Expr, Part, K, Use,    \
+                       Flags)                                                  \
+  Table[Index] = {Type, RelocField::Field, RelocExpr::Expr, RelocPart::Part,   \
+                  K,    FusedUse::Use,     Flags,           Name};
+constexpr RelocTable makeAMD64Relocs() {
+  using namespace RelocFlag;
+  RelocTable T;
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(T.Native, Value, Value, "IMAGE_REL_AMD64_" #Name, Field,      \
+                 Expr, Part, K, Use, Flags)
+#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)                  \
+  COFF_RELOC_ROW(T.LLVM, IMAGE_REL_LLVM_##Name & 0x7f, IMAGE_REL_LLVM_##Name,  \
+                 "IMAGE_REL_LLVM_" #Name, Field, Expr, Part, K, Use, Flags)
+#include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
+  return T;
+}
+constexpr RelocTable makeARM64Relocs() {
+  using namespace RelocFlag;
+  RelocTable T;
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
+  COFF_RELOC_ROW(T.Native, Value, Value, "IMAGE_REL_ARM64_" #Name, Field,      \
+                 Expr, Part, K, Use, Flags)
+#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)                  \
+  COFF_RELOC_ROW(T.LLVM, IMAGE_REL_LLVM_##Name & 0x7f, IMAGE_REL_LLVM_##Name,  \
+                 "IMAGE_REL_LLVM_" #Name, Field, Expr, Part, K, Use, Flags)
+#include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
+  return T;
+}
+#undef COFF_RELOC_ROW
+
+inline constexpr RelocTable AMD64Relocs = makeAMD64Relocs();
+inline constexpr RelocTable ARM64Relocs = makeARM64Relocs();
+/// REL32_INSN's row; its K is the type's low four bits.
+inline constexpr RelocRow Rel32InsnRow = {IMAGE_REL_LLVM_REL32_INSN,
+                                          RelocField::S32,
+                                          RelocExpr::PCEnd,
+                                          RelocPart::Whole,
+                                          0,
+                                          FusedUse::None,
+                                          0,
+                                          "IMAGE_REL_LLVM_REL32_INSN"};
+} // namespace detail
+
+/// Returns the row of relocation type \p Type on \p Machine, AMD64 or ARM64,
+/// or null for a type the machine does not have and for any other machine.
+inline const RelocRow *getRelocRow(uint16_t Machine, uint16_t Type) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  if (!AMD64 && !isAnyArm64(Machine))
+    return nullptr;
+  const detail::RelocTable &T =
+      AMD64 ? detail::AMD64Relocs : detail::ARM64Relocs;
+  const RelocRow *R = Type < 32                    ? &T.Native[Type]
+                      : (Type & 0xff80) == 0x8000  ? &T.LLVM[Type & 0x7f]
+                      : AMD64 && isRel32Insn(Type) ? &detail::Rel32InsnRow
+                                                   : nullptr;
+  return R && R->Name ? R : nullptr;
+}
+
+/// Calls \p F with each row of \p Machine, AMD64 or ARM64: the native types,
+/// then LLVM's, each in the order of their numbers.
+template <typename FnT> void forEachRelocRow(uint16_t Machine, FnT F) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  if (!AMD64 && !isAnyArm64(Machine))
+    return;
+  const detail::RelocTable &T =
+      AMD64 ? detail::AMD64Relocs : detail::ARM64Relocs;
+  for (const RelocRow &R : T.Native)
+    if (R.Name)
+      F(R);
+  for (const RelocRow &R : T.LLVM)
+    if (R.Name)
+      F(R);
+}
+
+/// Returns true if the LLVM relocation type \p Type has \p Flag on a machine
+/// that has it.
+inline bool hasLLVMRelocFlag(uint16_t Type, uint16_t Flag) {
+  if ((Type & 0xff80) != 0x8000)
+    return false;
+  const RelocRow &A = detail::AMD64Relocs.LLVM[Type & 0x7f];
+  const RelocRow &B = detail::ARM64Relocs.LLVM[Type & 0x7f];
+  return (A.Name && A.has(Flag)) || (B.Name && B.has(Flag));
+}
+
+/// The value a relocation's field holds, Field the bytes from it on: its
+/// addend, in bytes for a scaled field.
+LLVM_ABI int64_t readRelocField(RelocField F, ArrayRef<uint8_t> Field);
+
+/// Returns true if \p Field, the bytes from a field of form \p F on, can hold
+/// \p V; \p Aligned is false where V is not a multiple of the field's scale.
+LLVM_ABI bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
+                             bool &Aligned);
+
+/// Writes \p V into the field of form \p F that \p Field begins with, keeping
+/// the instruction's other bits, its low bits where it does not fit.
+LLVM_ABI void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
+                              int64_t V);
+
+/// Returns the name of the LLVM relocation type \p Type where \p Machine has
+/// it, and an empty string otherwise.
+LLVM_ABI StringRef getLLVMRelocName(uint16_t Machine, uint16_t Type);
+
+/// Returns the LLVM relocation type of \p Machine that \p Name names, or
+/// zero.
+LLVM_ABI uint16_t getLLVMRelocType(uint16_t Machine, StringRef Name);
+
+/// Returns true for a relocation type whose SymbolTableIndex names no symbol
+/// and must not be resolved: ABSOLUTE, type 0 on every machine, ALIGN, whose
+/// index is its parameters, TLS_BASE, and FUSED_ADD, whose index is the
+/// length of its lea in bits 0 to 3 and above them what the lea adds, with
+/// its sign in the lowest of those bits.
+inline bool relocationNamesNoSymbol(uint16_t Type) {
+  return Type == 0 || hasLLVMRelocFlag(Type, RelocFlag::NoSymbol);
+}
+
 /// Returns how the instruction that a relocation of \p Type marks on
 /// \p Machine reads the register of its pointer, or None for a type that
 /// marks no fused site.
 inline FusedUse getFusedMarkerUse(uint16_t Machine, uint16_t Type) {
-  // An AMD64 FUSED_TEST is the field of a test of the pointer in memory.
-  if (!(getLLVMRelocProperties(Type) & getLLVMRelocMachine(Machine)) ||
-      (Type == IMAGE_REL_LLVM_FUSED_TEST &&
-       Machine == IMAGE_FILE_MACHINE_AMD64))
-    return FusedUse::None;
-  switch (Type) {
-#define COFF_LLVM_RELOC(Name, Value, Props, Use)                               \
-  case Value:                                                                  \
-    return FusedUse::Use;
-#include "llvm/BinaryFormat/COFFRelocs/LLVM.def"
-#undef COFF_LLVM_RELOC
-  }
-  return FusedUse::None;
+  const RelocRow *R = getRelocRow(Machine, Type);
+  return R ? R->Use : FusedUse::None;
 }
 
 /// Returns the first relocation type of \p Machine that marks a fused site
@@ -746,9 +864,8 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
   if (!AMD64 && Type == IMAGE_REL_LLVM_PAGEOFFSET_12L_IF_LOCAL)
     return isTlsRecordPointerName(Symbol) ||
            (Symbol.consume_front("__imp_") && Symbol == TP::Key);
-  uint8_t Props = getLLVMRelocProperties(Type);
-  return Props & LLVMReloc::Resizes &&
-         Props & (AMD64 ? LLVMReloc::AMD64 : LLVMReloc::ARM64);
+  const RelocRow *R = getRelocRow(Machine, Type);
+  return R && R->has(RelocFlag::Resizes);
 }
 
 /// Returns true if the linker moves the code after a relocation of the AMD64
@@ -760,7 +877,7 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
 /// of a load whose call through its register becomes a direct call, narrows
 /// the jumps that the spans name and shortens the jump that ends it.
 inline bool relocationMovesCode(uint16_t Type) {
-  return getLLVMRelocProperties(Type) & LLVMReloc::Moves;
+  return hasLLVMRelocFlag(Type, RelocFlag::Moves);
 }
 
 /// Returns true if the relocations in section \p SectionName may take the

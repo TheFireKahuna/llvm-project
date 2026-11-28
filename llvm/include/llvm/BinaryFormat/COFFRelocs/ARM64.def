@@ -1,0 +1,81 @@
+//===- COFFRelocs/ARM64.def - ARM64 COFF relocation types -------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Every relocation type of an ARM64 object, in AMD64.def's form.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef COFF_RELOC
+#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)
+#endif
+#ifndef COFF_LLVM_ROW
+#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)
+#endif
+
+// clang-format off
+COFF_RELOC(ABSOLUTE,       0x0000, None,     None,   Whole, 0, None, NoSymbol)
+COFF_RELOC(ADDR32,         0x0001, S32,      VA,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(ADDR32NB,       0x0002, S32,      RVA,    Whole, 0, None, Address | Wraps)
+COFF_RELOC(BRANCH26,       0x0003, Br26,     PC,     Whole, 0, None, 0)
+COFF_RELOC(PAGEBASE_REL21, 0x0004, Adr21,    Page,   Whole, 0, None, Address | Wraps)
+COFF_RELOC(REL21,          0x0005, Adr21,    PC,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(PAGEOFFSET_12A, 0x0006, Imm12,    RVA,    Lo12,  0, None, Address | Wraps | Paired)
+COFF_RELOC(PAGEOFFSET_12L, 0x0007, Imm12Ldr, RVA,    Lo12,  0, None, Address | Wraps | Paired)
+COFF_RELOC(SECREL,         0x0008, U32,      SecRel, Whole, 0, None, Address)
+COFF_RELOC(SECREL_LOW12A,  0x0009, Imm12,    SecRel, Lo12,  0, None, Address | Wraps)
+COFF_RELOC(SECREL_HIGH12A, 0x000A, Imm12,    SecRel, Hi12,  0, None, Address)
+COFF_RELOC(SECREL_LOW12L,  0x000B, Imm12Ldr, SecRel, Lo12,  0, None, Address | Wraps)
+COFF_RELOC(TOKEN,          0x000C, Unsupported, None, Whole, 0, None, Address)
+COFF_RELOC(SECTION,        0x000D, U16,      SecIdx, Whole, 0, None, Address | Wraps)
+COFF_RELOC(ADDR64,         0x000E, S64,      VA,     Whole, 0, None, Address | Wraps)
+COFF_RELOC(BRANCH19,       0x000F, Br19,     PC,     Whole, 0, None, 0)
+COFF_RELOC(BRANCH14,       0x0010, Br14,     PC,     Whole, 0, None, 0)
+COFF_RELOC(REL32,          0x0011, S32,      PCEnd,  Whole, 0, None, Address)
+COFF_RELOC(PAIR,           0x0012, None,     None,   Whole, 0, None, Pair)
+
+COFF_LLVM_ROW(ADDR32NB_CALL,           S32,      RVA,    Whole, 0, None,   Wraps)
+COFF_LLVM_ROW(REL32_CALL,              S32,      PCEnd,  Whole, 0, None,   0)
+COFF_LLVM_ROW(BRANCH_TAIL,             Br26,     PC,     Whole, 0, None,   Resizes)
+COFF_LLVM_ROW(ALIGN,                   None,     None,   Whole, 0, None,   NoSymbol | Resizes)
+COFF_LLVM_ROW(SSPAN8,                  S8,       Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(SSPAN16,                 S16,      Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(SSPAN32,                 S32,      Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(SSPAN64,                 S64,      Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(SSPAN_ULEB,              ULEB,     Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(SSPAN_SLEB,              SLEB,     Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(SSPAN_WORDS18,           Words18,  Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(USPAN8,                  U8,       Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(USPAN16,                 U16,      Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(USPAN8_W,                Words8,   Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(USPAN16_W,               Words16,  Span,   Whole, 0, None,   Paired)
+COFF_LLVM_ROW(MOVW_UABS_G0,            Movw16,   VA,     Whole, 0, None,   Address)
+COFF_LLVM_ROW(MOVW_UABS_G0_NC,         Movw16,   VA,     Whole, 0, None,   Address | Wraps)
+COFF_LLVM_ROW(MOVW_UABS_G1,            Movw16,   VA,     Hi16,  0, None,   Address)
+COFF_LLVM_ROW(LOGIMM,                  LogImm,   VA,     Whole, 0, None,   Address)
+COFF_LLVM_ROW(PAGEOFFSET_12L_IF_LOCAL, None,     None,   Whole, 0, Access, Fused)
+COFF_LLVM_ROW(PAGEOFFSET_12A_IF_LOCAL, None,     None,   Whole, 0, Add,    Fused)
+COFF_LLVM_ROW(FUSED_CALL,              None,     None,   Whole, 0, Call,   Fused)
+COFF_LLVM_ROW(FUSED_JUMP,              None,     None,   Whole, 0, Jump,   Fused)
+COFF_LLVM_ROW(FUSED_READ,              Imm12Ldr, RVA,    Lo12,  0, None,   Resizes | Moves | Fused | Wraps)
+COFF_LLVM_ROW(FUSED_INDEX,             None,     None,   Whole, 0, Index,  Moves | Fused)
+COFF_LLVM_ROW(FUSED_TEST,              None,     None,   Whole, 0, Test,   Resizes | Moves | Fused)
+COFF_LLVM_ROW(FUSED_JUMP_TAIL,         None,     None,   Whole, 0, Jump,   Resizes | Fused)
+COFF_LLVM_ROW(TPOFF_HIGH12A,           Imm12,    TpOff,  Hi12,  0, None,   0)
+COFF_LLVM_ROW(TPOFF_LOW12A_NC,         Imm12,    TpOff,  Lo12,  0, None,   Wraps)
+COFF_LLVM_ROW(TPOFF_LOW12L_NC,         Imm12Ldr, TpOff,  Lo12,  0, None,   Wraps)
+COFF_LLVM_ROW(TLS_BASE,                None,     None,   Whole, 0, None,   NoSymbol | Resizes | Moves)
+COFF_LLVM_ROW(GOTTPOFF_PAGE21,         Adr21,    Page,   Whole, 0, None,   Got | Wraps)
+COFF_LLVM_ROW(GOTTPOFF_LOW12L,         Imm12Ldr, RVA,    Lo12,  0, None,   Got | Wraps)
+COFF_LLVM_ROW(TPOFF_LOW12A,            Imm12,    TpOff,  Whole, 0, None,   0)
+COFF_LLVM_ROW(TPOFF_LOW12L,            Imm12Ldr, TpOff,  Whole, 0, None,   0)
+COFF_LLVM_ROW(DTPOFF_LOW12A,           Imm12,    SecRel, Whole, 0, None,   0)
+COFF_LLVM_ROW(DTPOFF_LOW12L,           Imm12Ldr, SecRel, Whole, 0, None,   0)
+// clang-format on
+
+#undef COFF_RELOC
+#undef COFF_LLVM_ROW
