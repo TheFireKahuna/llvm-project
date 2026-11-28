@@ -29,47 +29,10 @@ enum InternalRelocationType : unsigned {
   INTERNAL_REL_ARM64_LONG_BRANCH26 = 0x111,
 };
 
-static void add16(uint8_t *p, int16_t v) {
-  using namespace llvm::support::endian;
-  write16le(p, read16le(p) + v);
-}
-
 static void or32le(void *P, int32_t V) {
   using namespace llvm::support::endian;
 
   write32le(P, read32le(P) | V);
-}
-
-static void write32AArch64Imm(uint8_t *T, uint64_t imm, uint32_t rangeLimit) {
-  using namespace llvm::support::endian;
-
-  uint32_t orig = read32le(T);
-  orig &= ~(0xFFF << 10);
-  write32le(T, orig | ((imm & (0xFFF >> rangeLimit)) << 10));
-}
-
-static void write32AArch64Ldr(uint8_t *T, uint64_t imm) {
-  using namespace llvm::support::endian;
-
-  uint32_t orig = read32le(T);
-  uint32_t size = orig >> 30;
-  // 0x04000000 indicates SIMD/FP registers
-  // 0x00800000 indicates 128 bit
-  if ((orig & 0x04800000) == 0x04800000)
-    size += 4;
-  if ((imm & ((1 << size) - 1)) != 0)
-    assert(0 && "misaligned ldr/str offset");
-  write32AArch64Imm(T, imm >> size, size);
-}
-
-static void write32AArch64Addr(void *T, uint64_t s, uint64_t p, int shift) {
-  using namespace llvm::support::endian;
-
-  uint64_t Imm = (s >> shift) - (p >> shift);
-  uint32_t ImmLo = (Imm & 0x3) << 29;
-  uint32_t ImmHi = (Imm & 0x1FFFFC) << 3;
-  uint64_t Mask = (0x3 << 29) | (0x1FFFFC << 3);
-  write32le(T, (read32le(T) & ~Mask) | ImmLo | ImmHi);
 }
 
 class RuntimeDyldCOFFAArch64 : public RuntimeDyldCOFF {
@@ -201,56 +164,17 @@ public:
       TargetOffset = getSymbolOffset(*Symbol);
     }
 
-    switch (RelType) {
-    case COFF::IMAGE_REL_ARM64_ADDR32:
-    case COFF::IMAGE_REL_ARM64_ADDR32NB:
-    case COFF::IMAGE_REL_ARM64_REL32:
-    case COFF::IMAGE_REL_ARM64_SECREL:
-      Addend = read32le(Displacement);
-      break;
-    case COFF::IMAGE_REL_ARM64_BRANCH26: {
-      uint32_t orig = read32le(Displacement);
-      Addend = (orig & 0x03FFFFFF) << 2;
-
-      if (IsExtern)
-        std::tie(Offset, RelType, Addend) = generateRelocationStub(
-            SectionID, TargetName, Offset, RelType, Addend, Stubs);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_BRANCH19: {
-      uint32_t orig = read32le(Displacement);
-      Addend = (orig & 0x00FFFFE0) >> 3;
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_BRANCH14: {
-      uint32_t orig = read32le(Displacement);
-      Addend = (orig & 0x000FFFE0) >> 3;
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_REL21:
-    case COFF::IMAGE_REL_ARM64_PAGEBASE_REL21: {
-      uint32_t orig = read32le(Displacement);
-      Addend = ((orig >> 29) & 0x3) | ((orig >> 3) & 0x1FFFFC);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L:
-    case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12A: {
-      uint32_t orig = read32le(Displacement);
-      Addend = ((orig >> 10) & 0xFFF);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_ADDR64: {
-      Addend = read64le(Displacement);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_ABSOLUTE:
-    case COFF::IMAGE_REL_ARM64_SECTION:
-      break;
-    default:
+    if (getCOFFApply(COFF::IMAGE_FILE_MACHINE_ARM64, RelType) ==
+        COFFApply::Unsupported)
       return make_error<RuntimeDyldError>(("COFF AArch64 relocation type " +
                                            Twine(RelType) + " is not supported")
                                               .str());
-    }
+    Addend = getCOFFAddend(COFF::IMAGE_FILE_MACHINE_ARM64, RelType,
+                           (const uint8_t *)Displacement);
+    // A branch to an external symbol reaches it through a stub.
+    if (IsExtern && RelType == COFF::IMAGE_REL_ARM64_BRANCH26)
+      std::tie(Offset, RelType, Addend) = generateRelocationStub(
+          SectionID, TargetName, Offset, RelType, Addend, Stubs);
 
 #if !defined(NDEBUG)
     SmallString<32> RelTypeName;
@@ -273,119 +197,17 @@ public:
 
   void resolveRelocation(const RelocationEntry &RE, uint64_t Value) override {
     using namespace llvm::support::endian;
-
-    const auto Section = Sections[RE.SectionID];
-    uint8_t *Target = Section.getAddressWithOffset(RE.Offset);
-    uint64_t FinalAddress = Section.getLoadAddressWithOffset(RE.Offset);
-
-    switch (RE.RelType) {
-    default:
-      llvm_unreachable("unsupported relocation type");
-    case COFF::IMAGE_REL_ARM64_ABSOLUTE: {
-      // This relocation is ignored.
-      break;
+    uint64_t Address = Value + RE.Addend;
+    // The movz and movk of a stub take the target's address 16 bits each.
+    if (RE.RelType == INTERNAL_REL_ARM64_LONG_BRANCH26) {
+      uint8_t *Target = Sections[RE.SectionID].getAddressWithOffset(RE.Offset);
+      or32le(Target + 8, (Address & 0xFFFF0000) >> 11);
+      or32le(Target + 4, (Address & 0xFFFF00000000) >> 27);
+      or32le(Target + 0, (Address & 0xFFFF000000000000) >> 43);
+      return;
     }
-    case COFF::IMAGE_REL_ARM64_PAGEBASE_REL21: {
-      // The page base of the target, for ADRP instruction.
-      Value += RE.Addend;
-      write32AArch64Addr(Target, Value, FinalAddress, 12);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_REL21: {
-      // The 12-bit relative displacement to the target, for instruction ADR
-      Value += RE.Addend;
-      write32AArch64Addr(Target, Value, FinalAddress, 0);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12A: {
-      // The 12-bit page offset of the target,
-      // for instructions ADD/ADDS (immediate) with zero shift.
-      Value += RE.Addend;
-      write32AArch64Imm(Target, Value & 0xFFF, 0);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L: {
-      // The 12-bit page offset of the target,
-      // for instruction LDR (indexed, unsigned immediate).
-      Value += RE.Addend;
-      write32AArch64Ldr(Target, Value & 0xFFF);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_ADDR32: {
-      // The 32-bit VA of the target.
-      uint32_t VA = Value + RE.Addend;
-      write32le(Target, VA);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_ADDR32NB: {
-      // The target's 32-bit RVA.
-      uint64_t RVA = Value + RE.Addend - getImageBase();
-      write32le(Target, RVA);
-      break;
-    }
-    case INTERNAL_REL_ARM64_LONG_BRANCH26: {
-      // Encode the immadiate value for generated Stub instruction (MOVZ)
-      or32le(Target + 12, ((Value + RE.Addend) & 0xFFFF) << 5);
-      or32le(Target + 8, ((Value + RE.Addend) & 0xFFFF0000) >> 11);
-      or32le(Target + 4, ((Value + RE.Addend) & 0xFFFF00000000) >> 27);
-      or32le(Target + 0, ((Value + RE.Addend) & 0xFFFF000000000000) >> 43);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_BRANCH26: {
-      // The 26-bit relative displacement to the target, for B and BL
-      // instructions.
-      uint64_t PCRelVal = Value + RE.Addend - FinalAddress;
-      assert(isInt<28>(PCRelVal) && "Branch target is out of range.");
-      write32le(Target, (read32le(Target) & ~(0x03FFFFFF)) |
-                            (PCRelVal & 0x0FFFFFFC) >> 2);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_BRANCH19: {
-      // The 19-bit offset to the relocation target,
-      // for conditional B instruction.
-      uint64_t PCRelVal = Value + RE.Addend - FinalAddress;
-      assert(isInt<21>(PCRelVal) && "Branch target is out of range.");
-      write32le(Target, (read32le(Target) & ~(0x00FFFFE0)) |
-                            (PCRelVal & 0x001FFFFC) << 3);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_BRANCH14: {
-      // The 14-bit offset to the relocation target,
-      // for instructions TBZ and TBNZ.
-      uint64_t PCRelVal = Value + RE.Addend - FinalAddress;
-      assert(isInt<16>(PCRelVal) && "Branch target is out of range.");
-      write32le(Target, (read32le(Target) & ~(0x000FFFE0)) |
-                            (PCRelVal & 0x0000FFFC) << 3);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_ADDR64: {
-      // The 64-bit VA of the relocation target.
-      write64le(Target, Value + RE.Addend);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_SECTION: {
-      // 16-bit section index of the section that contains the target.
-      assert(static_cast<uint32_t>(RE.SectionID) <= UINT16_MAX &&
-             "relocation overflow");
-      add16(Target, RE.SectionID);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_SECREL: {
-      // 32-bit offset of the target from the beginning of its section.
-      assert(static_cast<int64_t>(RE.Addend) <= INT32_MAX &&
-             "Relocation overflow");
-      assert(static_cast<int64_t>(RE.Addend) >= INT32_MIN &&
-             "Relocation underflow");
-      write32le(Target, RE.Addend);
-      break;
-    }
-    case COFF::IMAGE_REL_ARM64_REL32: {
-      // The 32-bit relative address from the byte following the relocation.
-      uint64_t Result = Value - FinalAddress - 4;
-      write32le(Target, Result + RE.Addend);
-      break;
-    }
-    }
+    resolveCOFFRelocation(COFF::IMAGE_FILE_MACHINE_ARM64, RE, Address,
+                          [&] { return getImageBase(); });
   }
 
   void registerEHFrames() override {}

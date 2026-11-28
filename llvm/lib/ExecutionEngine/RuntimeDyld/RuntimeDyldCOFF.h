@@ -48,6 +48,22 @@ protected:
 
   bool relocationNeedsDLLImportStub(const RelocationRef &R) const override;
 
+  /// How relocation type Type of Machine is applied: through its field, by
+  /// keeping what the assembler wrote, or not at all.
+  enum class COFFApply { Field, Kept, Unsupported };
+  static COFFApply getCOFFApply(uint16_t Machine, uint64_t Type);
+  /// The addend that the field of relocation type Type of Machine at Field
+  /// holds.
+  static uint64_t getCOFFAddend(uint16_t Machine, uint64_t Type,
+                                const uint8_t *Field);
+  /// Writes relocation RE of Machine, whose target lies at Address, by its
+  /// row: a section-relative one is RE's addend, a section index RE's
+  /// section's, and only one relative to the image asks for its base. A value
+  /// that does not fit its field is fatal.
+  void resolveCOFFRelocation(uint16_t Machine, const RelocationEntry &RE,
+                             uint64_t Address,
+                             function_ref<uint64_t()> ImageBase);
+
   unsigned sizeAfterAddingDLLImportStub(unsigned Size) const override {
     return alignTo(Size, PointerSize) + PointerSize;
   }

@@ -22,8 +22,9 @@
 	.code 16
 	.thumb_func
 branch24t:
-@ rel1:
-#	b unnamed_addr					@ IMAGE_REL_ARM_BRANCH24T
+rel1:
+	b.w function					@ IMAGE_REL_ARM_BRANCH24T
+# rtdyld-check: decode_operand(rel1, 0) = function - (rel1 + 4)
 
 	.def function
 		.scl 2

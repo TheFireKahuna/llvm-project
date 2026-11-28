@@ -47,12 +47,6 @@ private:
     return ImageBase;
   }
 
-  void write32BitOffset(uint8_t *Target, int64_t Addend, uint64_t Delta) {
-    uint64_t Result = Addend + Delta;
-    assert(Result <= UINT32_MAX && "Relocation overflow");
-    writeBytesUnaligned(Result, Target, 4);
-  }
-
 public:
   RuntimeDyldCOFFX86_64(RuntimeDyld::MemoryManager &MM,
                         JITSymbolResolver &Resolver)
@@ -85,66 +79,8 @@ public:
   // symbol location).  For external symbols, Value will be the address of the
   // symbol in the target address space.
   void resolveRelocation(const RelocationEntry &RE, uint64_t Value) override {
-    const SectionEntry &Section = Sections[RE.SectionID];
-    uint8_t *Target = Section.getAddressWithOffset(RE.Offset);
-
-    switch (RE.RelType) {
-
-    case COFF::IMAGE_REL_AMD64_REL32:
-    case COFF::IMAGE_REL_AMD64_REL32_1:
-    case COFF::IMAGE_REL_AMD64_REL32_2:
-    case COFF::IMAGE_REL_AMD64_REL32_3:
-    case COFF::IMAGE_REL_AMD64_REL32_4:
-    case COFF::IMAGE_REL_AMD64_REL32_5: {
-      uint64_t FinalAddress = Section.getLoadAddressWithOffset(RE.Offset);
-      // Delta is the distance from the start of the reloc to the end of the
-      // instruction with the reloc.
-      uint64_t Delta = 4 + (RE.RelType - COFF::IMAGE_REL_AMD64_REL32);
-      Value -= FinalAddress + Delta;
-      uint64_t Result = Value + RE.Addend;
-      assert(((int64_t)Result <= INT32_MAX) && "Relocation overflow");
-      assert(((int64_t)Result >= INT32_MIN) && "Relocation underflow");
-      writeBytesUnaligned(Result, Target, 4);
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_ADDR32NB: {
-      // ADDR32NB requires an offset less than 2GB from 'ImageBase'.
-      // The MemoryManager can make sure this is always true by forcing the
-      // memory layout to be: CodeSection < ReadOnlySection < ReadWriteSection.
-      const uint64_t ImageBase = getImageBase();
-      if (Value < ImageBase || ((Value - ImageBase) > UINT32_MAX))
-        report_fatal_error("IMAGE_REL_AMD64_ADDR32NB relocation requires an "
-                           "ordered section layout");
-      else {
-        write32BitOffset(Target, RE.Addend, Value - ImageBase);
-      }
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_ADDR64: {
-      writeBytesUnaligned(Value + RE.Addend, Target, 8);
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_SECREL: {
-      assert(static_cast<int64_t>(RE.Addend) <= INT32_MAX && "Relocation overflow");
-      assert(static_cast<int64_t>(RE.Addend) >= INT32_MIN && "Relocation underflow");
-      writeBytesUnaligned(RE.Addend, Target, 4);
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_SECTION: {
-      assert(static_cast<int16_t>(RE.SectionID) <= INT16_MAX && "Relocation overflow");
-      assert(static_cast<int16_t>(RE.SectionID) >= INT16_MIN && "Relocation underflow");
-      writeBytesUnaligned(RE.SectionID, Target, 2);
-      break;
-    }
-
-    default:
-      llvm_unreachable("Relocation type not implemented yet!");
-      break;
-    }
+    resolveCOFFRelocation(COFF::IMAGE_FILE_MACHINE_AMD64, RE, Value + RE.Addend,
+                          [&] { return getImageBase(); });
   }
 
   std::tuple<uint64_t, uint64_t, uint64_t>
@@ -241,45 +177,21 @@ public:
       TargetOffset = getSymbolOffset(*Symbol);
     }
 
-    switch (RelType) {
-
-    case COFF::IMAGE_REL_AMD64_REL32:
-    case COFF::IMAGE_REL_AMD64_REL32_1:
-    case COFF::IMAGE_REL_AMD64_REL32_2:
-    case COFF::IMAGE_REL_AMD64_REL32_3:
-    case COFF::IMAGE_REL_AMD64_REL32_4:
-    case COFF::IMAGE_REL_AMD64_REL32_5:
-    case COFF::IMAGE_REL_AMD64_ADDR32NB: {
-      uint8_t *Displacement = (uint8_t *)ObjTarget;
-      Addend = readBytesUnaligned(Displacement, 4);
-
-      if (IsExtern)
-        std::tie(Offset, RelType, Addend) = generateRelocationStub(
-          SectionID, TargetName, Offset, RelType, Addend, Stubs);
-
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_ADDR64: {
-      uint8_t *Displacement = (uint8_t *)ObjTarget;
-      Addend = readBytesUnaligned(Displacement, 8);
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_SECREL: {
-      uint8_t *Displacement = (uint8_t *)ObjTarget;
-      Addend = readBytesUnaligned(Displacement, 4);
-      break;
-    }
-
-    case COFF::IMAGE_REL_AMD64_SECTION:
-      break;
-
-    default:
+    // A reference to an external symbol relative to rip or the image base
+    // reaches it through a stub.
+    if (getCOFFApply(COFF::IMAGE_FILE_MACHINE_AMD64, RelType) ==
+        COFFApply::Unsupported)
       return make_error<RuntimeDyldError>(("COFF x86_64 relocation type " +
                                            Twine(RelType) + " is not supported")
                                               .str());
-    }
+    Addend = getCOFFAddend(COFF::IMAGE_FILE_MACHINE_AMD64, RelType,
+                           (const uint8_t *)ObjTarget);
+    if (const COFF::RelocRow *R =
+            COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_AMD64, RelType);
+        IsExtern &&
+        (R->Expr == COFF::RelocExpr::PCEnd || R->Expr == COFF::RelocExpr::RVA))
+      std::tie(Offset, RelType, Addend) = generateRelocationStub(
+          SectionID, TargetName, Offset, RelType, Addend, Stubs);
 
     LLVM_DEBUG(dbgs() << "\t\tIn Section " << SectionID << " Offset " << Offset
                       << " RelType: " << RelType << " TargetName: "

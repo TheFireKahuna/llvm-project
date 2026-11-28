@@ -599,111 +599,24 @@ static uint64_t resolveLoongArch(uint64_t Type, uint64_t Offset, uint64_t S,
   }
 }
 
-static bool supportsCOFFX86(uint64_t Type) {
-  switch (Type) {
-  case COFF::IMAGE_REL_I386_SECREL:
-  case COFF::IMAGE_REL_I386_DIR32:
-    return true;
-  default:
-    return false;
-  }
+// A COFF data word of a symbol's offset in its section or of its address:
+// the word plus the symbol's value, in the word's bits.
+template <uint16_t Machine> static bool supportsCOFF(uint64_t Type) {
+  const COFF::RelocRow *R = COFF::getRelocRow(Machine, Type);
+  return R &&
+         (R->Expr == COFF::RelocExpr::SecRel ||
+          R->Expr == COFF::RelocExpr::VA) &&
+         (R->Field == COFF::RelocField::U32 ||
+          R->Field == COFF::RelocField::S32 ||
+          R->Field == COFF::RelocField::S64);
 }
 
-static uint64_t resolveCOFFX86(uint64_t Type, uint64_t Offset, uint64_t S,
-                               uint64_t LocData, int64_t /*Addend*/) {
-  switch (Type) {
-  case COFF::IMAGE_REL_I386_SECREL:
-  case COFF::IMAGE_REL_I386_DIR32:
-    return (S + LocData) & 0xFFFFFFFF;
-  default:
-    llvm_unreachable("Invalid relocation type");
-  }
-}
-
-static bool supportsCOFFX86_64(uint64_t Type) {
-  switch (Type) {
-  case COFF::IMAGE_REL_AMD64_SECREL:
-  case COFF::IMAGE_REL_AMD64_ADDR64:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static uint64_t resolveCOFFX86_64(uint64_t Type, uint64_t Offset, uint64_t S,
-                                  uint64_t LocData, int64_t /*Addend*/) {
-  switch (Type) {
-  case COFF::IMAGE_REL_AMD64_SECREL:
-    return (S + LocData) & 0xFFFFFFFF;
-  case COFF::IMAGE_REL_AMD64_ADDR64:
-    return S + LocData;
-  default:
-    llvm_unreachable("Invalid relocation type");
-  }
-}
-
-static bool supportsCOFFARM(uint64_t Type) {
-  switch (Type) {
-  case COFF::IMAGE_REL_ARM_SECREL:
-  case COFF::IMAGE_REL_ARM_ADDR32:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static uint64_t resolveCOFFARM(uint64_t Type, uint64_t Offset, uint64_t S,
-                               uint64_t LocData, int64_t /*Addend*/) {
-  switch (Type) {
-  case COFF::IMAGE_REL_ARM_SECREL:
-  case COFF::IMAGE_REL_ARM_ADDR32:
-    return (S + LocData) & 0xFFFFFFFF;
-  default:
-    llvm_unreachable("Invalid relocation type");
-  }
-}
-
-static bool supportsCOFFARM64(uint64_t Type) {
-  switch (Type) {
-  case COFF::IMAGE_REL_ARM64_SECREL:
-  case COFF::IMAGE_REL_ARM64_ADDR64:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static uint64_t resolveCOFFARM64(uint64_t Type, uint64_t Offset, uint64_t S,
-                                 uint64_t LocData, int64_t /*Addend*/) {
-  switch (Type) {
-  case COFF::IMAGE_REL_ARM64_SECREL:
-    return (S + LocData) & 0xFFFFFFFF;
-  case COFF::IMAGE_REL_ARM64_ADDR64:
-    return S + LocData;
-  default:
-    llvm_unreachable("Invalid relocation type");
-  }
-}
-
-static bool supportsCOFFMIPS(uint64_t Type) {
-  switch (Type) {
-  case COFF::IMAGE_REL_MIPS_SECREL:
-  case COFF::IMAGE_REL_MIPS_REFWORD:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static uint64_t resolveCOFFMIPS(uint64_t Type, uint64_t Offset, uint64_t S,
-                                uint64_t LocData, int64_t /*Addend*/) {
-  switch (Type) {
-  case COFF::IMAGE_REL_MIPS_SECREL:
-  case COFF::IMAGE_REL_MIPS_REFWORD:
-    return (S + LocData) & 0xFFFFFFFF;
-  default:
-    llvm_unreachable("Invalid relocation type");
-  }
+template <uint16_t Machine>
+static uint64_t resolveCOFF(uint64_t Type, uint64_t /*Offset*/, uint64_t S,
+                            uint64_t LocData, int64_t /*Addend*/) {
+  return COFF::getRelocRow(Machine, Type)->Field == COFF::RelocField::S64
+             ? S + LocData
+             : (S + LocData) & 0xFFFFFFFF;
 }
 
 static bool supportsMachOX86_64(uint64_t Type) {
@@ -800,16 +713,21 @@ getRelocationResolver(const ObjectFile &Obj) {
   if (Obj.isCOFF()) {
     switch (Obj.getArch()) {
     case Triple::x86_64:
-      return {supportsCOFFX86_64, resolveCOFFX86_64};
+      return {supportsCOFF<COFF::IMAGE_FILE_MACHINE_AMD64>,
+              resolveCOFF<COFF::IMAGE_FILE_MACHINE_AMD64>};
     case Triple::x86:
-      return {supportsCOFFX86, resolveCOFFX86};
+      return {supportsCOFF<COFF::IMAGE_FILE_MACHINE_I386>,
+              resolveCOFF<COFF::IMAGE_FILE_MACHINE_I386>};
     case Triple::arm:
     case Triple::thumb:
-      return {supportsCOFFARM, resolveCOFFARM};
+      return {supportsCOFF<COFF::IMAGE_FILE_MACHINE_ARMNT>,
+              resolveCOFF<COFF::IMAGE_FILE_MACHINE_ARMNT>};
     case Triple::aarch64:
-      return {supportsCOFFARM64, resolveCOFFARM64};
+      return {supportsCOFF<COFF::IMAGE_FILE_MACHINE_ARM64>,
+              resolveCOFF<COFF::IMAGE_FILE_MACHINE_ARM64>};
     case Triple::mipsel:
-      return {supportsCOFFMIPS, resolveCOFFMIPS};
+      return {supportsCOFF<COFF::IMAGE_FILE_MACHINE_R4000>,
+              resolveCOFF<COFF::IMAGE_FILE_MACHINE_R4000>};
     default:
       return {nullptr, nullptr};
     }

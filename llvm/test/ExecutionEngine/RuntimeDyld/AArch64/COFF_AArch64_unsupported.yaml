@@ -1,7 +1,7 @@
 # RUN: yaml2obj %s -o %t.o
 # RUN: not llvm-rtdyld -triple=aarch64-windows -verify %t.o 2>&1 | FileCheck %s
 
-# CHECK: COFF AArch64 relocation type 9 is not supported
+# CHECK: COFF AArch64 relocation type 12 is not supported
 
 --- !COFF
 header:
@@ -15,7 +15,7 @@ sections:
     Relocations:
       - VirtualAddress:  0
         SymbolName:      .text
-        Type:            IMAGE_REL_ARM64_SECREL_LOW12A
+        Type:            IMAGE_REL_ARM64_TOKEN
 symbols:
   - Name:            .text
     Value:           0

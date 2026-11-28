@@ -81,17 +81,8 @@ public:
     uintptr_t ObjTarget = AddendSection.getObjAddress() + Offset;
     uint8_t *Displacement = (uint8_t *)ObjTarget;
 
-    switch (RelType) {
-    case COFF::IMAGE_REL_I386_DIR32:
-    case COFF::IMAGE_REL_I386_DIR32NB:
-    case COFF::IMAGE_REL_I386_SECREL:
-    case COFF::IMAGE_REL_I386_REL32: {
-      Addend = readBytesUnaligned(Displacement, 4);
-      break;
-    }
-    default:
-      break;
-    }
+    Addend =
+        getCOFFAddend(COFF::IMAGE_FILE_MACHINE_I386, RelType, Displacement);
 
 #if !defined(NDEBUG)
     SmallString<32> RelTypeName;
@@ -140,83 +131,10 @@ public:
   }
 
   void resolveRelocation(const RelocationEntry &RE, uint64_t Value) override {
-    const auto Section = Sections[RE.SectionID];
-    uint8_t *Target = Section.getAddressWithOffset(RE.Offset);
-
-    switch (RE.RelType) {
-    case COFF::IMAGE_REL_I386_ABSOLUTE:
-      // This relocation is ignored.
-      break;
-    case COFF::IMAGE_REL_I386_DIR32: {
-      // The target's 32-bit VA.
-      uint64_t Result =
-          RE.Sections.SectionA == static_cast<uint32_t>(-1)
-              ? Value
-              : Sections[RE.Sections.SectionA].getLoadAddressWithOffset(
-                    RE.Addend);
-      assert(Result <= UINT32_MAX && "relocation overflow");
-      LLVM_DEBUG(dbgs() << "\t\tOffset: " << RE.Offset
-                        << " RelType: IMAGE_REL_I386_DIR32"
-                        << " TargetSection: " << RE.Sections.SectionA
-                        << " Value: " << format("0x%08" PRIx32, Result)
-                        << '\n');
-      writeBytesUnaligned(Result, Target, 4);
-      break;
-    }
-    case COFF::IMAGE_REL_I386_DIR32NB: {
-      // The target's 32-bit RVA.
-      // NOTE: use Section[0].getLoadAddress() as an approximation of ImageBase
-      uint64_t Result =
-          Sections[RE.Sections.SectionA].getLoadAddressWithOffset(RE.Addend) -
-          Sections[0].getLoadAddress();
-      assert(Result <= UINT32_MAX && "relocation overflow");
-      LLVM_DEBUG(dbgs() << "\t\tOffset: " << RE.Offset
-                        << " RelType: IMAGE_REL_I386_DIR32NB"
-                        << " TargetSection: " << RE.Sections.SectionA
-                        << " Value: " << format("0x%08" PRIx32, Result)
-                        << '\n');
-      writeBytesUnaligned(Result, Target, 4);
-      break;
-    }
-    case COFF::IMAGE_REL_I386_REL32: {
-      // 32-bit relative displacement to the target.
-      uint64_t Result = RE.Sections.SectionA == static_cast<uint32_t>(-1)
-                            ? Value
-                            : Sections[RE.Sections.SectionA].getLoadAddress();
-      Result = Result - Section.getLoadAddress() + RE.Addend - 4 - RE.Offset;
-      assert(static_cast<int64_t>(Result) <= INT32_MAX &&
-             "relocation overflow");
-      assert(static_cast<int64_t>(Result) >= INT32_MIN &&
-             "relocation underflow");
-      LLVM_DEBUG(dbgs() << "\t\tOffset: " << RE.Offset
-                        << " RelType: IMAGE_REL_I386_REL32"
-                        << " TargetSection: " << RE.Sections.SectionA
-                        << " Value: " << format("0x%08" PRIx32, Result)
-                        << '\n');
-      writeBytesUnaligned(Result, Target, 4);
-      break;
-    }
-    case COFF::IMAGE_REL_I386_SECTION:
-      // 16-bit section index of the section that contains the target.
-      assert(static_cast<uint32_t>(RE.SectionID) <= UINT16_MAX &&
-             "relocation overflow");
-      LLVM_DEBUG(dbgs() << "\t\tOffset: " << RE.Offset
-                        << " RelType: IMAGE_REL_I386_SECTION Value: "
-                        << RE.SectionID << '\n');
-      writeBytesUnaligned(RE.SectionID, Target, 2);
-      break;
-    case COFF::IMAGE_REL_I386_SECREL:
-      // 32-bit offset of the target from the beginning of its section.
-      assert(static_cast<uint64_t>(RE.Addend) <= UINT32_MAX &&
-             "relocation overflow");
-      LLVM_DEBUG(dbgs() << "\t\tOffset: " << RE.Offset
-                        << " RelType: IMAGE_REL_I386_SECREL Value: "
-                        << RE.Addend << '\n');
-      writeBytesUnaligned(RE.Addend, Target, 4);
-      break;
-    default:
-      llvm_unreachable("unsupported relocation type");
-    }
+    // The first section's address stands for the image base.
+    uint64_t Address = Value + RE.Addend;
+    resolveCOFFRelocation(COFF::IMAGE_FILE_MACHINE_I386, RE, Address,
+                          [&] { return Sections[0].getLoadAddress(); });
   }
 
   void registerEHFrames() override {}

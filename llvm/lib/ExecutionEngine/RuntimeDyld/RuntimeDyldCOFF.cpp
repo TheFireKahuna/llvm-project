@@ -15,6 +15,7 @@
 #include "Targets/RuntimeDyldCOFFI386.h"
 #include "Targets/RuntimeDyldCOFFThumb.h"
 #include "Targets/RuntimeDyldCOFFX86_64.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/TargetParser/Triple.h"
@@ -126,6 +127,55 @@ bool RuntimeDyldCOFF::relocationNeedsDLLImportStub(
     return false;
 
   return TargetNameOrErr->starts_with(getImportSymbolPrefix());
+}
+
+// A fused site's marker, a span or its PAIR, which no layout of the image
+// resizes, and a type that names no target and moves no code keep what the
+// assembler wrote; any other type without a field, and the thread-local
+// forms, are not applied.
+RuntimeDyldCOFF::COFFApply RuntimeDyldCOFF::getCOFFApply(uint16_t Machine,
+                                                         uint64_t Type) {
+  using namespace COFF::RelocFlag;
+  const COFF::RelocRow *R = COFF::getRelocRow(Machine, Type);
+  if (!R || R->has(Unsupported))
+    return COFFApply::Unsupported;
+  if (R->Use != COFF::FusedUse::None || R->Expr == COFF::RelocExpr::Span ||
+      R->has(Pair) || (R->has(NoSymbol) && !R->has(Moves)))
+    return COFFApply::Kept;
+  if (R->Field == COFF::RelocField::None || R->Expr == COFF::RelocExpr::TpOff ||
+      R->has(Got))
+    return COFFApply::Unsupported;
+  return COFFApply::Field;
+}
+
+uint64_t RuntimeDyldCOFF::getCOFFAddend(uint16_t Machine, uint64_t Type,
+                                        const uint8_t *Field) {
+  const COFF::RelocRow *R = COFF::getRelocRow(Machine, Type);
+  if (getCOFFApply(Machine, Type) != COFFApply::Field ||
+      R->has(COFF::RelocFlag::NoAddend))
+    return 0;
+  return COFF::readRelocField(
+      R->Field, ArrayRef(Field, COFF::getRelocFieldSize(R->Field)));
+}
+
+void RuntimeDyldCOFF::resolveCOFFRelocation(
+    uint16_t Machine, const RelocationEntry &RE, uint64_t Address,
+    function_ref<uint64_t()> ImageBase) {
+  if (getCOFFApply(Machine, RE.RelType) != COFFApply::Field)
+    return;
+  const COFF::RelocRow &R = *COFF::getRelocRow(Machine, RE.RelType);
+  const SectionEntry &Section = Sections[RE.SectionID];
+  int64_t S = R.Expr == COFF::RelocExpr::SecRel   ? RE.Addend
+              : R.Expr == COFF::RelocExpr::SecIdx ? RE.SectionID
+              : R.Expr == COFF::RelocExpr::RVA    ? Address - ImageBase()
+                                                  : Address;
+  MutableArrayRef<uint8_t> Field(Section.getAddressWithOffset(RE.Offset),
+                                 COFF::getRelocFieldSize(R.Field));
+  COFF::writeRelocField(R.Field, Field, 0);
+  if (COFF::applyReloc(R, RE.RelType, Field, S,
+                       Section.getLoadAddressWithOffset(RE.Offset)) !=
+      COFF::RelocFit::Fits)
+    report_fatal_error(Twine(R.Name) + " relocation does not fit its field");
 }
 
 } // namespace llvm
