@@ -990,6 +990,7 @@ uint32_t lld::coff::getFunctionOverrideField(const SectionChunk &sc,
 // a size or an offset changed.
 static bool relaxChunk(const SectionChunk &c, ScannedSection &s) {
   RelaxAux &aux = *s.aux;
+  aux.unchecked = true;
   ArrayRef<coff_relocation> rels = c.getRelocs();
   MutableArrayRef<Edit> edits = aux.edits;
   // Bars c from the places within a line at which a loop the pass leaves at
@@ -2125,12 +2126,33 @@ void lld::coff::writeScanned(const SectionChunk &sc, uint8_t *buf,
   writeSpans(sc, buf);
 }
 
+// The section on whose layout alone relocation i of sc depends, or null: that
+// of a span both of whose ends are in it, or sc for a narrow branch to sc
+// that the scan did not take past jumps.
+static SectionChunk *getLayoutOwner(COFFLinkerContext &ctx,
+                                    const SectionChunk &sc, size_t i) {
+  ScannedSection *s = sc.getScanned();
+  const coff_relocation &rel = sc.getRelocs()[i];
+  auto *a = dyn_cast_or_null<DefinedRegular>(sc.getTarget(i, s));
+  if (!a)
+    return nullptr;
+  if (sc.getPair(rel)) {
+    auto *b = dyn_cast_or_null<DefinedRegular>(sc.getTarget(i + 1, s));
+    return b && b->getChunk() == a->getChunk() ? a->getChunk() : nullptr;
+  }
+  const COFF::RelocRow *row = COFF::getRelocRow(sc.getMachine(), rel.Type);
+  return row && COFF::getBranchReach(row->Field) && a->getChunk() == &sc &&
+                 !(s && ctx.retargets.contains(&s->relocs[i]))
+             ? const_cast<SectionChunk *>(&sc)
+             : nullptr;
+}
+
 bool lld::coff::initRelax(COFFLinkerContext &ctx) {
   if (!ctx.hasForkObject)
     return false;
   llvm::TimeTraceScope timeScope("Relaxation decisions");
   ArrayRef<ObjFile *> files = ctx.objFileInstances;
-  std::atomic<bool> any = false, moves = false;
+  std::atomic<bool> any = false;
   parallelFor(0, files.size(), [&](size_t i) {
     bool records = !files[i]->symtab.tlsRecords.empty();
     for (auto &[c, s] : files[i]->relocations) {
@@ -2143,11 +2165,8 @@ bool lld::coff::initRelax(COFFLinkerContext &ctx) {
       s.aux->places = c->linePlacesBarred;
       s.aux->loops = files[i]->lineLoops.lookup(c);
       any = true;
-      if (c->movable)
-        moves = true;
     }
   });
-  ctx.hasMovingCode = moves;
   if (!any)
     return false;
   // Symbols move through their records, which ObjFile::parse made their own,
@@ -2165,6 +2184,10 @@ bool lld::coff::initRelax(COFFLinkerContext &ctx) {
     forEachResizable(files[i], [&](const SectionChunk &c, ScannedSection &s) {
       decide(ctx, c, s, reached);
     });
+  });
+  forEachResizable(ctx, [&](const SectionChunk &c, ScannedSection &s) {
+    if (c.movable)
+      ctx.movingCode.push_back({&c, &s});
   });
   // The spans over a section depend on its own edits alone. A span fits as
   // assembled, so it may not fit only where padding grew or a jump went,
@@ -2190,26 +2213,66 @@ bool lld::coff::initRelax(COFFLinkerContext &ctx) {
     for (const SpanList *l : m)
       if (const SectionChunk &t = *l->target->repl; !t.getScanned()->aux->fixed)
         keepSize(t);
+  // A value that depends on one section's layout alone, a span within it or
+  // a narrow branch of it to itself, is checked with that section, again only
+  // where a layout changed it. Each file gives its checks to its own sections,
+  // those of each together, in the order of their first; the rest stay, rank
+  // 0, in fitChecks.
+  using FitCheck = std::pair<SectionChunk *, uint32_t>;
+  std::vector<std::vector<RelaxAux *>> owners(files.size());
+  parallelFor(0, files.size(), [&](size_t i) {
+    ObjFile *f = files[i];
+    DenseMap<RelaxAux *, uint32_t> rank;
+    SmallVector<std::pair<uint32_t, FitCheck>, 0> tagged;
+    tagged.reserve(f->fitChecks.size());
+    for (FitCheck c : f->fitChecks) {
+      SectionChunk *o = getLayoutOwner(ctx, *c.first, c.second);
+      ScannedSection *s = o && o->file == f ? o->getScanned() : nullptr;
+      uint32_t r = 0;
+      if (s && s->aux) {
+        auto [it, first] = rank.try_emplace(s->aux.get(), rank.size() + 1);
+        if (first)
+          owners[i].push_back(s->aux.get());
+        r = it->second;
+      }
+      tagged.push_back({r, c});
+    }
+    if (rank.empty())
+      return;
+    llvm::stable_sort(tagged, llvm::less_first());
+    auto mid = llvm::partition_point(tagged, [](auto &t) { return !t.first; });
+    ArrayRef<std::pair<uint32_t, FitCheck>> held(mid, tagged.end());
+    f->fitChecks = SmallVector<FitCheck, 0>(
+        llvm::make_second_range(llvm::make_range(tagged.begin(), mid)));
+    f->ownedFitChecks = SmallVector<FitCheck, 0>(llvm::make_second_range(held));
+    for (size_t k = 0, e; k != held.size(); k = e) {
+      for (e = k + 1; e != held.size() && held[e].first == held[k].first; ++e)
+        ;
+      owners[i][held[k].first - 1]->fitChecks =
+          ArrayRef(f->ownedFitChecks).slice(k, e - k);
+    }
+  });
+  for (std::vector<RelaxAux *> &o : owners)
+    llvm::append_range(ctx.fitOwners, o);
   return true;
 }
 
 bool lld::coff::relaxOnce(COFFLinkerContext &ctx, bool refold) {
   // The sizes of sections whose code stays depend on no address.
-  if (!ctx.hasMovingCode)
+  if (ctx.movingCode.empty())
     return false;
   llvm::TimeTraceScope timeScope("Relax");
-  // Every distance is judged in one layout, before any section changes.
-  bool decided = false, changed = false;
-  forEachResizable(ctx, [&](const SectionChunk &c, ScannedSection &s) {
-    decided |= c.movable && lengthen(c, s, refold);
-  });
-  forEachResizable(ctx, [&](const SectionChunk &c, ScannedSection &s) {
-    changed |= c.movable && relaxChunk(c, s);
-  });
+  // Every distance is judged in one layout, before any section changes, and
+  // a section none of whose edits changed form lays out as it did.
+  SmallVector<std::pair<const SectionChunk *, ScannedSection *>, 0> decided;
+  for (auto [c, s] : ctx.movingCode)
+    if (lengthen(*c, *s, refold))
+      decided.push_back({c, s});
+  bool changed = false;
+  for (auto [c, s] : decided)
+    changed |= relaxChunk(*c, *s);
   // Each edit's form changes once, but for a fold the one refold took back,
   // so the passes end.
-  if (changed && !decided)
-    Fatal(ctx) << "relaxation of resizable code did not converge";
   return changed;
 }
 
@@ -2303,8 +2366,8 @@ bool lld::coff::fixMisfits(COFFLinkerContext &ctx) {
   const SectionChunk *last = nullptr;
   ScannedSection *s = nullptr;
   ArrayRef<uint8_t> contents;
-  for (ObjFile *file : ctx.objFileInstances) {
-    for (auto [sc, i] : file->fitChecks) {
+  auto check = [&](ArrayRef<std::pair<SectionChunk *, uint32_t>> checks) {
+    for (auto [sc, i] : checks) {
       if (!sc->live)
         continue;
       if (sc != last) {
@@ -2325,6 +2388,11 @@ bool lld::coff::fixMisfits(COFFLinkerContext &ctx) {
       if (sc->getPair(rel))
         keep(chunkOf(sc->getTarget(i + 1, s)));
     }
-  }
+  };
+  for (ObjFile *file : ctx.objFileInstances)
+    check(file->fitChecks);
+  for (RelaxAux *aux : ctx.fitOwners)
+    if (std::exchange(aux->unchecked, false))
+      check(aux->fitChecks);
   return changed;
 }

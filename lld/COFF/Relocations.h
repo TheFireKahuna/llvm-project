@@ -150,6 +150,11 @@ struct RelaxAux {
   // The jumps the chunks' order puts in reach, by relocation index, until
   // the section's edits are made.
   SmallVector<std::pair<uint32_t, int8_t>, 0> betweens;
+  // The relocations, by section and index, whose values depend on this
+  // section's layout alone, and whether a layout changed since they were
+  // checked.
+  ArrayRef<std::pair<SectionChunk *, uint32_t>> fitChecks;
+  bool unchecked = true;
 };
 
 struct ScannedSection {

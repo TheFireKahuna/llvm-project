@@ -71,9 +71,11 @@ public:
   bool hasForkObject = false;
   // The function overrides of such files, by their default bodies.
   llvm::DenseMap<const Symbol *, FunctionOverride *> functionOverrideBodies;
-  // Whether the link moves the code of a live section, whose size may then
-  // depend on the layout.
-  bool hasMovingCode = false;
+  // The live sections whose code the link moves, whose sizes may then depend
+  // on the layout, with their relocations.
+  std::vector<std::pair<const SectionChunk *, ScannedSection *>> movingCode;
+  // The relaxation states of the sections that hold fit checks.
+  std::vector<RelaxAux *> fitOwners;
   // The branches retargeted past jumps, each with the jump it named, to which
   // it goes back where the layout leaves its new target out of its reach.
   llvm::DenseMap<Relocation *, Symbol *> retargets;

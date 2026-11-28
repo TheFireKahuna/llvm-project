@@ -314,8 +314,11 @@ public:
   SmallVector<std::pair<SectionChunk *, uint32_t>, 0> typePrefixes;
 
   // The relocations, by section and index, whose values depend on the layout
-  // of resizable code and might not fit their fields once it is resized.
+  // of resizable code and might not fit their fields once it is resized;
+  // initRelax moves each that depends on one section's layout alone to
+  // ownedFitChecks, where those of a section are together.
   SmallVector<std::pair<SectionChunk *, uint32_t>, 0> fitChecks;
+  SmallVector<std::pair<SectionChunk *, uint32_t>, 0> ownedFitChecks;
 
   // The indexes of the symbols that GOTTPOFF relocations name.
   SmallVector<uint32_t, 0> gotTpoffIndexes;
