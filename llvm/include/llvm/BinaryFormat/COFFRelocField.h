@@ -132,12 +132,11 @@ inline int64_t readRelocField(RelocField F, ArrayRef<uint8_t> Field) {
   return (B->Signed ? SignExtend64(X, At) : int64_t(X)) *
          (int64_t(1) << B->Shift);
 }
-inline /// Returns true if \p Field, the bytes from a field of form \p F on, can
-       /// hold
-    /// \p V; \p Aligned is false where V is not a multiple of the field's
-    /// scale.
-    inline bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
-                               bool &Aligned) {
+
+/// Returns true if \p Field, the bytes from a field of form \p F on, can hold
+/// \p V; \p Aligned is false where V is not a multiple of the field's scale.
+inline bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
+                           bool &Aligned) {
   Aligned = true;
   switch (F) {
   case RelocField::ULEB: {
