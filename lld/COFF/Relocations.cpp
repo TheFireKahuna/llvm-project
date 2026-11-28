@@ -27,6 +27,7 @@
 #include "lld/Common/X86Instructions.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <array>
@@ -510,10 +511,13 @@ static bool isDirectBranch(const SectionChunk &sc, const coff_relocation &rel) {
   default:
     return false;
   }
-  COFF::RelocField f = COFF::getRelocRow(sc.getMachine(), rel.Type)->Field;
+  COFF::RelocField f = COFF::getRelocRow(isX64(sc) ? IMAGE_FILE_MACHINE_AMD64
+                                                   : IMAGE_FILE_MACHINE_ARM64,
+                                         rel.Type)
+                           ->Field;
   ArrayRef<uint8_t> b = sc.getContents().drop_front(
       std::min<size_t>(rel.VirtualAddress, sc.getContents().size()));
-  return b.size() >= COFF::getRelocFieldSize(f) && !COFF::readRelocField(f, b);
+  return b.size() >= COFF::getRelocFieldSize(f) && COFF::relocFieldIsZero(f, b);
 }
 
 // Whether the link binds the fused sites of sc: those the assembler checked,

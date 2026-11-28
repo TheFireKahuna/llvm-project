@@ -25,6 +25,7 @@
 #include "SymbolTable.h"
 #include "Symbols.h"
 #include "lld/Common/Timer.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"

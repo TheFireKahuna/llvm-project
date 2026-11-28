@@ -12,6 +12,7 @@
 #include "InputFiles.h"
 #include "SymbolTable.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Config/Targets.h"
 #include "llvm/DebugInfo/CodeView/DebugLinesSubsection.h"

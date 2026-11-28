@@ -27,6 +27,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/DataTypes.h"
+#include <array>
 #include <cassert>
 
 namespace llvm {
@@ -554,49 +555,75 @@ struct RelocRow {
   bool has(uint16_t Flag) const { return Flags & Flag; }
 };
 
+namespace detail {
+/// Each machine's rows, indexed by number: the native types', and AMD64's and
+/// ARM64's LLVM types' by their low seven bits. COFF.cpp defines them.
+template <size_t N> struct RelocRows {
+  RelocRow R[N];
+};
+LLVM_ABI extern const RelocRows<64> AMD64NativeRows, ARM64NativeRows,
+    I386NativeRows, ARMNativeRows, MIPSNativeRows;
+LLVM_ABI extern const RelocRows<128> AMD64LLVMRows, ARM64LLVMRows;
+/// REL32_INSN's row; its K is the type's low four bits.
+LLVM_ABI extern const RelocRow Rel32InsnRow;
+/// For each native type number, and each LLVM type's low seven bits, the flags
+/// its rows have on any machine.
+LLVM_ABI extern const std::array<uint16_t, 64> AnyNativeFlags;
+LLVM_ABI extern const std::array<uint16_t, 128> AnyLLVMFlags;
+
+inline const RelocRow *getNativeRows(uint16_t Machine) {
+  switch (Machine) {
+  case IMAGE_FILE_MACHINE_AMD64:
+    return AMD64NativeRows.R;
+  case IMAGE_FILE_MACHINE_I386:
+    return I386NativeRows.R;
+  case IMAGE_FILE_MACHINE_ARMNT:
+    return ARMNativeRows.R;
+  case IMAGE_FILE_MACHINE_R4000:
+    return MIPSNativeRows.R;
+  default:
+    return isAnyArm64(Machine) ? ARM64NativeRows.R : nullptr;
+  }
+}
+} // namespace detail
+
 /// Returns the row of relocation type \p Type on \p Machine, or null for a
 /// type the machine does not have and for a machine with no relocation types.
-LLVM_ABI const RelocRow *getRelocRow(uint16_t Machine, uint16_t Type);
+inline const RelocRow *getRelocRow(uint16_t Machine, uint16_t Type) {
+  const RelocRow *R = nullptr;
+  if (Type < 64) {
+    if (const RelocRow *Native = detail::getNativeRows(Machine))
+      R = &Native[Type];
+  } else if ((Type & 0xff80) == 0x8000) {
+    if (Machine == IMAGE_FILE_MACHINE_AMD64)
+      R = &detail::AMD64LLVMRows.R[Type & 0x7f];
+    else if (isAnyArm64(Machine))
+      R = &detail::ARM64LLVMRows.R[Type & 0x7f];
+  } else if (Machine == IMAGE_FILE_MACHINE_AMD64 && isRel32Insn(Type)) {
+    R = &detail::Rel32InsnRow;
+  }
+  return R && R->Name ? R : nullptr;
+}
 
 /// Calls \p F with each row of \p Machine: the native types, then LLVM's,
 /// each in the order of their numbers.
 LLVM_ABI void forEachRelocRow(uint16_t Machine,
                               function_ref<void(const RelocRow &)> F);
 
+/// Returns false where no machine's row of \p Type has \p Flag, which a
+/// test of one machine's row may then skip.
+inline bool mayHaveRelocFlag(uint16_t Type, uint16_t Flag);
+
 /// Returns true if the LLVM relocation type \p Type has \p Flag on a machine
 /// that has it.
-LLVM_ABI bool hasLLVMRelocFlag(uint16_t Type, uint16_t Flag);
+inline bool hasLLVMRelocFlag(uint16_t Type, uint16_t Flag) {
+  return (Type & 0xff80) == 0x8000 && detail::AnyLLVMFlags[Type & 0x7f] & Flag;
+}
 
-/// The value a relocation's field holds, Field the bytes from it on: its
-/// addend, in bytes for a scaled field.
-LLVM_ABI int64_t readRelocField(RelocField F, ArrayRef<uint8_t> Field);
-
-/// Returns true if \p Field, the bytes from a field of form \p F on, can hold
-/// \p V; \p Aligned is false where V is not a multiple of the field's scale.
-LLVM_ABI bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
-                             bool &Aligned);
-
-/// Writes \p V into the field of form \p F that \p Field begins with, keeping
-/// the instruction's other bits, its low bits where it does not fit.
-LLVM_ABI void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
-                              int64_t V);
-
-/// Returns the bytes a field of form \p F spans, or 0 for a LEB128 and a form
-/// with no field.
-LLVM_ABI unsigned getRelocFieldSize(RelocField F);
-
-/// Whether a relocation's value fits its field.
-enum class RelocFit : uint8_t { Fits, OutOfRange, Misaligned, BadInstruction };
-
-/// Applies relocation type \p Type, of row \p Row, to the field that
-/// \p Field begins with: \p S stands for the symbol as Row's expression
-/// counts it (its RVA, its offset in its section, its section's index or its
-/// offset from the thread pointer), \p P is the field's RVA and \p ImageBase
-/// the image's base. A value that does not fit or is misaligned is written
-/// as the field takes it and reported.
-LLVM_ABI RelocFit applyReloc(const RelocRow &Row, uint16_t Type,
-                             MutableArrayRef<uint8_t> Field, int64_t S,
-                             int64_t P, uint64_t ImageBase = 0);
+inline bool mayHaveRelocFlag(uint16_t Type, uint16_t Flag) {
+  return Type < 64 ? detail::AnyNativeFlags[Type] & Flag
+                   : hasLLVMRelocFlag(Type, Flag);
+}
 
 /// Returns the name of the LLVM relocation type \p Type where \p Machine has
 /// it, and an empty string otherwise.

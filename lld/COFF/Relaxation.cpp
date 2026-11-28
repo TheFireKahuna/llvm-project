@@ -14,18 +14,19 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "Relocations.h"
+#include "lld/Common/Relaxation.h"
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
 #include "DLL.h"
 #include "InputFiles.h"
+#include "Relocations.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
 #include "Walker.h"
 #include "Writer.h"
 #include "lld/Common/AArch64Instructions.h"
-#include "lld/Common/Relaxation.h"
 #include "lld/Common/X86Instructions.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"

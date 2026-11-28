@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Support/Endian.h"
 #include "gtest/gtest.h"
 

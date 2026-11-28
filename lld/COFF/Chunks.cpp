@@ -19,6 +19,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/AArch64LogicalImmediate.h"
 #include "llvm/Support/Debug.h"
@@ -203,6 +204,8 @@ void SectionChunk::writeTo(uint8_t *buf) const {
 }
 
 bool SectionChunk::isPair(uint16_t type) const {
+  if (!COFF::mayHaveRelocFlag(type, COFF::RelocFlag::Pair))
+    return false;
   const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), type);
   return row && row->has(COFF::RelocFlag::Pair);
 }
@@ -212,9 +215,10 @@ bool SectionChunk::isPair(uint16_t type) const {
 // followed by a PAIR.
 const coff_relocation *SectionChunk::getPair(const coff_relocation &rel) const {
   const coff_relocation *next = &rel + 1;
+  if (next == relocsData + relocsSize || !isPair(next->Type))
+    return nullptr;
   const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
-  if (next == relocsData + relocsSize || !isPair(next->Type) || !row ||
-      !row->has(COFF::RelocFlag::Paired))
+  if (!row || !row->has(COFF::RelocFlag::Paired))
     return nullptr;
   return row->Expr != COFF::RelocExpr::Span ||
                  rel.VirtualAddress == next->VirtualAddress
@@ -248,8 +252,8 @@ static bool referencesStub(const SectionChunk *sc, uint16_t type,
   if (!row || row->Field == COFF::RelocField::None)
     return read32le(off) == 0;
   return row->has(COFF::RelocFlag::NoAddend) ||
-         COFF::readRelocField(row->Field,
-                              {off, COFF::getRelocFieldSize(row->Field)}) == 0;
+         COFF::relocFieldIsZero(row->Field,
+                                {off, COFF::getRelocFieldSize(row->Field)});
 }
 
 void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
@@ -275,7 +279,7 @@ void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
   }
   // The relocation of a fused site that has no field marks it, and writes
   // nothing whatever became of the pointer it names.
-  if (getFusedMarkerUse(getMachine(), rel.Type) != FusedUse::None)
+  if (row && row->Use != FusedUse::None)
     return;
 
   // A symbol is discarded if it was discarded early, when it is null, or
@@ -619,9 +623,10 @@ static uint8_t getBaserelType(const coff_relocation &rel, uint16_t machine) {
 void SectionChunk::getBaserels(std::vector<Baserel> *res) {
   ArrayRef<coff_relocation> rels = getRelocs();
   ScannedSection *s = rels.empty() ? nullptr : getScanned();
+  uint16_t machine = getMachine();
   for (size_t i = 0, e = rels.size(); i != e; ++i) {
     const coff_relocation &rel = rels[i];
-    uint8_t ty = getBaserelType(rel, getMachine());
+    uint8_t ty = getBaserelType(rel, machine);
     if (ty == IMAGE_REL_BASED_ABSOLUTE)
       continue;
     // The loader writes an absolute address into an in-place import slot,
