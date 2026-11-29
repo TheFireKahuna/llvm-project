@@ -1133,11 +1133,12 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   // holds, and a span states the one in any other field of 32 bits.
   bool IsAbsolute =
       Header.Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
-      is_contained({COFF::IMAGE_REL_AMD64_ADDR64, COFF::IMAGE_REL_AMD64_ADDR32,
-                    COFF::IMAGE_REL_AMD64_ADDR32NB,
-                    COFF::IMAGE_REL_AMD64_SECREL,
-                    COFF::IMAGE_REL_AMD64_SECTION},
-                   Reloc.Data.Type);
+      (is_contained({COFF::IMAGE_REL_AMD64_ADDR64, COFF::IMAGE_REL_AMD64_ADDR32,
+                     COFF::IMAGE_REL_AMD64_ADDR32NB,
+                     COFF::IMAGE_REL_AMD64_SECREL,
+                     COFF::IMAGE_REL_AMD64_SECTION},
+                    Reloc.Data.Type) ||
+       COFF::isAbsoluteSite(Reloc.Data.Type));
   bool ByOffset =
       UseSectionSymbol && !IsLiteral && A.isInSection() &&
       OWriter.statesSpans(A.getSection()) &&

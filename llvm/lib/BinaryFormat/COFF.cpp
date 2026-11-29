@@ -318,8 +318,9 @@ bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
                                                   uint16_t Type) {
   if (relocationNamesNoSymbol(Machine, Type))
     return false;
-  // A type's row states whether it does; a fork type of another machine
-  // takes no address. ARM64EC and ARM64X objects count every type.
+  // A type's row states whether it does; one of LLVM's own types that the
+  // machine does not have takes no address. ARM64EC and ARM64X objects count
+  // every type.
   if (isAnyArm64(Machine) && Machine != IMAGE_FILE_MACHINE_ARM64)
     return true;
   if (const RelocRow *R = getRelocRow(Machine, Type))

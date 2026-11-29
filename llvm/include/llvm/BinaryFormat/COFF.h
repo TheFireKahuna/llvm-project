@@ -815,7 +815,8 @@ inline FusedUse getFusedMarkerUse(uint16_t Machine, uint16_t Type) {
 /// of \p Machine that \p Bytes begin with, which states the site's registers
 /// (getTlsBaseSite), or nothing where the bytes are no such site in the wide
 /// DLL's form, which the linker rewrites trusting the type: AMD64
-/// mov t, [rip+P]; mov t, [tp+t] (base and index either way, a zero displacement where the base is rbp or r13); ror t, 17;
+/// mov t, [rip+P]; mov t, [tp+t] (base and index either way, a zero
+/// displacement where the base is rbp or r13); ror t, 17;
 /// xor t, [rip+K]. ARM64 adrp and ldr of P into t, ldr t, [tp, t], adrp and
 /// ldr of K into k, eor t, k, t, ror #17, each adrp and ldr with the
 /// relocations \p HasRelocation finds at their offsets from the site.
@@ -846,16 +847,25 @@ constexpr uint16_t getFusedMarker(FusedUse Use) {
   }
 }
 
-/// What the number of an AMD64 LEA, MEM_LOAD, FUSED_READ or MEM_LOAD_OFF
-/// states beside the register its instruction writes: that its prefix is
-/// REX2, two bytes, and for LEA and MEM_LOAD_OFF, whose fields hold an
-/// offset, that the instruction directly after overwrites every flag. A
-/// GOTTPOFF32's number states that its instruction is an add, not a mov.
-enum : uint16_t { SiteRex2 = 32, SiteFlagsDead = 64, GotTpoffAdd = 16 };
+/// What the number of an AMD64 LEA, LEA_NARROW, MEM_LOAD, FUSED_READ,
+/// MEM_LOAD_OFF, ADDR32_REG or ADDR64_REG states beside the register of its
+/// instruction:
+/// that its prefix is REX2, two bytes; for all of them but MEM_LOAD and
+/// FUSED_READ, whose fields state it, that the instruction directly after
+/// overwrites every flag and reads none; and for LEA_NARROW that the lea
+/// writes 16 bits, not 32. A GOTTPOFF32's number states that its instruction
+/// is an add, not a mov.
+enum : uint16_t {
+  SiteRex2 = 32,
+  SiteFlagsDead = 64,
+  SiteNarrow16 = 128,
+  GotTpoffAdd = 16
+};
 
 /// Returns the register, by its encoding, that the instruction of an AMD64
-/// LEA, MEM_LOAD, FUSED_READ, MEM_LOAD_CALL, GOTTPOFF32 or MEM_LOAD_OFF
-/// relocation of \p Type writes.
+/// LEA, LEA_NARROW, MEM_LOAD, FUSED_READ, MEM_LOAD_CALL, GOTTPOFF32,
+/// MEM_LOAD_OFF, ADDR32_REG or ADDR64_REG relocation of \p Type writes or
+/// compares.
 constexpr unsigned getSiteReg(uint16_t Type) {
   uint16_t Family = getRelocFamily(Type);
   bool Low = Family == IMAGE_REL_LLVM_MEM_LOAD_CALL ||
@@ -868,18 +878,34 @@ constexpr bool isSiteRex2(uint16_t Type) {
   uint16_t Family = getRelocFamily(Type);
   return (Family == IMAGE_REL_LLVM_LEA || Family == IMAGE_REL_LLVM_MEM_LOAD ||
           Family == IMAGE_REL_LLVM_FUSED_READ ||
-          Family == IMAGE_REL_LLVM_MEM_LOAD_OFF) &&
+          Family == IMAGE_REL_LLVM_MEM_LOAD_OFF ||
+          Family == IMAGE_REL_LLVM_LEA_NARROW ||
+          Family == IMAGE_REL_LLVM_ADDR32_REG ||
+          Family == IMAGE_REL_LLVM_ADDR64_REG) &&
          ((Type - Family) & SiteRex2);
 }
 
-/// Returns true if the number of an AMD64 LEA or MEM_LOAD_OFF relocation
-/// states that the instruction directly after its own overwrites every flag,
-/// so that a linker may put code that changes the flags before it.
+/// Returns true if the number of an AMD64 LEA, LEA_NARROW, MEM_LOAD_OFF,
+/// ADDR32_REG or ADDR64_REG relocation states that the instruction directly
+/// after its own overwrites every flag and reads none, so that code which
+/// changes the flags may run before it. The statement is of the flags alone,
+/// in any section; an ADDR32_REG's instruction keeps its size in every one.
 constexpr bool isSiteFlagsDead(uint16_t Type) {
   uint16_t Family = getRelocFamily(Type);
   return (Family == IMAGE_REL_LLVM_LEA ||
-          Family == IMAGE_REL_LLVM_MEM_LOAD_OFF) &&
+          Family == IMAGE_REL_LLVM_MEM_LOAD_OFF ||
+          Family == IMAGE_REL_LLVM_LEA_NARROW ||
+          Family == IMAGE_REL_LLVM_ADDR32_REG ||
+          Family == IMAGE_REL_LLVM_ADDR64_REG) &&
          ((Type - Family) & SiteFlagsDead);
+}
+
+/// Returns the bytes of the register that the lea of an AMD64 LEA_NARROW
+/// relocation of \p Type writes, 2 or 4: the low bytes of its symbol's
+/// address, which a load of that width from a word holding the address gives
+/// too.
+constexpr unsigned getNarrowLeaBytes(uint16_t Type) {
+  return (Type - IMAGE_REL_LLVM_LEA_NARROW) & SiteNarrow16 ? 2 : 4;
 }
 
 /// Returns true if the instruction of an AMD64 GOTTPOFF32 relocation is an
@@ -907,14 +933,16 @@ constexpr BranchOp getBranchOp(uint16_t Type) {
 }
 
 /// What the number of an AMD64 REL32_INSN states of its instruction, a field
-/// relative to rip that no other type states: the bytes of the instruction
-/// before the field, prefix-only instructions written directly before it
-/// included, in bits 7 to 10 of the number less the family's first; the
-/// bytes of its immediate after the field, 0, 1, 2 or, as 3, 4, in bits 5 and
-/// 6; in bit 4 that it uses the stack pointer; and in bits 0 to 3 how it
-/// reads the memory: 0 not at all (it writes it, forms its address, or calls
-/// or jumps through it), 1 to 7 as 1, 2, 4, 8, 16, 32 or 64 bytes, 8 as 10
-/// bytes, and 15 as a width the instruction does not fix.
+/// relative to rip that no other type states, and that of an ADDR32_INSN of
+/// its own, the 32-bit absolute displacement of a memory operand: the bytes
+/// of the instruction before the field, prefix-only instructions written
+/// directly before it included, in bits 7 to 10 of the number less the
+/// family's first; the bytes of its immediate after the field, 0, 1, 2 or,
+/// as 3, 4, in bits 5 and 6; in bit 4 that it uses the stack pointer; and in
+/// bits 0 to 3 how it reads the memory: 0 not at all (it writes it, forms its
+/// address, or calls or jumps through it), 1 to 7 as 1, 2, 4, 8, 16, 32 or 64
+/// bytes, 8 as 10 bytes, and 15 as a width the instruction does not fix or,
+/// for an ADDR32_INSN, at an address that a register moves.
 struct Rel32Insn {
   uint8_t Before, After;
   /// Whether it reads the memory, and the bytes it reads where they are
@@ -925,8 +953,9 @@ struct Rel32Insn {
 };
 enum : uint16_t { Rel32ReadsUnstated = 15, Rel32Reads10 = 8 };
 constexpr uint16_t makeRel32Insn(unsigned Before, unsigned After,
-                                 unsigned ReadCode, bool Stack) {
-  return IMAGE_REL_LLVM_REL32_INSN +
+                                 unsigned ReadCode, bool Stack,
+                                 uint16_t Family = IMAGE_REL_LLVM_REL32_INSN) {
+  return Family +
          (Before << 7 | (After == 4 ? 3 : After) << 5 | Stack << 4 | ReadCode);
 }
 /// Returns the code that states a read of \p Bytes bytes, or for 0 of a
@@ -954,13 +983,151 @@ constexpr unsigned getRel32ReadCode(unsigned Bytes) {
   }
 }
 constexpr Rel32Insn getRel32Insn(uint16_t Type) {
-  unsigned M = Type - IMAGE_REL_LLVM_REL32_INSN, After = M >> 5 & 3;
+  unsigned M = Type - getRelocFamily(Type), After = M >> 5 & 3;
   unsigned Code = M & 15;
   return {uint8_t(M >> 7 & 15), uint8_t(After == 3 ? 4 : After), Code != 0,
           uint8_t(Code == Rel32Reads10 ? 10
                   : Code && Code < Rel32Reads10 ? 1u << (Code - 1)
                                                 : 0),
           bool(M >> 4 & 1)};
+}
+
+/// What the number of an AMD64 ADDR32_IMM states of its instruction, whose
+/// 32-bit immediate, its last four bytes, is the field: the bytes of the
+/// instruction before the field, prefix-only instructions written directly
+/// before it included, in bits 1 to 4 of the number less the family's first,
+/// and in bit 0 that it uses the stack pointer.
+struct Addr32Imm {
+  uint8_t Before;
+  bool Stack;
+};
+constexpr uint16_t makeAddr32Imm(unsigned Before, bool Stack) {
+  return IMAGE_REL_LLVM_ADDR32_IMM + (Before << 1 | Stack);
+}
+constexpr Addr32Imm getAddr32Imm(uint16_t Type) {
+  unsigned M = Type - IMAGE_REL_LLVM_ADDR32_IMM;
+  return {uint8_t(M >> 1 & 15), bool(M & 1)};
+}
+
+/// The operation of the instruction of an AMD64 ADDR32_REG relocation, which
+/// takes the low 32 bits of its symbol's address as a value into a register
+/// or against one: the eight of opcode 81 by their /n, a test, a mov to 32
+/// bits, and a mov that sign-extends the 32 bits to 64. Each has a form that
+/// reads the value from a word of memory instead and does the same.
+enum Addr32RegOp : uint8_t {
+  Addr32Add,
+  Addr32Or,
+  Addr32Adc,
+  Addr32Sbb,
+  Addr32And,
+  Addr32Sub,
+  Addr32Xor,
+  Addr32Cmp,
+  Addr32Test,
+  Addr32Mov,
+  Addr32MovSX,
+};
+
+/// How that instruction is encoded: Addr32Long with an opcode byte and a
+/// ModRM byte before its immediate (81 /n, F7 /0, C7 /0); Addr32Short with
+/// the opcode alone, a mov's holding the register (B8+r) and any other's
+/// implying the first; and Addr32Lea as the lea of the absolute address, an
+/// opcode, a ModRM and a SIB byte before a displacement that no register is
+/// added to.
+enum Addr32RegForm : uint8_t { Addr32Long, Addr32Short, Addr32Lea };
+
+/// What the number of an AMD64 ADDR32_REG states, less the family's first:
+/// the register in bits 0 to 4, SiteRex2 and SiteFlagsDead, and in bits 7 to
+/// 11 a code of the operation and the encoding: 0 to 10 an Addr32RegOp in
+/// its long form, 11 the short mov, 12 to 19 the short forms of the eight
+/// operations of 81, 20 the short test, 21 the lea of 32 bits and 22 the lea
+/// of 64. Before is the bytes of the instruction before the field, which is
+/// its last four. FlagsDead is true where code that changes the flags may run
+/// before the instruction: it overwrites every flag and reads none itself,
+/// or its number says that the instruction after it does.
+struct Addr32Reg {
+  uint8_t Reg;
+  bool Rex2;
+  Addr32RegOp Op;
+  Addr32RegForm Form;
+  uint8_t Before;
+  bool FlagsDead;
+};
+enum : uint16_t {
+  Addr32RegCodeShift = 7,
+  Addr32ShortMov = 11,
+  Addr32ShortOps = 12,
+  Addr32ShortTest = 20,
+  Addr32Lea32 = 21,
+  Addr32Lea64 = 22,
+  Addr32RegCodes = 23
+};
+constexpr uint16_t makeAddr32Reg(Addr32RegOp Op, Addr32RegForm Form,
+                                 unsigned Reg, bool Rex2) {
+  unsigned Code = Op;
+  if (Form == Addr32Lea)
+    Code = Op == Addr32MovSX ? Addr32Lea64 : Addr32Lea32;
+  else if (Form == Addr32Short)
+    Code = Op == Addr32Mov    ? unsigned(Addr32ShortMov)
+           : Op == Addr32Test ? unsigned(Addr32ShortTest)
+                              : Addr32ShortOps + unsigned(Op);
+  return IMAGE_REL_LLVM_ADDR32_REG +
+         (Code << Addr32RegCodeShift | (Rex2 ? unsigned(SiteRex2) : 0) | Reg);
+}
+constexpr Addr32Reg getAddr32Reg(uint16_t Type) {
+  unsigned M = Type - IMAGE_REL_LLVM_ADDR32_REG;
+  unsigned Code = M >> Addr32RegCodeShift, Reg = M & 31;
+  bool Rex2 = M & SiteRex2;
+  Addr32RegForm Form = Code >= Addr32Lea32      ? Addr32Lea
+                       : Code >= Addr32ShortMov ? Addr32Short
+                                                : Addr32Long;
+  Addr32RegOp Op = Code == Addr32Lea64       ? Addr32MovSX
+                   : Code == Addr32Lea32     ? Addr32Mov
+                   : Code == Addr32ShortTest ? Addr32Test
+                   : Code >= Addr32ShortOps
+                       ? Addr32RegOp(Code - Addr32ShortOps)
+                   : Code == Addr32ShortMov ? Addr32Mov
+                                            : Addr32RegOp(Code);
+  unsigned Prefix = Rex2 ? 2 : Reg >= 8 || Op == Addr32MovSX;
+  bool Overwrites = Op <= Addr32Test && Op != Addr32Adc && Op != Addr32Sbb;
+  unsigned Head = Form == Addr32Long ? 2 : Form == Addr32Lea ? 3 : 1;
+  return {uint8_t(Reg), Rex2, Op, Form, uint8_t(Prefix + Head),
+          Overwrites || (M & SiteFlagsDead)};
+}
+
+/// Returns true if the instruction of an AMD64 LEA, LEA_NARROW, MEM_LOAD,
+/// FUSED_READ, MEM_LOAD_OFF, ADDR32_REG or ADDR64_REG relocation of \p Type
+/// overwrites the whole of its register and reads none of it, so that code
+/// before it may use the register: a lea or a load of 64 or 32 bits and a
+/// mov of an address. A lea of 16 bits keeps the rest of its register, and
+/// an operation against a register reads it.
+constexpr bool isSiteRegFree(uint16_t Type) {
+  switch (getRelocFamily(Type)) {
+  case IMAGE_REL_LLVM_LEA:
+  case IMAGE_REL_LLVM_MEM_LOAD:
+  case IMAGE_REL_LLVM_FUSED_READ:
+  case IMAGE_REL_LLVM_MEM_LOAD_OFF:
+  case IMAGE_REL_LLVM_ADDR64_REG:
+    return true;
+  case IMAGE_REL_LLVM_LEA_NARROW:
+    return getNarrowLeaBytes(Type) == 4;
+  case IMAGE_REL_LLVM_ADDR32_REG:
+    return getAddr32Reg(Type).Op >= Addr32Mov;
+  default:
+    return false;
+  }
+}
+
+/// Returns true for the types of an absolute address in an AMD64 instruction
+/// whose form its number states: one of 32 bits as a displacement or an
+/// immediate, and one of 64 as the immediate of a mov to a register
+/// (ADDR64_REG, whose number is a 64-bit lea's).
+constexpr bool isAbsoluteSite(uint16_t Type) {
+  uint16_t Family = getRelocFamily(Type);
+  return Family == IMAGE_REL_LLVM_ADDR32_INSN ||
+         Family == IMAGE_REL_LLVM_ADDR32_IMM ||
+         Family == IMAGE_REL_LLVM_ADDR32_REG ||
+         Family == IMAGE_REL_LLVM_ADDR64_REG;
 }
 
 /// Returns the bytes between the end of the field of a relocation of
@@ -1244,7 +1411,7 @@ struct SiteExtent {
 /// whose SymbolTableIndex is \p Index, which states it for a type that names
 /// no symbol. A field of data has no bytes before it and its own after. Four
 /// extents are not stated and come back as their row has them: of a native
-/// REL32 or REL32_1 to REL32_5 in code, a LEA_NARROW and a TPOFF32, whose
+/// REL32, REL32_1 to REL32_5 or ADDR32 in code and of a TPOFF32, whose
 /// instructions begin at no stated byte; of ALIGN, whose padding its index
 /// gives by its offset; and of a ULEB or SLEB span, which keeps the length
 /// its bytes have.
@@ -1261,7 +1428,14 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
   case IMAGE_REL_LLVM_MEM_LOAD:
   case IMAGE_REL_LLVM_FUSED_READ:
   case IMAGE_REL_LLVM_MEM_LOAD_OFF:
+  case IMAGE_REL_LLVM_ADDR64_REG:
     E.Before += isSiteRex2(Type);
+    break;
+  // An operand-size prefix where it writes 16 bits, and REX2 or, for one of
+  // r8 to r15, REX.
+  case IMAGE_REL_LLVM_LEA_NARROW:
+    E.Before += (getNarrowLeaBytes(Type) == 2) +
+                (isSiteRex2(Type) ? 2 : getSiteReg(Type) >= 8);
     break;
   // The call through one of r8 to r11 has a REX prefix.
   case IMAGE_REL_LLVM_MEM_LOAD_CALL:
@@ -1272,8 +1446,15 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
     E.Before += getBranchOp(Type).IsJcc;
     break;
   case IMAGE_REL_LLVM_REL32_INSN:
+  case IMAGE_REL_LLVM_ADDR32_INSN:
     E.Before = getRel32Insn(Type).Before;
     E.After = 4 + getRel32Insn(Type).After;
+    break;
+  case IMAGE_REL_LLVM_ADDR32_IMM:
+    E.Before = getAddr32Imm(Type).Before;
+    break;
+  case IMAGE_REL_LLVM_ADDR32_REG:
+    E.Before = getAddr32Reg(Type).Before;
     break;
   case IMAGE_REL_LLVM_FUSED_ADD:
     E.After = Index & 15;
@@ -1295,10 +1476,30 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
 }
 
 /// The field of an AMD64 MEM_LOAD or FUSED_READ relocation holds no addend.
-/// This bit of it says that the
-/// flags are dead at the load, so that the linker may write a zero in the
-/// load's place with an instruction that changes them.
+/// This bit of it says, for a load of any symbol, that the flags are dead
+/// at the load: the instruction directly after it overwrites them all and
+/// reads none, so that the linker may write a zero in the load's place with
+/// an instruction that changes them, or run code that changes them before
+/// it.
 enum : uint32_t { LoadFlagsDead = 0x20 };
+
+/// Returns true if a linker may put code that changes the flags and the
+/// site's register before the instruction of a relocation of the AMD64
+/// \p Type whose field holds \p Field, in a section whose code it moves:
+/// the flags are stated dead after the instruction, in its field for a
+/// MEM_LOAD or FUSED_READ and in its number for any other, and the
+/// instruction overwrites the whole of its register. The assembler ends a
+/// fragment with every such instruction, so that it resolved no distance
+/// across it. An ADDR32_REG keeps its size.
+constexpr bool mayPutCodeBefore(uint16_t Type, uint32_t Field) {
+  uint16_t Family = getRelocFamily(Type);
+  if (!isSiteRegFree(Type) || Family == IMAGE_REL_LLVM_ADDR32_REG)
+    return false;
+  if (Family == IMAGE_REL_LLVM_MEM_LOAD ||
+      Family == IMAGE_REL_LLVM_FUSED_READ)
+    return Field & LoadFlagsDead;
+  return isSiteFlagsDead(Type);
+}
 
 /// The field of an AMD64 MEM_JUMP_TAIL relocation holds no addend. Bit 0
 /// of it says that a jcc with an 8-bit displacement directly before the jmp
@@ -1483,8 +1684,11 @@ constexpr uint64_t makeThreadPointerSite(const ThreadPointerSite &S) {
 /// binds, a 64-bit load of such a pointer, which it may write as a shorter
 /// zero or constant, such a load with the call through its register, a fused
 /// site, a test whose outcome it knows, a thread-local base, alignment
-/// padding, an AMD64 lea or load with an offset whose number says that the
-/// flags are dead after it, before which it may put code, an ARM64 adrp and
+/// padding, an AMD64 lea of 64 or 32 bits or load with an offset whose number
+/// says that the flags are dead after it, before which it may put code where
+/// it moves the section's code, an AMD64 mov of a 64-bit absolute address
+/// to a register, which it may write as the shorter load of the address
+/// from a word or lea of it, an ARM64 adrp and
 /// the instruction after it where it may fold the
 /// two into one, an ARM64 load of the key through its import pointer, the
 /// ARM64 add of a part of a thread-local's offset whose type says that the
@@ -1504,7 +1708,8 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
   uint16_t Family = getRelocFamily(Type);
   if (AMD64 && Family == IMAGE_REL_LLVM_MEM_LOAD)
     return isBoundPointerName(Symbol);
-  if (AMD64 && isSiteFlagsDead(Type))
+  if (AMD64 && isSiteFlagsDead(Type) && isSiteRegFree(Type) &&
+      Family != IMAGE_REL_LLVM_ADDR32_REG)
     return true;
   if (Family == IMAGE_REL_LLVM_FUSED_INDEX)
     return true;

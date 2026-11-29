@@ -47,10 +47,10 @@ constexpr unsigned getCOFFRelocType(MCFixupKind Kind) {
   return Slot < 0x80 ? 0x8000 | Slot : COFF::RelocFamilies[Slot - 0x80].Base;
 }
 
-/// The fixup kind of the fork type that .reloc names as \p Name in an object
-/// for \p Machine: a marker, whose instruction the assembler checks, or a
-/// thread-local base, whose form the writer checks. The instruction states
-/// every other fork type, which .reloc does not name.
+/// The fixup kind of the type of LLVM's own that .reloc names as \p Name in
+/// an object for \p Machine: a marker, whose instruction the assembler
+/// checks, or a thread-local base, whose form the writer checks. The
+/// instruction states every other such type, which .reloc does not name.
 inline std::optional<MCFixupKind> getCOFFMarkerFixupKind(uint16_t Machine,
                                                          StringRef Name) {
   uint16_t Type = COFF::getLLVMRelocType(Machine, Name);

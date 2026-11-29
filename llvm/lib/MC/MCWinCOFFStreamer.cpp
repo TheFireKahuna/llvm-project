@@ -817,10 +817,6 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
   stable_sort(Sites, [](const Stated &A, const Stated &B) {
     return A.Site.Order < B.Site.Order;
   });
-  auto IsIndexOf = [&](size_t I, const MCSymbol *Pointer) {
-    return I < Sites.size() && Sites[I].Site.IndexFact >= 0 &&
-           Sites[I].Site.Pointer == Pointer;
-  };
   for (size_t I = 0, E = Sites.size(); I != E; ++I) {
     const PendingMarker &Site = Sites[I].Site;
     const FusedSiteForm &Form = Sites[I].Form;
@@ -835,10 +831,15 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
     if (Site.IndexFact >= 0) {
       unsigned Code = Site.Index & 15, Refine = 0;
       if (Code <= COFF::SiteFactIndexForm) {
-        if (I && IsIndexOf(I - 1, Site.Pointer))
+        // Whether the marker before this one, and the one after it, is a
+        // fused index of the same pointer.
+        bool HasPrev = I && Sites[I - 1].Site.IndexFact >= 0 &&
+                       Sites[I - 1].Site.Pointer == Site.Pointer;
+        bool HasNext = I + 1 != E && Sites[I + 1].Site.IndexFact >= 0 &&
+                       Sites[I + 1].Site.Pointer == Site.Pointer;
+        if (HasPrev)
           Refine = 3;
-        else if (Code > COFF::SiteFactIndexPlace &&
-                 IsIndexOf(I + 1, Site.Pointer))
+        else if (Code > COFF::SiteFactIndexPlace && HasNext)
           Refine = 2;
         else if (Code != COFF::SiteFactIndexBase &&
                  Code != COFF::SiteFactIndexForm)

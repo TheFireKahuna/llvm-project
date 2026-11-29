@@ -14,7 +14,9 @@
 #include "MCTargetDesc/X86FixupKinds.h"
 #include "MCTargetDesc/X86MCAsmInfo.h"
 #include "MCTargetDesc/X86MCTargetDesc.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/BinaryFormat/COFFX86Sites.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
@@ -26,10 +28,12 @@
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 
 using namespace llvm;
 
@@ -392,6 +396,15 @@ private:
   PrefixKind emitREXPrefix(int MemOperand, const MCInst &MI,
                            const MCSubtargetInfo &STI,
                            SmallVectorImpl<char> &CB) const;
+
+  bool isRipFormOf(unsigned Opcode, MCRegister Reg, const MCInst &MI,
+                   const uint8_t *Out, unsigned Size,
+                   const MCSubtargetInfo &STI) const;
+
+  void stateAbsoluteFields(const MCInst &MI, uint64_t StartByte,
+                           SmallVectorImpl<char> &CB,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const;
 };
 
 } // end anonymous namespace
@@ -472,6 +485,20 @@ static bool hasSecRelSymbolRef(const MCExpr *Expr) {
     auto *Ref = static_cast<const MCSymbolRefExpr *>(Expr);
     return Ref->getSpecifier() == X86::S_COFF_SECREL;
   }
+  return false;
+}
+
+// Whether MI reads or writes the stack pointer, in an operand or by what it
+// is.
+static bool usesStackPointer(const MCInst &MI, const MCInstrDesc &Desc,
+                             const MCRegisterInfo &MRI) {
+  if (Desc.hasImplicitUseOfPhysReg(X86::RSP) ||
+      Desc.hasImplicitDefOfPhysReg(X86::RSP, &MRI))
+    return true;
+  for (const MCOperand &MO : MI)
+    if (MO.isReg() && MO.getReg() &&
+        MRI.isSuperOrSubRegisterEq(X86::RSP, MO.getReg()))
+      return true;
   return false;
 }
 
@@ -638,9 +665,20 @@ void X86MCCodeEmitter::emitMemModRMByte(
                                  (Kind == REX2 ? unsigned(COFF::SiteRex2) : 0)
                            : 0;
         switch (Opcode) {
+        // A lea of 16 or 32 bits states the same and its width, where it
+        // has the prefixes its register needs and no others. One that
+        // writes the stack pointer states that instead.
         case X86::LEA16r:
         case X86::LEA64_32r:
-          return X86::reloc_riprel_4byte_narrow;
+          if (CB.size() - StartByte ==
+                  2u + (Opcode == X86::LEA16r) +
+                      (Kind == REX2 ? 2 : (Reg & 31) >= 8) &&
+              !Run && !AfterUnknown &&
+              !Ctx.getRegisterInfo()->isSuperOrSubRegisterEq(
+                  X86::RSP, MI.getOperand(0).getReg()))
+            return X86::reloc_riprel_4byte_narrow + Reg +
+                   (Opcode == X86::LEA16r ? unsigned(COFF::SiteNarrow16) : 0);
+          break;
         case X86::LEA64r:
           if (Bare)
             return X86::reloc_riprel_4byte_lea + Reg;
@@ -761,14 +799,8 @@ void X86MCCodeEmitter::emitMemModRMByte(
                         ((MI.getFlags() & X86::IP_PREFIX_BYTES) >>
                          X86::IP_PREFIX_BYTES_SHIFT);
       const MCInstrDesc &Desc = MCII.get(Opcode);
-      const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
       bool Reads = Desc.mayLoad() && !Desc.isBranch() && !Desc.isCall();
-      bool Stack = Desc.hasImplicitUseOfPhysReg(X86::RSP) ||
-                   Desc.hasImplicitDefOfPhysReg(X86::RSP, &MRI) ||
-                   any_of(MI, [&](const MCOperand &MO) {
-                     return MO.isReg() && MO.getReg() &&
-                            MRI.isSuperOrSubRegisterEq(X86::RSP, MO.getReg());
-                   });
+      bool Stack = usesStackPointer(MI, Desc, *Ctx.getRegisterInfo());
       unsigned Read = Reads ? COFF::getRel32ReadCode(
                                   X86_MC::getMemOperandBytes(Opcode, Op))
                             : 0;
@@ -2124,6 +2156,7 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
   // a fused test. Each has one fixup.
   if (!Fixups.empty() && STI.hasFeature(X86::Is64Bit) &&
       STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
+    stateAbsoluteFields(MI, StartByte, CB, Fixups, STI);
     unsigned FixupKind = Fixups.back().getKind();
     if (Opcode == X86::JMP_1 || Opcode == X86::JCC_1 ||
         FixupKind == X86::reloc_riprel_4byte_call ||
@@ -2141,6 +2174,185 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
     abort();
   }
 #endif
+}
+
+// The instructions that take a 32-bit immediate into a register or against
+// one and have a form that reads it from memory instead, by COFF::Addr32RegOp:
+// the instruction with a ModRM byte, the one without, and the one that reads
+// memory.
+static constexpr struct {
+  uint16_t Long, Short, Load;
+} Addr32RegInsts[] = {
+    {X86::ADD32ri, X86::ADD32i32, X86::ADD32rm},
+    {X86::OR32ri, X86::OR32i32, X86::OR32rm},
+    {X86::ADC32ri, X86::ADC32i32, X86::ADC32rm},
+    {X86::SBB32ri, X86::SBB32i32, X86::SBB32rm},
+    {X86::AND32ri, X86::AND32i32, X86::AND32rm},
+    {X86::SUB32ri, X86::SUB32i32, X86::SUB32rm},
+    {X86::XOR32ri, X86::XOR32i32, X86::XOR32rm},
+    {X86::CMP32ri, X86::CMP32i32, X86::CMP32rm},
+    {X86::TEST32ri, X86::TEST32i32, X86::TEST32mr},
+    {X86::MOV32ri_alt, X86::MOV32ri, X86::MOV32rm},
+    {X86::MOV64ri32, X86::MOV64ri32, X86::MOVSX64rm32},
+};
+
+// Whether the Size bytes of Out are the encoding of an instruction of Opcode
+// whose register is Reg and whose memory operand is a word relative to rip
+// with a zero displacement, behind REX2 where MI asks for that prefix.
+bool X86MCCodeEmitter::isRipFormOf(unsigned Opcode, MCRegister Reg,
+                                   const MCInst &MI, const uint8_t *Out,
+                                   unsigned Size,
+                                   const MCSubtargetInfo &STI) const {
+  MCInst Other;
+  Other.setOpcode(Opcode);
+  Other.setFlags(MI.getFlags() & X86::IP_USE_REX2);
+  bool RegLast = Opcode == X86::TEST32mr;
+  if (!RegLast) {
+    Other.addOperand(MCOperand::createReg(Reg));
+    // An operation that writes its register reads it too.
+    if (MCII.get(Opcode).getNumOperands() > 6)
+      Other.addOperand(MCOperand::createReg(Reg));
+  }
+  Other.addOperand(MCOperand::createReg(X86::RIP));
+  Other.addOperand(MCOperand::createImm(1));
+  Other.addOperand(MCOperand::createReg(MCRegister()));
+  Other.addOperand(MCOperand::createImm(0));
+  Other.addOperand(MCOperand::createReg(MCRegister()));
+  if (RegLast)
+    Other.addOperand(MCOperand::createReg(Reg));
+  SmallString<16> Want;
+  SmallVector<MCFixup, 1> WantFixups;
+  encodeInstruction(Other, Want, WantFixups, STI);
+  return WantFixups.empty() && Size == Want.size() &&
+         !memcmp(Out, Want.data(), Size);
+}
+
+// On Windows Itanium and NT-POSIX the relocation type of a 32-bit absolute
+// address in an instruction states the instruction, as that of a field
+// relative to rip does: the bytes before the field, a standalone prefix's
+// among them, and after it, and whether the instruction uses the stack
+// pointer; for the displacement of a memory operand how the instruction
+// reads the memory, of a width that is stated only where no register moves
+// the address. An instruction that only takes the address into a register,
+// or adds, compares or tests it against one, states the operation and the
+// register instead, where the same operation with the address read from a
+// word of memory is the encoding that the linker would write. So does the
+// mov of a 64-bit absolute address to a register, which the linker may
+// write as the shorter load of the address from a word or lea of it: its
+// fragment ends with it.
+void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
+                                           uint64_t StartByte,
+                                           SmallVectorImpl<char> &CB,
+                                           SmallVectorImpl<MCFixup> &Fixups,
+                                           const MCSubtargetInfo &STI) const {
+  unsigned Opcode = MI.getOpcode();
+  const MCInstrDesc &Desc = MCII.get(Opcode);
+  const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
+  unsigned Run =
+      (MI.getFlags() & X86::IP_PREFIX_BYTES) >> X86::IP_PREFIX_BYTES_SHIFT;
+  int Mem = X86II::getMemoryOperandIdx(Desc);
+  for (MCFixup &Fixup : Fixups) {
+    if (Fixup.getOffset() < StartByte || Fixup.isPCRel())
+      continue;
+    unsigned Own = Fixup.getOffset() - StartByte;
+    uint8_t Out[COFF::MaxX86SiteSize];
+    unsigned Field;
+    if (Fixup.getKind() == FK_Data_8) {
+      bool Rex2 = uint8_t(CB[StartByte]) == 0xD5;
+      MCValue Target;
+      if (Opcode != X86::MOV64ri || Run ||
+          (MI.getFlags() & X86::IP_AFTER_UNKNOWN) || Own != 2u + Rex2 ||
+          Fixup.getOffset() + 8 != CB.size() ||
+          usesStackPointer(MI, Desc, MRI) ||
+          !Fixup.getValue()->evaluateAsRelocatable(Target, nullptr) ||
+          !Target.getAddSym() || Target.getSubSym() || Target.getSpecifier())
+        continue;
+      MCRegister Reg = MI.getOperand(0).getReg();
+      uint16_t Type = COFF::IMAGE_REL_LLVM_ADDR64_REG +
+                      (MRI.getEncodingValue(Reg) |
+                       (Rex2 ? unsigned(COFF::SiteRex2) : 0));
+      unsigned Load = COFF::writeX86Addr64Form(Type, false, Out, Field);
+      if (!isRipFormOf(X86::MOV64rm, Reg, MI, Out, Load, STI))
+        continue;
+      unsigned Lea = COFF::writeX86Addr64Form(Type, true, Out, Field);
+      if (!isRipFormOf(X86::LEA64r, Reg, MI, Out, Lea, STI))
+        continue;
+      Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
+                              X86::reloc_abs_8byte_reg +
+                                  (Type - COFF::IMAGE_REL_LLVM_ADDR64_REG));
+      Fixup.setLinkerRelaxable();
+      continue;
+    }
+    if (Fixup.getKind() != FK_Data_4 &&
+        Fixup.getKind() != X86::reloc_signed_4byte)
+      continue;
+    unsigned After = CB.size() - Fixup.getOffset() - 4;
+    if (MI.getFlags() & X86::IP_AFTER_UNKNOWN || Own + Run > 15)
+      continue;
+    bool Stack = usesStackPointer(MI, Desc, MRI);
+    bool IsImm = !After && X86II::hasImm(Desc.TSFlags) &&
+                 X86II::getSizeOfImm(Desc.TSFlags) == 4 &&
+                 (Desc.TSFlags & X86II::FormMask) != X86II::RawFrmMemOffs;
+    // Whether the field alone is the address, with no register added and
+    // no segment's base.
+    bool Alone = !IsImm && Mem >= 0 &&
+                 !MI.getOperand(Mem + X86::AddrBaseReg).getReg() &&
+                 !MI.getOperand(Mem + X86::AddrIndexReg).getReg() &&
+                 !MI.getOperand(Mem + X86::AddrSegmentReg).getReg();
+    unsigned Kind;
+    if (IsImm) {
+      Kind = X86::reloc_abs_4byte_imm +
+             (COFF::makeAddr32Imm(Own + Run, Stack) -
+              COFF::IMAGE_REL_LLVM_ADDR32_IMM);
+    } else if (Mem >= 0 && After != 3 && After <= 4) {
+      bool Reads = Desc.mayLoad() && !Desc.isBranch() && !Desc.isCall();
+      unsigned Read = !Reads   ? 0
+                      : !Alone ? unsigned(COFF::Rel32ReadsUnstated)
+                               : COFF::getRel32ReadCode(
+                                     X86_MC::getMemOperandBytes(Opcode, Mem));
+      Kind = X86::reloc_abs_4byte_insn +
+             (COFF::makeRel32Insn(Own + Run, After, Read, Stack,
+                                  COFF::IMAGE_REL_LLVM_ADDR32_INSN) -
+              COFF::IMAGE_REL_LLVM_ADDR32_INSN);
+    } else {
+      continue;
+    }
+    // The operation, where the instruction is one that has the other form.
+    unsigned Op = 0;
+    COFF::Addr32RegForm Form = COFF::Addr32Lea;
+    if (IsImm) {
+      while (Op != std::size(Addr32RegInsts) &&
+             Opcode != Addr32RegInsts[Op].Long &&
+             Opcode != Addr32RegInsts[Op].Short)
+        ++Op;
+      if (Op != std::size(Addr32RegInsts))
+        Form = Opcode == Addr32RegInsts[Op].Long ? COFF::Addr32Long
+                                                 : COFF::Addr32Short;
+    } else if (Alone && !After && Opcode == X86::LEA64_32r) {
+      Op = COFF::Addr32Mov;
+    } else if (Alone && !After && Opcode == X86::LEA64r) {
+      Op = COFF::Addr32MovSX;
+    } else {
+      Op = std::size(Addr32RegInsts);
+    }
+    MCRegister Reg = X86::EAX;
+    if (MI.getOperand(0).isReg())
+      Reg = MI.getOperand(0).getReg();
+    if (Op != std::size(Addr32RegInsts) && !Run && !Stack) {
+      // The prefix is REX2, or the REX that the register or the operation
+      // needs, or none: the number states no other.
+      bool Rex2 = uint8_t(CB[StartByte]) == 0xD5;
+      uint16_t Type = COFF::makeAddr32Reg(COFF::Addr32RegOp(Op), Form,
+                                          MRI.getEncodingValue(Reg), Rex2);
+      COFF::Addr32Reg Site = COFF::getAddr32Reg(Type);
+      unsigned Size = COFF::writeX86Addr32Load(Site, Out, Field);
+      if (Site.Before == Own &&
+          isRipFormOf(Addr32RegInsts[Op].Load, Reg, MI, Out, Size, STI))
+        Kind = X86::reloc_abs_4byte_reg +
+               (Type - COFF::IMAGE_REL_LLVM_ADDR32_REG);
+    }
+    Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(), Kind);
+  }
 }
 
 MCCodeEmitter *llvm::createX86MCCodeEmitter(const MCInstrInfo &MCII,

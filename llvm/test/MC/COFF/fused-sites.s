@@ -100,10 +100,13 @@
   je 1b
   movl (%rax), %ecx
 
-// Bit 5 of a bound load's field says the flags are dead at it: the instruction
-// directly after writes them all and reads none (inc keeps the carry, adc reads
-// it), with nothing that lies or may come to lie between them. A load that the
-// assembler resolves holds its distance.
+// Bit 5 of the field of a 64-bit load of a symbol alone says the flags are
+// dead at it: the instruction directly after writes them all and reads none
+// (inc keeps the carry, adc reads it), with nothing that lies or may come to
+// lie between them. The load of a pointer that the linker binds says so, and
+// so does that of any other symbol, in any section; the field of a load of a
+// symbol plus an offset holds the offset, and its type's number says it. A
+// load that the assembler resolves holds its distance.
 // FLAGS:      48 8b 05 20 00 00 00   movq
 // FLAGS-NEXT:                        testq
 // FLAGS-NEXT: 48 8b 05 27 00 00 00   movq
@@ -116,6 +119,10 @@
 // FLAGS-NEXT:                        nop
 // FLAGS:      48 8b 05 00 00 00 00   movq
 // FLAGS-NEXT: 90                     nop
+// FLAGS-NEXT:                        testq
+// FLAGS-NEXT: 48 8b 05 20 00 00 00   movq
+// FLAGS-NEXT:                        testq
+// FLAGS-NEXT: 48 8b 05 08 00 00 00   movq
 // FLAGS-NEXT:                        testq
 // FLAGS-NEXT: 48 8b 05 03 00 00 00   movq
 // FLAGS-NEXT:                        subl
@@ -133,6 +140,10 @@
   testq %rax, %rax
   movq __imp_v(%rip), %rax
   .byte 0x90
+  testq %rax, %rax
+  movq v(%rip), %rax
+  testq %rax, %rax
+  movq v+8(%rip), %rax
   testq %rax, %rax
   movq __imp_l(%rip), %rax
   subl %ecx, %edx

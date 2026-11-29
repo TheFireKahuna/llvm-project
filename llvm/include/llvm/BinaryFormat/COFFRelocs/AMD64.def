@@ -25,16 +25,18 @@
 //
 // What the numbers of a family state, M being a number less the family's
 // first:
-//   LEA, MEM_LOAD_OFF: the register in bits 0 to 4 of M, bit 5 where the
-//     prefix is REX2, and bit 6 where the instruction directly after
-//     overwrites every flag.
+//   LEA, MEM_LOAD_OFF, ADDR64_REG: the register in bits 0 to 4 of M, bit 5
+//     where the prefix is REX2, and bit 6 where the instruction directly
+//     after overwrites every flag.
+//   LEA_NARROW: the same, and bit 7 where the lea writes 16 bits, not 32.
 //   MEM_LOAD, FUSED_READ: the register in bits 0 to 4 and bit 5 for REX2.
 //   MEM_LOAD_CALL: the register, one of the first sixteen.
 //   GOTTPOFF32: the register in bits 0 to 3, and bit 4 for an add where it
 //     is clear for a mov.
 //   BRANCH32, JUMP32, JUMP8: 0 for jmp, 1 plus the condition for jcc, and 17
 //     for call.
-//   REL32_INSN: getRel32Insn. FUSED_WORD: getFusedWord. FUSED_ACCESS,
+//   REL32_INSN, ADDR32_INSN: getRel32Insn. ADDR32_IMM: getAddr32Imm.
+//   ADDR32_REG: getAddr32Reg. FUSED_WORD: getFusedWord. FUSED_ACCESS,
 //     FUSED_INDEX: getX86MemSite.
 //
 //===----------------------------------------------------------------------===//
@@ -87,7 +89,6 @@ COFF_LLVM_ROW(USPAN16,         U16,  Span, Whole,  0, None, Paired, None, 0, 2)
 COFF_LLVM_ROW(MEM_CALL,        S32,  PCEnd, Whole,    0, None, Resizes, Call, 2, 4)
 COFF_LLVM_COUNTED_ROW(MEM_JUMP,      0, S32, PCEnd, Whole, 0, None, Resizes, Jump, 2, 4)
 COFF_LLVM_COUNTED_ROW(MEM_JUMP_TAIL, 0, S32, PCEnd, Whole, 0, None, Resizes | NoAddend, Jump, 2, 4)
-COFF_LLVM_ROW(LEA_NARROW,      S32,  PCEnd, Whole,    0, None, Address, Field, 0, 4)
 COFF_LLVM_ROW(FUSED_COMPARE,   S32,  PCEnd, Whole,    1, None, Resizes | Moves | Fused, Test, 3, 5)
 COFF_LLVM_ROW(FUSED_TEST_P1,   None, None, Whole,  0, Test, Resizes | Moves | Fused, Test, 0, 4)
 COFF_LLVM_ROW(FUSED_ADD,       None, None, Whole,  0, Add, NoSymbol | Resizes | Moves | Fused, Use, 0, 0)
@@ -99,14 +100,19 @@ COFF_LLVM_FAMILY_ROW(MEM_LOAD,      64,   S32, PCEnd, Whole, 0, None, Address | 
 COFF_LLVM_FAMILY_ROW(FUSED_READ,    64,   S32, PCEnd, Whole, 0, None, Resizes | Moves | Fused | NoAddend, Read, 3, 4)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD_CALL, 16,   S32, PCEnd, Whole, 0, None, Resizes | NoAddend, Call, 3, 6)
 COFF_LLVM_FAMILY_ROW(GOTTPOFF32,    32,   S32, PCEnd, Whole, 0, None, Got, Field, 3, 4)
+COFF_LLVM_FAMILY_ROW(ADDR32_IMM,    32,   S32, VA, Whole, 0, None, Address | Wraps | Based, Field, 0, 4)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD_OFF,  128,  S32, PCEnd, Whole, 0, None, 0, Field, 3, 4)
 COFF_LLVM_FAMILY_ROW(BRANCH32,      18,   S32, PCEnd, Whole, 0, None, Branch, Branch, 1, 4)
 COFF_LLVM_FAMILY_ROW(JUMP32,        17,   S32, PCEnd, Whole, 0, None, Resizes | Branch, Branch, 1, 4)
 COFF_LLVM_FAMILY_ROW(JUMP8,         17,   S8,  PCEnd, Whole, 0, None, Resizes | Branch, Branch, 1, 1)
+COFF_LLVM_FAMILY_ROW(ADDR64_REG,    128,  S64, VA, Whole, 0, None, Address | Wraps | Based | Resizes, Field, 2, 8)
+COFF_LLVM_FAMILY_ROW(LEA_NARROW,    256,  S32, PCEnd, Whole, 0, None, Address, Address, 2, 4)
 COFF_LLVM_FAMILY_ROW(REL32_INSN,    2048, S32, PCEnd, Whole, 0, None, 0, Field, 0, 4)
 COFF_LLVM_FAMILY_ROW(FUSED_WORD,    512,  None, None, Whole, 0, Access, Resizes | Moves | Fused, Use, 0, 0)
+COFF_LLVM_FAMILY_ROW(ADDR32_INSN,   2048, S32, VA, Whole, 0, None, Address | Wraps | Based, Field, 0, 4)
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS,  8192, None, None, Whole, 0, Access, Resizes | Moves | Fused, Use, 0, 0)
 COFF_LLVM_FAMILY_ROW(FUSED_INDEX,   8192, None, None, Whole, 0, Index, Moves | Fused, Use, 0, 0)
+COFF_LLVM_FAMILY_ROW(ADDR32_REG,    2944, S32, VA, Whole, 0, None, Address | Wraps | Based, Field, 1, 4)
 // clang-format on
 
 #undef COFF_RELOC

@@ -8,11 +8,13 @@
 //
 // The rewrites of an x86-64 instruction that addresses memory through a
 // register, from what the number of its FUSED_ACCESS or FUSED_INDEX
-// relocation states of it (COFF::X86MemSite). A rewrite copies the bytes it
-// keeps, moves register bits between the places the number states and reads
-// no opcode. The assembler runs it on the instruction it encoded and states a
-// form only where the result is its own encoding of the rewritten
-// instruction; a linker runs the same code, so the two agree byte for byte.
+// relocation states of it (COFF::X86MemSite), and of one that takes an
+// absolute address as a value, from its ADDR32_REG or ADDR64_REG. A rewrite
+// copies the bytes it keeps, moves register bits between the places the
+// number states and reads no opcode. The assembler runs it on the
+// instruction it encoded and states a form only where the result is its own
+// encoding of the rewritten instruction; a linker runs the same code, so the
+// two agree byte for byte.
 //
 //===----------------------------------------------------------------------===//
 
@@ -314,6 +316,59 @@ inline unsigned writeX86OntoForm(const X86MemSite &S, ArrayRef<uint8_t> Insn,
   for (unsigned I = From; I != S.Length; ++I)
     Out[N++] = In[I];
   return N;
+}
+
+namespace detail {
+/// Writes an instruction of one opcode byte whose register operand is
+/// \p Reg and whose other operand is a word relative to rip, behind REX2,
+/// behind the REX that \p Wide or the register needs, or behind nothing.
+/// Returns its size and sets \p Field to the offset of its displacement,
+/// which is zero and its last four bytes.
+inline unsigned writeX86RegRip(unsigned Reg, bool Rex2, bool Wide,
+                               uint8_t Opcode, uint8_t *Out, unsigned &Field) {
+  unsigned N = 0;
+  if (Rex2) {
+    Out[N++] = 0xd5;
+    Out[N++] = (Reg & 16 ? 0x40 : 0) | (Wide ? 0x08 : 0) | (Reg & 8 ? 4 : 0);
+  } else if (Wide || Reg >= 8) {
+    Out[N++] = 0x40 | (Wide ? 0x08 : 0) | (Reg & 8 ? 4 : 0);
+  }
+  Out[N++] = Opcode;
+  Out[N++] = (Reg & 7) << 3 | 5;
+  Field = N;
+  for (unsigned I = 0; I != 4; ++I)
+    Out[N++] = 0;
+  return N;
+}
+} // namespace detail
+
+/// Writes to \p Out the instruction that does what the one of an ADDR32_REG
+/// relocation does, \p S being what its number states, with the 32 bits it
+/// takes read from a word relative to rip: the same operation with a memory
+/// source, a mov, or a mov that sign-extends. Returns its size, at most
+/// eight bytes, and sets \p Field to the offset of its displacement.
+inline unsigned writeX86Addr32Load(const Addr32Reg &S, uint8_t *Out,
+                                   unsigned &Field) {
+  bool Wide = S.Op == Addr32MovSX;
+  // add, or, adc, sbb, and, sub, xor and cmp of a register with memory are
+  // 03 plus eight times the operation; test is 85, mov 8B and movsxd 63.
+  uint8_t Opcode = S.Op < Addr32Test    ? 0x03 + 8 * S.Op
+                   : S.Op == Addr32Test ? 0x85
+                   : Wide               ? 0x63
+                                        : 0x8b;
+  return detail::writeX86RegRip(S.Reg, S.Rex2, Wide, Opcode, Out, Field);
+}
+
+/// Writes to \p Out the instruction that gives its register what the mov of
+/// an ADDR64_REG relocation of \p Type gives it: the 64-bit load of the
+/// address from a word relative to rip, or with \p Lea the lea of the
+/// address itself. Returns its size, seven bytes or behind REX2 eight, where
+/// the mov has ten or eleven, and sets \p Field to the offset of its
+/// displacement.
+inline unsigned writeX86Addr64Form(uint16_t Type, bool Lea, uint8_t *Out,
+                                   unsigned &Field) {
+  return detail::writeX86RegRip(getSiteReg(Type), isSiteRex2(Type), true,
+                                Lea ? 0x8d : 0x8b, Out, Field);
 }
 
 } // namespace COFF

@@ -63,7 +63,12 @@
 # X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33457)
 # X64:        Type: IMAGE_REL_LLVM_LEA (33280)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL (32808)
-# X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (32820)
+# X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (34048)
+# X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (34185)
+# X64:        Type: IMAGE_REL_LLVM_ADDR32_IMM (33603)
+# X64:        Type: IMAGE_REL_LLVM_ADDR32_INSN (39299)
+# X64:        Type: IMAGE_REL_LLVM_ADDR32_REG (58753)
+# X64:        Type: IMAGE_REL_LLVM_ADDR64_REG (33929)
 # X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_CALL (33545)
 # X64:        Type: IMAGE_REL_LLVM_LEA (33393)
 # X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33664)
@@ -151,6 +156,11 @@ sections:
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA_NARROW }
+      - { VirtualAddress: 0, Type: 0x8589 }
+      - { VirtualAddress: 0, Type: 0x8343 }
+      - { VirtualAddress: 0, Type: 0x9983 }
+      - { VirtualAddress: 0, Type: 0xE581 }
+      - { VirtualAddress: 0, Type: 0x8489 }
       - { VirtualAddress: 0, Type: 0x8309 }
       - { VirtualAddress: 0, Type: 0x8271 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD_OFF }

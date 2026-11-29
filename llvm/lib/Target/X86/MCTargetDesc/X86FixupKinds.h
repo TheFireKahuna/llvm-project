@@ -42,7 +42,6 @@ enum Fixups {
   // On Windows Itanium and NT-POSIX, whose relocation types state the form of
   // the instruction:
   reloc_riprel_4byte_call,   // call *sym(%rip), after any prefixes
-  reloc_riprel_4byte_narrow, // lea sym+k(%rip), r16 or r32
   reloc_riprel_4byte_test,   // cmpq $0, sym@FUSED(%rip)
   reloc_tail_4byte_pcrel,    // 32-bit jmp that no unwind frame covers
   // Marker
@@ -73,13 +72,42 @@ enum Fixups {
   // Any other field relative to rip: this kind plus the number of its
   // IMAGE_REL_LLVM_REL32_INSN less the first.
   reloc_riprel_4byte_insn = reloc_jump_1byte_pcrel + 32,
-  LastSiteFixupKind = reloc_riprel_4byte_insn + 2048
+  // lea sym+k(%rip), r16 or r32: the kind plus what a 64-bit lea's states,
+  // and 128 for r16.
+  reloc_riprel_4byte_narrow = reloc_riprel_4byte_insn + 2048,
+  // A 32-bit absolute address in an instruction, each kind plus the number
+  // of its relocation type less the first: the displacement of a memory
+  // operand (IMAGE_REL_LLVM_ADDR32_INSN), an immediate
+  // (IMAGE_REL_LLVM_ADDR32_IMM), and the immediate or displacement of an
+  // instruction that only takes the address into a register or against one
+  // (IMAGE_REL_LLVM_ADDR32_REG).
+  reloc_abs_4byte_insn = reloc_riprel_4byte_narrow + 256,
+  reloc_abs_4byte_imm = reloc_abs_4byte_insn + 2048,
+  reloc_abs_4byte_reg = reloc_abs_4byte_imm + 32,
+  // movabs $sym, r64: the kind plus what a 64-bit lea's states.
+  reloc_abs_8byte_reg = reloc_abs_4byte_reg + 4096,
+  LastSiteFixupKind = reloc_abs_8byte_reg + 128
 };
 inline bool isSiteFixupKind(MCFixupKind Kind) {
   return Kind >= LastTargetFixupKind && Kind < LastSiteFixupKind;
 }
 inline bool isRipRelInsn(MCFixupKind Kind) {
-  return Kind >= reloc_riprel_4byte_insn && Kind < LastSiteFixupKind;
+  return Kind >= reloc_riprel_4byte_insn && Kind < reloc_riprel_4byte_narrow;
+}
+inline bool isRipRelNarrow(MCFixupKind Kind) {
+  return Kind >= reloc_riprel_4byte_narrow && Kind < reloc_abs_4byte_insn;
+}
+inline bool isAbsInsn(MCFixupKind Kind) {
+  return Kind >= reloc_abs_4byte_insn && Kind < reloc_abs_4byte_imm;
+}
+inline bool isAbsImm(MCFixupKind Kind) {
+  return Kind >= reloc_abs_4byte_imm && Kind < reloc_abs_4byte_reg;
+}
+inline bool isAbsReg(MCFixupKind Kind) {
+  return Kind >= reloc_abs_4byte_reg && Kind < reloc_abs_8byte_reg;
+}
+inline bool isAbs8Reg(MCFixupKind Kind) {
+  return Kind >= reloc_abs_8byte_reg && Kind < LastSiteFixupKind;
 }
 inline bool isRipRelJump(MCFixupKind Kind) {
   return Kind >= reloc_riprel_4byte_jump && Kind < reloc_riprel_4byte_lea;

@@ -7,7 +7,8 @@
 
 // On Windows Itanium and NT-POSIX the number of a relocation type states
 // what a linker would otherwise read from the instruction. A 64-bit lea or
-// load states the register it writes, plus 32 behind REX2; a direct branch
+// load states the register it writes, plus 32 behind REX2, and an lea of 32
+// or 16 bits the same, plus 128 for 16; a direct branch
 // whether it is a jmp, a jcc and of which condition, or a call; a mov or add
 // of a thread-local's offset word which of the two it is and its register;
 // and the test of a register for zero that REX2 makes four bytes.
@@ -26,6 +27,21 @@
   movq __imp_g(%rip), %rax
   movq __imp_g(%rip), %r16
   movq g+8(%rip), %rdx
+
+// LEA_NARROW is 0x8500. One that writes the stack pointer, or that has a
+// prefix its register does not need, is an instruction of no stated form:
+// two and three bytes before the field, no read, and for the first the
+// stack pointer.
+// CHECK:      Type: IMAGE_REL_LLVM_LEA_NARROW (34049)
+// CHECK:      Type: IMAGE_REL_LLVM_LEA_NARROW (34185)
+// CHECK:      Type: IMAGE_REL_LLVM_LEA_NARROW (34097)
+// CHECK:      Type: IMAGE_REL_LLVM_REL32_INSN (35088)
+// CHECK:      Type: IMAGE_REL_LLVM_REL32_INSN (35200)
+  leal g(%rip), %ecx
+  leaw g(%rip), %r9w
+  leal g(%rip), %r17d
+  leal g(%rip), %esp
+  {rex} leal g(%rip), %ecx
 
 // BRANCH32 is 0x8400 and JUMP32 0x8420: a call is 17, je 1 + 4, jne 1 + 5.
 // CHECK:      Type: IMAGE_REL_LLVM_BRANCH32 (33809)
@@ -59,14 +75,16 @@
   je g
 // CHECK:      }
 
-// The number of a lea or of a load of a symbol plus an offset says, with
-// 64, that the instruction after it overwrites every flag, in a section
-// whose code the linker moves: 0x8200 + 64 + 3 and 0x8380 + 64 + 6. A label
-// between the two leaves it unsaid.
+// The number of a lea, narrow or not, or of a load of a symbol plus an
+// offset says, with 64, that the instruction after it overwrites every flag:
+// 0x8200 + 64 + 3, 0x8380 + 64 + 6 and 0x8500 + 64 + 2, with a label between
+// the two or without. In a section whose code the linker moves, such an
+// instruction ends its fragment, so that the linker may put code before it.
 // CHECK:      Section ({{[0-9]+}}) .text$m {
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
 // CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33734)
-// CHECK:      Type: IMAGE_REL_LLVM_LEA (33283)
+// CHECK:      Type: IMAGE_REL_LLVM_LEA_NARROW (34114)
+// CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
 // CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (33472)
 // CHECK:      }
   .section .text$m,"xr"
@@ -74,17 +92,28 @@
   testq %rax, %rax
   movq g+8(%rip), %rsi
   cmpl $1, %ecx
+  leal g(%rip), %edx
+  testq %rax, %rax
   leaq g+16(%rip), %rbx
 .Lbetween:
   testq %rax, %rax
   movq __imp_f@FUSED(%rip), %rax
   retq
 
-// In any other section the instruction is as any lea.
+// In any other section the instruction keeps its size and its number says
+// the same; an instruction that leaves a flag as it was does not make them
+// dead.
 // CHECK:      Section ({{[0-9]+}}) .text$s {
+// CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
+// CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33283)
 // CHECK:      }
   .section .text$s,"xr"
   leaq g+16(%rip), %rbx
   testq %rax, %rax
+  leaq g+16(%rip), %rbx
+.Lbetween2:
+  testq %rax, %rax
+  leaq g+16(%rip), %rbx
+  incl %ecx
   retq

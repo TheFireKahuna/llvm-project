@@ -46,6 +46,23 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   const bool Is64Bit = getMachine() == COFF::IMAGE_FILE_MACHINE_AMD64;
   unsigned FixupKind = Fixup.getKind();
   bool PCRel = Fixup.isPCRel();
+  // An absolute field of an instruction is one of 32 or 64 bits, whose kind
+  // states the instruction where the field is to hold an address.
+  unsigned AbsType = 0;
+  if (X86::isAbsInsn(FixupKind))
+    AbsType = COFF::IMAGE_REL_LLVM_ADDR32_INSN +
+              (FixupKind - X86::reloc_abs_4byte_insn);
+  else if (X86::isAbsImm(FixupKind))
+    AbsType = COFF::IMAGE_REL_LLVM_ADDR32_IMM +
+              (FixupKind - X86::reloc_abs_4byte_imm);
+  else if (X86::isAbsReg(FixupKind))
+    AbsType = COFF::IMAGE_REL_LLVM_ADDR32_REG +
+              (FixupKind - X86::reloc_abs_4byte_reg);
+  else if (X86::isAbs8Reg(FixupKind))
+    AbsType = COFF::IMAGE_REL_LLVM_ADDR64_REG +
+              (FixupKind - X86::reloc_abs_8byte_reg);
+  if (AbsType)
+    FixupKind = X86::isAbs8Reg(FixupKind) ? FK_Data_8 : FK_Data_4;
   if (IsCrossSection) {
     // IMAGE_REL_AMD64_REL64 does not exist. We treat FK_Data_8 as FK_PCRel_4 so
     // that .quad a-b can lower to IMAGE_REL_AMD64_REL32. This allows generic
@@ -154,6 +171,9 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     if (X86::isRipRelLea(FixupKind))
       return COFF::IMAGE_REL_LLVM_LEA +
              (FixupKind - X86::reloc_riprel_4byte_lea);
+    if (X86::isRipRelNarrow(FixupKind))
+      return COFF::IMAGE_REL_LLVM_LEA_NARROW +
+             (FixupKind - X86::reloc_riprel_4byte_narrow);
     if (IsLoad)
       return COFF::IMAGE_REL_LLVM_MEM_LOAD + Member;
     if (IsLoadOff)
@@ -182,8 +202,6 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_REL32_4;
     case X86::reloc_riprel_4byte_call:
       return COFF::IMAGE_REL_LLVM_MEM_CALL;
-    case X86::reloc_riprel_4byte_narrow:
-      return COFF::IMAGE_REL_LLVM_LEA_NARROW;
     case X86::reloc_tail_4byte_pcrel:
       return COFF::IMAGE_REL_LLVM_BRANCH_TAIL;
     case X86::reloc_riprel_4byte_movq_load:
@@ -211,9 +229,9 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
         return COFF::IMAGE_REL_AMD64_ADDR32NB;
       if (Spec == X86::S_COFF_SECREL)
         return COFF::IMAGE_REL_AMD64_SECREL;
-      return COFF::IMAGE_REL_AMD64_ADDR32;
+      return AbsType ? AbsType : COFF::IMAGE_REL_AMD64_ADDR32;
     case FK_Data_8:
-      return COFF::IMAGE_REL_AMD64_ADDR64;
+      return AbsType ? AbsType : COFF::IMAGE_REL_AMD64_ADDR64;
     case FK_SecRel_2:
       return COFF::IMAGE_REL_AMD64_SECTION;
     case FK_SecRel_4:

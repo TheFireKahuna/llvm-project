@@ -75,19 +75,22 @@ class X86WinCOFFStreamer : public MCWinCOFFStreamer {
   // Whether one of the prefix-only instructions of PrefixRun is a prefix
   // that a direct jump may not drop.
   bool PrefixKept = false;
-  // Where the last label is.
+  // Where the last label is, and the labels there.
   const MCFragment *LabelFrag = nullptr;
   size_t LabelEnd = 0;
-  // The fragment and the fixup of the last instruction's field, where it is
-  // a lea or a load of a symbol plus an offset, until the instruction after
-  // it is emitted; and those whose number says that the flags are dead after
-  // them, so that the linker may put code before them.
+  SmallVector<MCSymbol *, 2> LabelsHere;
+  // The fragment and the fixup of the last instruction's field, where the
+  // number of its type may say that the flags are dead after it, until the
+  // instruction after it is emitted; and the fragments that end with one
+  // whose number says so, so that the linker may put code before it.
   MCFragment *OffsetFrag = nullptr;
   size_t OffsetFixup = 0;
-  SmallVector<std::pair<MCFragment *, size_t>, 0> FlagsSites;
+  SmallVector<MCFragment *, 0> FlagsSites;
   // The subtarget of the instruction that getFusedSiteForm describes.
   const MCSubtargetInfo *SiteSTI = nullptr;
 
+  bool encodesAs(const MCInst &Direct, const uint8_t *Out, unsigned Size,
+                 int Field);
   FusedSiteForm getFusedSiteForm(const MCInst &Inst, const PendingMarker &Site,
                                  unsigned RegOp) override;
   bool isSecondChainStep(const MCInst &Inst, unsigned Code) const override;
@@ -121,6 +124,7 @@ public:
     CallLoads.clear();
     OverJumps.clear();
     FlagsSites.clear();
+    LabelsHere.clear();
     PrefixRun = 0;
     PrefixKept = AfterTest = false;
     MCWinCOFFStreamer::reset();
@@ -189,6 +193,25 @@ static bool describeMemSite(ArrayRef<uint8_t> Code, uint64_t TSFlags,
   S.Length = Size;
   S.HasMemory = true;
   return true;
+}
+
+// Whether the Size bytes of Out are Direct as the code emitter writes it,
+// with a displacement to fill in at Field where Field is no -1.
+bool X86WinCOFFStreamer::encodesAs(const MCInst &Direct, const uint8_t *Out,
+                                   unsigned Size, int Field) {
+  SmallString<16> Want;
+  SmallVector<MCFixup, 2> WantFixups;
+  getAssembler().getEmitter().encodeInstruction(Direct, Want, WantFixups,
+                                                *SiteSTI);
+  if (!Size || Size > 15 || Size != Want.size() ||
+      memcmp(Out, Want.data(), Size))
+    return false;
+  if (Field < 0)
+    return true;
+  for (const MCFixup &Fixup : WantFixups)
+    if (Fixup.getOffset() == unsigned(Field))
+      return true;
+  return false;
 }
 
 // The marker of a test states the test's length, which REX2 makes four
@@ -274,18 +297,6 @@ X86WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
       COFF::readX86MemDisp(S, Bytes) != Disp)
     return Form;
   uint8_t Out[COFF::MaxX86SiteSize];
-  // Whether the Size bytes of Out are Direct as the code emitter writes it,
-  // with a displacement to fill in at Field where Field is no -1.
-  auto Matches = [&](const MCInst &Direct, unsigned Size, int Field) {
-    SmallString<16> Want;
-    SmallVector<MCFixup, 2> WantFixups;
-    Emitter.encodeInstruction(Direct, Want, WantFixups, STI);
-    return Size && Size <= 15 && Size == Want.size() &&
-           !memcmp(Out, Want.data(), Size) &&
-           (Field < 0 || any_of(WantFixups, [&](const MCFixup &Fixup) {
-              return Fixup.getOffset() == unsigned(Field);
-            }));
-  };
   const MCExpr *Zero = MCConstantExpr::create(0, Ctx);
   MCInst Direct(Inst);
   Direct.getOperand(Mem + X86::AddrDisp) = MCOperand::createExpr(Zero);
@@ -300,7 +311,8 @@ X86WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
     for (MemSite::FormKind Kind :
          {MemSite::Same, MemSite::Shorter, MemSite::Gone}) {
       S.Form = Kind;
-      if (Matches(Direct, COFF::writeX86RipForm(S, Bytes, Out, Field), Field))
+      if (encodesAs(Direct, Out, COFF::writeX86RipForm(S, Bytes, Out, Field),
+                    Field))
         break;
       S.Form = MemSite::NoForm;
     }
@@ -314,7 +326,7 @@ X86WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
       KeptSIB = Try >= 3;
       unsigned Size =
           COFF::writeX86BaseForm(S, Bytes, !First, KeptSIB, Out, Field);
-      if (!Matches(Direct, Size, Field))
+      if (!encodesAs(Direct, Out, Size, Field))
         S.Form = MemSite::NoForm;
     }
     if (S.Form != MemSite::NoForm && KeptSIB)
@@ -332,8 +344,8 @@ X86WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
       for (unsigned Try = 0; Tp && Try != 9; ++Try) {
         TpSite T{uint8_t(Site.ThreadPointer), TpSite::PrefixKind(Try % 3),
                  TpSite::DispKind(Try / 3)};
-        if (Matches(Onto, COFF::writeX86OntoForm(S, Bytes, !First, T, Out),
-                    -1)) {
+        if (encodesAs(Onto, Out,
+                      COFF::writeX86OntoForm(S, Bytes, !First, T, Out), -1)) {
           Form.ThreadPointerBits = COFF::makeThreadPointerSite(T) & ~31ull;
           break;
         }
@@ -382,6 +394,9 @@ void X86WinCOFFStreamer::emitLabel(MCSymbol *Symbol, SMLoc Loc) {
     OverTarget = nullptr;
   }
   JccTarget = nullptr;
+  if (LabelFrag != getCurrentFragment() || LabelEnd != getCurFragSize())
+    LabelsHere.clear();
+  LabelsHere.push_back(Symbol);
   LabelFrag = getCurrentFragment();
   LabelEnd = getCurFragSize();
   if (PrefixRun)
@@ -418,26 +433,55 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     return emitInstruction(Long, STI);
   }
   // A test, a compare, an and, an add and a sub write every flag and read
-  // none. Where one follows a lea or a load of a symbol plus an offset, with
-  // no label between, the number of that instruction's type says so and its
-  // fragment ends with it, which lets a linker that moves the section's code
-  // put code before it.
+  // none. Where one follows an instruction whose type can say so, the number
+  // of that type, or for a load of a symbol alone its field, says that the
+  // flags are dead after it, in any section and with or without a label
+  // between the two. A lea or a load so stated also ends its fragment, which
+  // lets a linker that moves the section's code put code before it; a label
+  // already at its end is at the instruction after it, in the fragment that
+  // begins there. An instruction that takes a 32-bit absolute address keeps
+  // its size, as does a lea of 16 bits, whose register code before it could
+  // not use.
   if (MCFragment *F = std::exchange(OffsetFrag, nullptr);
-      F && Follows && F == getCurrentFragment() &&
-      !(LabelFrag == F && LabelEnd == getCurFragSize()) &&
+      F && Follows &&
       is_contained({X86::FirstMacroFusionInstKind::Test,
                     X86::FirstMacroFusionInstKind::Cmp,
                     X86::FirstMacroFusionInstKind::And,
                     X86::FirstMacroFusionInstKind::AddSub},
                    X86::classifyFirstOpcodeInMacroFusion(Opcode))) {
     MCFixup &Field = F->getFixups()[OffsetFixup];
-    Field = MCFixup::create(Field.getOffset(), Field.getValue(),
-                            Field.getKind() + COFF::SiteFlagsDead,
-                            Field.isPCRel());
-    FlagsSites.push_back({F, OffsetFixup});
-    endResizableCode();
-    LastFrag = getCurrentFragment();
-    LastEnd = getCurFragSize();
+    unsigned Kind = Field.getKind();
+    bool Resizes = !X86::isAbsReg(Kind) &&
+                   !(X86::isRipRelNarrow(Kind) &&
+                     ((Kind - X86::reloc_riprel_4byte_narrow) &
+                      COFF::SiteNarrow16));
+    if (X86::isRipRelLoad(Kind))
+      Field = MCFixup::create(
+          Field.getOffset(),
+          MCBinaryExpr::createAdd(
+              Field.getValue(),
+              MCConstantExpr::create(COFF::LoadFlagsDead, getContext()),
+              getContext(), Field.getLoc()),
+          Kind, Field.isPCRel());
+    else
+      Field = MCFixup::create(Field.getOffset(), Field.getValue(),
+                              Kind + COFF::SiteFlagsDead, Field.isPCRel());
+    if (Resizes && F == getCurrentFragment()) {
+      bool Labelled = LabelFrag == F && LabelEnd == getCurFragSize();
+      FlagsSites.push_back(F);
+      endResizableCode();
+      LastFrag = getCurrentFragment();
+      LastEnd = getCurFragSize();
+      if (Labelled) {
+        for (MCSymbol *Label : LabelsHere)
+          if (!Label->isVariable() && Label->getFragment() == F) {
+            Label->setFragment(getCurrentFragment());
+            Label->setOffset(LastEnd);
+          }
+        LabelFrag = LastFrag;
+        LabelEnd = LastEnd;
+      }
+    }
   }
   // On Windows Itanium and NT-POSIX the relocation type of a jmp, direct,
   // through a pointer or fused, states what the linker may do to it, which
@@ -642,22 +686,35 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
       ReadPrefixes = 0;
       ReadIsFused = Read;
     }
-    // A lea or a load of a symbol plus an offset, of a symbol that this
-    // section does not define, whose number the next instruction completes.
+    // A lea, narrow or not, or a load, with an offset or of a symbol the
+    // linker does not bind, of a symbol that this section does not define,
+    // or an instruction that takes an absolute address into a register,
+    // whose number or field the next instruction completes.
     if (MCII && After == Frag && !After->getFixups().empty() &&
-        After->getFixups().back().getOffset() + 4 == End &&
-        (X86::isRipRelLea(After->getFixups().back().getKind()) ||
-         X86::isRipRelLoadOff(After->getFixups().back().getKind()))) {
+        After->getFixups().back().getOffset() + 4 == End) {
+      unsigned Kind = After->getFixups().back().getKind();
       MCValue Target;
-      if (After->getFixups().back().getValue()->evaluateAsRelocatable(
+      if ((X86::isRipRelLea(Kind) || X86::isRipRelLoadOff(Kind) ||
+           X86::isRipRelNarrow(Kind) || X86::isAbsReg(Kind) ||
+           (X86::isRipRelLoad(Kind) && !Read && !Stated)) &&
+          After->getFixups().back().getValue()->evaluateAsRelocatable(
               Target, nullptr) &&
           Target.getAddSym() && !Target.getSubSym() &&
           !Target.getSpecifier() &&
-          !(Target.getAddSym()->isInSection() &&
-            &Target.getAddSym()->getSection() == After->getParent())) {
+          (X86::isAbsReg(Kind) ||
+           !(Target.getAddSym()->isInSection() &&
+             &Target.getAddSym()->getSection() == After->getParent()))) {
         OffsetFrag = After;
         OffsetFixup = After->getFixups().size() - 1;
       }
+    }
+    // The mov of a 64-bit absolute address to a register likewise, whose
+    // fragment ended with it.
+    if (MCII && After != Frag && !Frag->getFixups().empty() &&
+        X86::isAbs8Reg(Frag->getFixups().back().getKind()) &&
+        Frag->getFixups().back().getOffset() + 8 == Frag->getSize()) {
+      OffsetFrag = Frag;
+      OffsetFixup = Frag->getFixups().size() - 1;
     }
     // The linker may resize a 64-bit load of a pointer, a fused read among
     // them, and a site of several instructions ends with its last. The code
@@ -768,16 +825,13 @@ void X86WinCOFFStreamer::finishImpl() {
   // chooses every other width, and states as a span each value that spans
   // one of them.
   // The linker puts code before a lea or a load whose flags are dead only
-  // in a section whose code moves. In any other the instruction is as any
-  // lea or load, and its fragment the assembler's.
-  for (auto [F, Fixup] : FlagsSites) {
+  // in a section whose code moves. In any other the instruction keeps its
+  // size, and its fragment is the assembler's again; its number still says
+  // that the flags are dead.
+  for (MCFragment *F : FlagsSites) {
     MCSection *Sec = F->getParent();
     if (MovingSections.contains(Sec))
       continue;
-    MCFixup &Field = F->getFixups()[Fixup];
-    Field = MCFixup::create(Field.getOffset(), Field.getValue(),
-                            Field.getKind() - COFF::SiteFlagsDead,
-                            Field.isPCRel());
     F->setLinkerRelaxable(false);
     if (none_of(*Sec,
                 [](const MCFragment &G) { return G.isLinkerRelaxable(); }))

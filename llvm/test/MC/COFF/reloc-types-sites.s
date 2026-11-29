@@ -19,8 +19,8 @@
 // MEM_LOAD or LEA, whose number states its register and whether its prefix
 // is REX2 (reloc-types-registers.s), the lea's field holding its offset, a
 // load of a symbol plus an offset MEM_LOAD_OFF, and
-// an lea of 16 or 32 bits LEA_NARROW, which the bytes before its opcode
-// would not tell the linker. Any other
+// an lea of 16 or 32 bits LEA_NARROW, whose number states its width too.
+// Any other
 // field relative to rip is REL32_INSN, which states where its instruction
 // begins (reloc-types-insn.s); one relative to eip and a data field are
 // REL32, as every one is elsewhere.

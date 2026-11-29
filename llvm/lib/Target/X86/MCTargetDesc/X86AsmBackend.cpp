@@ -649,7 +649,6 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"reloc_riprel_4byte_imm2", 0, 32, 0},
       {"reloc_riprel_4byte_imm4", 0, 32, 0},
       {"reloc_riprel_4byte_call", 0, 32, 0},
-      {"reloc_riprel_4byte_narrow", 0, 32, 0},
       {"reloc_riprel_4byte_test", 0, 32, 0},
       {"reloc_tail_4byte_pcrel", 0, 32, 0},
       // clang-format on
@@ -663,9 +662,13 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
   if (Kind < FirstTargetFixupKind)
     return MCAsmBackend::getFixupKindInfo(Kind);
   // A kind that states its instruction's form has a field of 32 bits, but a
-  // jump that the assembler left at 8.
+  // jump that the assembler left at 8 and a mov of a 64-bit address.
   if (X86::isSiteFixupKind(Kind))
-    return {"reloc_site", 0, uint8_t(X86::isJump1Byte(Kind) ? 8 : 32), 0};
+    return {"reloc_site", 0,
+            uint8_t(X86::isJump1Byte(Kind)   ? 8
+                    : X86::isAbs8Reg(Kind) ? 64
+                                           : 32),
+            0};
 
   assert(unsigned(Kind - FirstTargetFixupKind) < X86::NumTargetFixupKinds &&
          "Invalid kind!");
@@ -675,7 +678,7 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 
 static unsigned getFixupKindSize(unsigned Kind) {
   if (X86::isSiteFixupKind(Kind))
-    return X86::isJump1Byte(Kind) ? 1 : 4;
+    return X86::isJump1Byte(Kind) ? 1 : X86::isAbs8Reg(Kind) ? 8 : 4;
   switch (Kind) {
   default:
     llvm_unreachable("invalid fixup kind!");
@@ -693,7 +696,6 @@ static unsigned getFixupKindSize(unsigned Kind) {
   case X86::reloc_riprel_4byte_imm2:
   case X86::reloc_riprel_4byte_imm4:
   case X86::reloc_riprel_4byte_call:
-  case X86::reloc_riprel_4byte_narrow:
   case X86::reloc_riprel_4byte_test:
   case X86::reloc_tail_4byte_pcrel:
   case X86::reloc_riprel_4byte_relax:
