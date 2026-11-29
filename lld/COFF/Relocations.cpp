@@ -1553,11 +1553,10 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
         ptr.kept |= expr == R_TYPE && sym &&
                     getUse(sc, rel.Type) != FusedUse::None;
       }
-      // A section keeps its relocations from its first rewrite or retarget
-      // on, and a resizable one and one with a fused read keep them all.
+      // Code keeps all its relocations, which every later pass reads; data
+      // keeps them from its first rewrite or retarget on.
       if (out.empty()) {
-        if (expr == R_TYPE && sym == target && !sc.resizable &&
-            !isRead(rel.Type))
+        if (expr == R_TYPE && sym == target && !isCode(sc))
           continue;
         out.reserve(e);
         for (size_t j = 0; j != i; ++j)
@@ -1830,16 +1829,12 @@ Relocation lld::coff::getStated(const SectionChunk &sc,
           sym ? sym : sc.getRelocTarget(rel)};
 }
 
-ScannedSection &lld::coff::getScanned(SectionChunk &sc) {
+Relocation &lld::coff::getScannedAt(SectionChunk &sc, uint32_t o) {
   auto [it, made] = sc.file->relocations.try_emplace(&sc);
   if (made)
     for (const coff_relocation &rel : sc.getRelocs())
       it->second.relocs.push_back(getStated(sc, rel));
-  return it->second;
-}
-
-Relocation &lld::coff::getScannedAt(SectionChunk &sc, uint32_t o) {
-  return *llvm::find_if(getScanned(sc).relocs,
+  return *llvm::find_if(it->second.relocs,
                         [&](const Relocation &r) { return r.offset == o; });
 }
 
@@ -2106,7 +2101,7 @@ static Symbol *const *getJumpAt(Symbol *sym) {
                                         }) -
                   rels.begin();
        i != rels.size() && rels[i].VirtualAddress <= v + (x64 ? 3 : 0); ++i) {
-    RelExpr expr = s ? s->relocs[i].expr : R_TYPE;
+    RelExpr expr = s->relocs[i].expr;
     uint32_t before = rels[i].VirtualAddress - v;
     if (expr == R_LOCAL_JUMP
             ? before != (x64 ? getBytesBefore(rels[i].Type) : 0)
@@ -2117,8 +2112,7 @@ static Symbol *const *getJumpAt(Symbol *sym) {
                                           : 0xe9)
                        : read32le(&b[v]) != 0x14000000))
       continue;
-    Symbol *const *to = s ? &s->relocs[i].sym
-                          : &sc->file->getSymbols()[rels[i].SymbolTableIndex];
+    Symbol *const *to = &s->relocs[i].sym;
     return isa_and_nonnull<Defined>(*to) && !isa<DefinedAbsolute>(*to) &&
                    !FunctionOverrideThunk::get(*to)
                ? to
@@ -2127,10 +2121,10 @@ static Symbol *const *getJumpAt(Symbol *sym) {
   return nullptr;
 }
 
-// Calls fn(sc, s, i, expr) for each direct call or jump of a fork object's
-// live code that the link may retarget, relocation i of sc, s being sc's
-// scanned relocations if any, which fn may make. With ends, only the last
-// bytes of resizable sections, where a jump that chains ends its section.
+// Calls fn(sc, s, i) for each direct call or jump of a fork object's live
+// code that the link may retarget, relocation i of sc, whose scanned
+// relocations are s. With ends, only the last bytes of resizable sections,
+// where a jump that chains ends its section.
 template <typename Fn>
 static void forEachBranchSite(COFFLinkerContext &ctx, bool ends, Fn fn) {
   for (ObjFile *file : ctx.objFileInstances)
@@ -2140,8 +2134,8 @@ static void forEachBranchSite(COFFLinkerContext &ctx, bool ends, Fn fn) {
           !(sc->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE) ||
           (ends && !sc->resizable))
         continue;
-      ScannedSection *s = sc->getScanned();
       ArrayRef<coff_relocation> rels = sc->getRelocs();
+      ScannedSection *s = rels.empty() ? nullptr : sc->getScanned();
       size_t size = sc->getContents().size();
       for (size_t i = ends ? llvm::partition_point(
                                  rels,
@@ -2151,9 +2145,8 @@ static void forEachBranchSite(COFFLinkerContext &ctx, bool ends, Fn fn) {
                                  rels.begin()
                            : 0;
            i != rels.size(); ++i)
-        if (RelExpr expr = s ? s->relocs[i].expr : R_TYPE;
-            isBranchSite(*sc, rels[i], expr))
-          fn(*sc, s, i, expr);
+        if (isBranchSite(*sc, rels[i], s->relocs[i].expr))
+          fn(*sc, *s, i);
     }
 }
 
@@ -2165,20 +2158,20 @@ static void applyBranchToBranch(COFFLinkerContext &ctx) {
   auto info = [](Symbol *const &sym, uint64_t) {
     return std::pair<Symbol *const *, uint64_t>(getJumpAt(sym), 0);
   };
-  forEachBranchSite(ctx, false, [&](SectionChunk &sc, ScannedSection *&s,
-                                    size_t i, RelExpr expr) {
-    Symbol *const from = sc.getTarget(i, s);
+  forEachBranchSite(ctx, false, [&](SectionChunk &sc, ScannedSection &s,
+                                    size_t i) {
+    Symbol *const from = s.relocs[i].sym;
     Symbol *to = from;
     redirectBranchToBranch(from, 0, info,
                            [&](Symbol *const &, Symbol *const &t) { to = t; });
     // A branch reaches a function override's default body only as a site.
     if (to == from || (FunctionOverride::get(to) &&
-                       !isFunctionOverrideSite(sc, sc.getRelocs()[i], expr)))
+                       !isFunctionOverrideSite(sc, sc.getRelocs()[i],
+                                               s.relocs[i].expr)))
       return;
-    s = &getScanned(sc);
-    s->relocs[i].sym = to;
+    s.relocs[i].sym = to;
     if (!isX64(sc))
-      ctx.retargets[&s->relocs[i]] = from;
+      ctx.retargets[&s.relocs[i]] = from;
   });
 }
 
@@ -2222,10 +2215,11 @@ void lld::coff::forEachBranch(
     for (auto [c, record] : file->movingSymbols)
       if (record->Value + 8 >= c->getSize())
         ends[c->repl].push_back(record->Value);
-  forEachBranchSite(ctx, chainsOnly, [&](SectionChunk &sc, ScannedSection *s,
-                                         size_t i, RelExpr expr) {
+  forEachBranchSite(ctx, chainsOnly, [&](SectionChunk &sc, ScannedSection &s,
+                                         size_t i) {
+    RelExpr expr = s.relocs[i].expr;
     // A function override is its stub, which is no section.
-    auto *d = dyn_cast_or_null<Defined>(sc.getTarget(i, s));
+    auto *d = dyn_cast_or_null<Defined>(s.relocs[i].sym);
     auto *to = d ? dyn_cast_or_null<SectionChunk>(d->getChunk()) : nullptr;
     if (!to || to == &sc || !to->live)
       return;
@@ -2252,7 +2246,7 @@ void lld::coff::forEachBranch(
              });
     };
     fn(sc, o, *to, chains,
-       chains && deletesEndJump(ctx, sc, s->relocs[i], begin, end, inside));
+       chains && deletesEndJump(ctx, sc, s.relocs[i], begin, end, inside));
   });
 }
 
