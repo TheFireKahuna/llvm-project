@@ -17,9 +17,10 @@
 
 // On Windows Itanium and NT-POSIX a function the unit only declares is not
 // dso_local, as on ELF, and under -fno-plt is nonlazybind with RtLibUseGOT.
-// Hidden, internal, dllexport, later-defined and per-image functions stay
-// dso_local. A runtime function is a known import under -fplt too. Other
-// Windows targets are unchanged.
+// Hidden, internal, later-defined and per-image functions stay dso_local, and
+// one declared dllexport is protected, which says the same. A runtime
+// function is a known import under -fplt too. Other Windows targets are
+// unchanged.
 
 void plain();
 __attribute__((visibility("hidden"))) void hidden();
@@ -52,7 +53,7 @@ struct Unmarked {
 // DIRECT-DAG: @constant = external dso_local constant i32
 // DATA-DAG:   @hidden_data = external hidden global i32
 // DATA-DAG:   @imported_data = external dllimport global i32
-// DATA-DAG:   @exported_data = external dso_local global i32
+// DATA-DAG:   @exported_data = external protected global i32
 // OWNED-DAG:  @local_to_thread = external thread_local global i32
 // DIRECT-DAG: @local_to_thread = external dso_local thread_local global i32
 // DATA-DAG:   @_ZTV8Unmarked = external dso_local constant
@@ -68,7 +69,7 @@ int read() {
 // CHECK-DAG: declare hidden void @_Z6hiddenv()
 // CHECK-DAG: declare extern_weak void @_Z4weakv()
 // CHECK-DAG: declare dllimport void @_Z8importedv()
-// CHECK-DAG: declare dso_local void @_Z8exportedv()
+// CHECK-DAG: declare protected void @_Z8exportedv()
 // CHECK-DAG: define dso_local void @_Z5laterv()
 // CHECK-DAG: define internal void @_ZL8internalv()
 // CHECK-DAG: declare dso_local i32 @__gxx_personality_v0(...)

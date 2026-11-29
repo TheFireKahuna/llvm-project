@@ -115,6 +115,12 @@ struct Symbol {
     FB_format_specific,
     FB_unnamed_addr,
     FB_executable,
+    /// COFF-specific: what the symbol of a definition states in an object for
+    /// Windows Itanium or NT-POSIX, which tells a link whether an image
+    /// exports the definition: the flags of a COFF::SymbolVisibility.
+    FB_exported,
+    FB_linkonce,
+    FB_unique,
   };
 };
 
@@ -220,6 +226,9 @@ struct Symbol {
   bool isFormatSpecific() const { return (Flags >> S::FB_format_specific) & 1; }
   bool isUnnamedAddr() const { return (Flags >> S::FB_unnamed_addr) & 1; }
   bool isExecutable() const { return (Flags >> S::FB_executable) & 1; }
+  bool isExported() const { return (Flags >> S::FB_exported) & 1; }
+  bool isLinkOnce() const { return (Flags >> S::FB_linkonce) & 1; }
+  bool isUnique() const { return (Flags >> S::FB_unique) & 1; }
 
   uint64_t getCommonSize() const {
     assert(isCommon());

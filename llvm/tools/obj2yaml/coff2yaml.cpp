@@ -292,6 +292,7 @@ void COFFDumper::dumpSymbols(unsigned NumSymbols) {
     Sym.Name = Err(Obj.getSymbolName(Symbol));
     Sym.SimpleType = COFF::SymbolBaseType(Symbol.getBaseType());
     Sym.ComplexType = COFF::SymbolComplexType(Symbol.getComplexType());
+    Sym.Visibility = uint16_t(Symbol.getType() & 0xFF00);
     Sym.Header.StorageClass = Symbol.getStorageClass();
     Sym.Header.Value = Symbol.getValue();
     Sym.Header.SectionNumber = Symbol.getSectionNumber();

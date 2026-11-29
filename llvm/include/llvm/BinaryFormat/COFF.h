@@ -286,6 +286,85 @@ enum SymbolComplexType : unsigned {
   SCT_COMPLEX_TYPE_SHIFT = 4
 };
 
+/// An object that LLVM writes for Windows Itanium or NT-POSIX states, in the
+/// Type of each symbol of class IMAGE_SYM_CLASS_EXTERNAL or
+/// IMAGE_SYM_CLASS_WEAK_EXTERNAL, the visibility of the symbol, and of a
+/// definition what tells a link whether the image exports it. No other
+/// producer sets these bits, and such an object leaves them zero in every
+/// other symbol.
+enum SymbolVisibility : uint16_t {
+  /// The visibility, in two bits that hold what the st_other of an ELF symbol
+  /// does. A reference states it as a definition does, and of the mentions of
+  /// one name the most constraining holds.
+  SymbolVisibilityMask = 0x0300,
+  SymbolVisibilityDefault = 0x0000,
+  SymbolVisibilityHidden = 0x0200,
+  SymbolVisibilityProtected = 0x0300,
+  /// The source marks the definition as one that its image exports: it states
+  /// the definition's default or protected visibility, or declares it
+  /// dllexport. Never with hidden visibility.
+  SymbolExported = 0x0400,
+  /// The definition exists only in the units that use it, so an image exports
+  /// it only where it is marked or named, never for being visible.
+  SymbolLinkOnce = 0x0800,
+  /// The variable has one instance in the process even where an image binds
+  /// its own references to its definitions: GCC's unique binding. Only with
+  /// default visibility.
+  SymbolUnique = 0x1000,
+  /// What a definition alone states.
+  SymbolDefinitionFlags = SymbolExported | SymbolLinkOnce | SymbolUnique,
+  /// Every bit that states something.
+  SymbolVisibilityBits = SymbolVisibilityMask | SymbolDefinitionFlags,
+  /// The bits that state nothing yet, which are zero.
+  SymbolVisibilityReserved = 0xE000,
+};
+
+/// Returns what the Type of a symbol states of its visibility and export.
+inline uint16_t getSymbolVisibilityBits(uint16_t Type) {
+  return Type & SymbolVisibilityBits;
+}
+
+/// Returns the visibility that the Type of a symbol states.
+inline uint16_t getSymbolVisibility(uint16_t Type) {
+  return Type & SymbolVisibilityMask;
+}
+
+/// Whether the Type of a symbol states its visibility and export as an object
+/// may: no reserved bit, a visibility that exists, and the flags only of a
+/// definition, which \p IsDefinition tells, in a combination that has a
+/// meaning.
+inline bool isValidSymbolVisibility(uint16_t Type, bool IsDefinition) {
+  uint16_t Visibility = getSymbolVisibility(Type);
+  if ((Type & SymbolVisibilityReserved) ||
+      (Visibility && Visibility < SymbolVisibilityHidden))
+    return false;
+  if (!IsDefinition)
+    return !(Type & SymbolDefinitionFlags);
+  if ((Type & SymbolExported) && Visibility == SymbolVisibilityHidden)
+    return false;
+  bool IsFunction =
+      (Type & 0xF0) >> SCT_COMPLEX_TYPE_SHIFT == IMAGE_SYM_DTYPE_FUNCTION;
+  return !(Type & SymbolUnique) || (!Visibility && !IsFunction);
+}
+
+/// Returns the visibility of a name that one symbol states with \p A and
+/// another with \p B: the more constraining, hidden before protected before
+/// default.
+inline uint16_t mergeSymbolVisibility(uint16_t A, uint16_t B) {
+  A = getSymbolVisibility(A);
+  B = getSymbolVisibility(B);
+  return !A || (B && B < A) ? B : A;
+}
+
+/// Returns what holds of a name that one definition states with \p A and
+/// another with \p B: the more constraining visibility, exported where either
+/// is, and link-once or unique only where both are. A reference adds its
+/// visibility alone, by mergeSymbolVisibility.
+inline uint16_t mergeSymbolDefinitions(uint16_t A, uint16_t B) {
+  return mergeSymbolVisibility(A, B) | ((A | B) & SymbolExported) |
+         (A & B & (SymbolLinkOnce | SymbolUnique));
+}
+
 enum AuxSymbolType { IMAGE_AUX_SYMBOL_TYPE_TOKEN_DEF = 1 };
 
 struct section {
@@ -1350,16 +1429,11 @@ enum LinkFactTag : uint64_t {
   /// The function has a type prefix. The operand is the words the prefix
   /// holds before its marker, a set of LinkFactPrefixWord.
   LinkFactTypePrefix = 0,
-  /// The visibility of the symbol, a LinkFactVisibilityState. Critical.
-  /// Every name of a vague entity states it: of a definition that the images
-  /// of a process share, each image binding the one that an image it imports
-  /// from keeps, of an alias of one and of what shares its COMDAT. So does a
-  /// weak reference whose visibility is not default, which no other image's
-  /// definition satisfies, and each name of a function that states
-  /// LinkFactOverridable.
-  LinkFactVisibility = 1,
-  /// The symbol is a variable that is a name of a vague entity. The operand
-  /// is how it is initialized, a LinkFactInitKind.
+  /// The symbol is a variable that is a name of a vague entity: of a
+  /// definition that the images of a process share, each image binding the
+  /// one that an image it imports from keeps, of an alias of one or of what
+  /// shares its COMDAT. The operand is how it is initialized, a
+  /// LinkFactInitKind.
   LinkFactInit = 2,
   /// The variable is a type_info object. Critical.
   LinkFactDescriptor = 3,
@@ -1389,17 +1463,30 @@ enum LinkFactTag : uint64_t {
 /// The highest slot of the override table.
 enum : uint64_t { LinkFactMaxOverrideSlot = 31 };
 
-/// The states are in the order of constraint: the copies of one name have
-/// the greatest state that one of them states.
-enum LinkFactVisibilityState : uint64_t {
+/// The visibility of an entity that an image keeps, in the order of
+/// constraint.
+enum LinkImageVisibility : uint64_t {
   /// Default visibility, and one instance in the process even where the
   /// image binds its own references to its definitions: GCC's unique
   /// binding, which a variable alone has.
-  LinkFactUnique = 0,
-  LinkFactDefault = 1,
-  LinkFactProtected = 2,
-  LinkFactHidden = 3,
+  LinkImageUnique = 0,
+  LinkImageDefault = 1,
+  LinkImageProtected = 2,
+  LinkImageHidden = 3,
 };
+
+/// Returns the visibility of the entity whose symbols state \p Bits, a
+/// SymbolVisibility, once the mentions of its name are merged.
+inline LinkImageVisibility getLinkImageVisibility(uint16_t Bits) {
+  switch (getSymbolVisibility(Bits)) {
+  case SymbolVisibilityHidden:
+    return LinkImageHidden;
+  case SymbolVisibilityProtected:
+    return LinkImageProtected;
+  default:
+    return Bits & SymbolUnique ? LinkImageUnique : LinkImageDefault;
+  }
+}
 
 /// From the least that a reader may assume of the variable to the most.
 enum LinkFactInitKind : uint64_t {
@@ -1507,7 +1594,7 @@ enum LinkImageField : uint64_t {
 
 static const char LinkOffersEpochPrefix[] = "__llvm_offers$";
 
-/// An entity's LinkFactVisibilityState is in bits 0 and 1 and a variable's
+/// An entity's LinkImageVisibility is in bits 0 and 1 and a variable's
 /// LinkFactInitKind in bits 2 to 4.
 enum LinkImageEntityFlags : uint64_t {
   LinkImageEntityInitShift = 2,

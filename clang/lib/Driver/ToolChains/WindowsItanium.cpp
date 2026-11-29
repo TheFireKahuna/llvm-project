@@ -127,9 +127,11 @@ void tools::windowsitanium::Linker::ConstructJob(
   if (!std::getenv("SOURCE_DATE_EPOCH"))
     CmdArgs.push_back("-Brepro");
 
-  // An executable exports what its sources mark, as a DLL does, so -rdynamic
-  // has nothing to add.
-  Args.ClaimAllArgs(options::OPT_rdynamic);
+  // An image exports what its sources mark. -rdynamic has it export every
+  // other definition that is not hidden too, as on ELF, which the linker
+  // tells from the symbols.
+  if (Args.hasArg(options::OPT_rdynamic))
+    CmdArgs.push_back("-export-dynamic");
 
   // The image runs with the hardware shadow stack.
   if (TC.getArch() == llvm::Triple::x86_64)

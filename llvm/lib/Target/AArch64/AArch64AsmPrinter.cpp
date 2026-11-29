@@ -1400,6 +1400,8 @@ void AArch64AsmPrinter::emitGuardTailCallThunk(Module &M) {
       Sym->getName(), COFF::IMAGE_COMDAT_SELECT_ANY));
   emitAlignment(Align(4));
   OutStreamer->emitSymbolAttribute(Sym, MCSA_Global);
+  // Each image has its own thunk.
+  emitVisibility(Sym, GlobalValue::HiddenVisibility);
   OutStreamer->emitLabel(Sym);
   auto &TS =
       static_cast<AArch64TargetStreamer &>(*OutStreamer->getTargetStreamer());

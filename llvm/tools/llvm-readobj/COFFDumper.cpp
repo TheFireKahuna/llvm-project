@@ -508,6 +508,15 @@ constexpr EnumStringDef<COFF::SymbolComplexType> ImageSymDTypeDefs[] = {
 };
 constexpr auto ImageSymDType = BUILD_ENUM_STRINGS(ImageSymDTypeDefs);
 
+constexpr EnumStringDef<COFF::SymbolVisibility> ImageSymVisibilityDefs[] = {
+    {{"Hidden"}, COFF::SymbolVisibilityHidden},
+    {{"Protected"}, COFF::SymbolVisibilityProtected},
+    {{"Exported"}, COFF::SymbolExported},
+    {{"LinkOnce"}, COFF::SymbolLinkOnce},
+    {{"Unique"}, COFF::SymbolUnique},
+};
+constexpr auto ImageSymVisibility = BUILD_ENUM_STRINGS(ImageSymVisibilityDefs);
+
 constexpr EnumStringDef<COFF::SymbolStorageClass> ImageSymClassDefs[] = {
     {{"EndOfFunction"}, COFF::IMAGE_SYM_CLASS_END_OF_FUNCTION},
     {{"Null"}, COFF::IMAGE_SYM_CLASS_NULL},
@@ -1806,6 +1815,12 @@ void COFFDumper::printSymbol(const SymbolRef &Sym) {
   W.printEnum("BaseType", Symbol.getBaseType(), EnumStrings(ImageSymType));
   W.printEnum("ComplexType", Symbol.getComplexType(),
               EnumStrings(ImageSymDType));
+  // Only an object for Windows Itanium or NT-POSIX states a visibility other
+  // than the default, and what tells a link whether an image exports a
+  // definition.
+  if (uint16_t Visibility = COFF::getSymbolVisibilityBits(Symbol.getType()))
+    W.printFlags("Visibility", Visibility, EnumStrings(ImageSymVisibility),
+                 COFF::SymbolVisibilityMask);
   W.printEnum("StorageClass", Symbol.getStorageClass(),
               EnumStrings(ImageSymClass));
   W.printNumber("AuxSymbolCount", Symbol.getNumberOfAuxSymbols());
@@ -2561,7 +2576,6 @@ constexpr auto LinkRecordKinds = BUILD_ENUM_STRINGS(LinkRecordKindDefs);
 
 constexpr EnumStringDef<COFF::LinkFactTag> LinkFactTagDefs[] = {
     {{"TypePrefix"}, COFF::LinkFactTypePrefix},
-    {{"Visibility"}, COFF::LinkFactVisibility},
     {{"Init"}, COFF::LinkFactInit},
     {{"Descriptor"}, COFF::LinkFactDescriptor},
     {{"AddressSignificant"}, COFF::LinkFactAddressSignificant},
@@ -2571,7 +2585,7 @@ constexpr EnumStringDef<COFF::LinkFactTag> LinkFactTagDefs[] = {
 };
 constexpr auto LinkFactTags = BUILD_ENUM_STRINGS(LinkFactTagDefs);
 
-// By COFF::LinkFactVisibilityState.
+// By COFF::LinkImageVisibility.
 static const char *const LinkVisibilityNames[] = {"Unique", "Default",
                                                   "Protected", "Hidden"};
 

@@ -65,7 +65,7 @@ void __declspec(dllexport) exported_f() {}
 // ALL_DEFAULT-DAG: define void @_Z1fv()
 // ALL_DEFAULT-DAG: define void @_Z10exported_fv()
 // ALL_KEEP-DAG: define hidden void @_Z1fv()
-// ALL_KEEP-DAG: define hidden void @_Z10exported_fv()
+// ALL_KEEP-DAG: define protected void @_Z10exported_fv()
 
 // Variable
 int d = 123;
@@ -77,7 +77,7 @@ __declspec(dllexport) int exported_d = 123;
 // ALL_DEFAULT-DAG: @d = global
 // ALL_DEFAULT-DAG: @exported_d = global
 // ALL_KEEP-DAG: @d = hidden global
-// ALL_KEEP-DAG: @exported_d = hidden global
+// ALL_KEEP-DAG: @exported_d = protected global
 
 // Alias
 extern "C" void aliased() {}
@@ -90,7 +90,7 @@ void __declspec(dllexport) a_exported() __attribute__((alias("aliased")));
 // ALL_DEFAULT-DAG: @_Z1av = alias
 // ALL_DEFAULT-DAG: @_Z10a_exportedv = alias
 // ALL_KEEP-DAG: @_Z1av = hidden alias
-// ALL_KEEP-DAG: @_Z10a_exportedv = dso_local alias
+// ALL_KEEP-DAG: @_Z10a_exportedv = protected alias
 
 // Declaration
 extern void e();

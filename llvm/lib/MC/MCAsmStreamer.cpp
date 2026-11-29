@@ -885,6 +885,13 @@ bool MCAsmStreamer::emitSymbolAttribute(MCSymbol *Symbol,
   case MCSA_ELF_TypeCommon:      /// .type _foo, STT_COMMON  # aka @common
   case MCSA_ELF_TypeNoType:      /// .type _foo, STT_NOTYPE  # aka @notype
   case MCSA_ELF_TypeGnuUniqueObject:  /// .type _foo, @gnu_unique_object
+    // COFF has no .type of this form, and states a unique object by a
+    // directive of its own.
+    if (Attribute == MCSA_ELF_TypeGnuUniqueObject &&
+        getContext().getObjectFileType() == MCContext::IsCOFF) {
+      OS << "\t.gnu_unique\t";
+      break;
+    }
     if (!MAI->hasDotTypeDotSizeDirective())
       return false; // Symbol attribute not supported
     OS << "\t.type\t";
@@ -933,10 +940,15 @@ bool MCAsmStreamer::emitSymbolAttribute(MCSymbol *Symbol,
       // .weak_reference
   case MCSA_WeakReference:  OS << MAI->getWeakRefDirective(); break;
   case MCSA_WeakDefAutoPrivate: OS << "\t.weak_def_can_be_hidden\t"; break;
+  case MCSA_Exported:
+    // Of the assemblers other than AIX's, only COFF's takes exported
+    // visibility.
+    if (getContext().getObjectFileType() != MCContext::IsCOFF)
+      return false;
+    OS << "\t.exported\t";
+    break;
   case MCSA_Cold:
     // Assemblers currently do not support a .cold directive.
-  case MCSA_Exported:
-    // Non-AIX assemblers currently do not support exported visibility.
   case MCSA_OSLinkage:
   case MCSA_XPLinkage:
     // Only for HLASM.

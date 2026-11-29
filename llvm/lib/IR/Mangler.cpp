@@ -227,9 +227,12 @@ static bool canBeUnquotedInDirective(StringRef Name) {
 
 void llvm::emitLinkerFlagsForGlobalCOFF(raw_ostream &OS, const GlobalValue *GV,
                                         const Triple &TT, Mangler &Mangler) {
-  // A function declaration that names its alternate is a weak definition.
+  // A function declaration that names its alternate is a weak definition. An
+  // object for Windows Itanium or NT-POSIX states in the symbol that an image
+  // exports it, not in a directive.
   const auto *F = dyn_cast<Function>(GV);
   if (GV->hasDLLExportStorageClass() &&
+      !TT.isWindowsItaniumOrNTPOSIXEnvironment() &&
       (!GV->isDeclaration() || (F && F->hasFnAttribute("weak-alternate")))) {
 
     if (TT.isWindowsMSVCEnvironment() || TT.isUEFI())
@@ -355,22 +358,38 @@ static bool isAddressTaken(const GlobalValue *GV) {
          });
 }
 
+uint16_t llvm::getSymbolFlagsForGlobalCOFF(const GlobalValue *GV,
+                                           const Triple &TT) {
+  // A function declaration that names its alternate is a weak definition.
+  const auto *F = dyn_cast<Function>(GV);
+  if (!TT.isWindowsItaniumOrNTPOSIXEnvironment() || GV->hasLocalLinkage() ||
+      (GV->isDeclarationForLinker() &&
+       !(F && F->hasFnAttribute("weak-alternate"))))
+    return 0;
+
+  uint16_t Flags = 0;
+  if (GV->hasDLLExportStorageClass())
+    Flags |= COFF::SymbolExported;
+  // An alias exists where what it points into does, so a name of a link-once
+  // definition is link-once.
+  const GlobalObject *GO = GV->getAliaseeObject();
+  if (GV->hasLinkOnceLinkage() ||
+      (isa<GlobalAlias>(GV) && GO && GO->hasLinkOnceLinkage()))
+    Flags |= COFF::SymbolLinkOnce;
+  auto *Var = dyn_cast_or_null<GlobalVariable>(GO);
+  if (Var && Var->hasAttribute("gnu-unique") && GV->hasDefaultVisibility())
+    Flags |= COFF::SymbolUnique;
+  return Flags;
+}
+
 void llvm::emitLinkFactsForGlobalCOFF(
     const GlobalValue *GV, const Triple &TT,
     function_ref<void(uint64_t Tag, ArrayRef<LinkFactOperand> Operands)> Fact) {
-  if (!TT.isWindowsItaniumOrNTPOSIXEnvironment())
+  if (!TT.isWindowsItaniumOrNTPOSIXEnvironment() ||
+      GV->isDeclarationForLinker())
     return;
 
   auto *Var = dyn_cast_or_null<GlobalVariable>(GV->getAliaseeObject());
-  uint64_t State = GV->hasHiddenVisibility()      ? COFF::LinkFactHidden
-                   : GV->hasProtectedVisibility() ? COFF::LinkFactProtected
-                   : Var && Var->hasAttribute("gnu-unique")
-                       ? COFF::LinkFactUnique
-                       : COFF::LinkFactDefault;
-  if (GV->hasExternalWeakLinkage() && State > COFF::LinkFactDefault)
-    Fact(COFF::LinkFactVisibility, {State});
-  if (GV->isDeclarationForLinker())
-    return;
 
   if (auto *F = dyn_cast<GlobalObject>(GV);
       F && getFunctionTypePrefixMarker(*F))
@@ -387,10 +406,9 @@ void llvm::emitLinkFactsForGlobalCOFF(
       for (const MDOperand &Slot : Slots->operands())
         Operands.push_back(
             mdconst::extract<ConstantInt>(Slot)->getZExtValue());
-    Fact(COFF::LinkFactVisibility, {State});
     Fact(COFF::LinkFactOverridable, Operands);
   } else if (Fn == GV && Fn->hasWeakAnyLinkage() &&
-             State == COFF::LinkFactDefault) {
+             GV->hasDefaultVisibility()) {
     Fact(COFF::LinkFactOverridableByName, {});
   }
 
@@ -415,11 +433,10 @@ void llvm::emitLinkFactsForGlobalCOFF(
   // which holds in every unit, leaves it out. A hidden function states
   // nothing, each image keeping its own.
   if (!isVagueEntity(GV) ||
-      (!Var && (State == COFF::LinkFactHidden || GV->hasGlobalUnnamedAddr() ||
+      (!Var && (GV->hasHiddenVisibility() || GV->hasGlobalUnnamedAddr() ||
                 (!GV->hasWeakODRLinkage() &&
                  (GV->hasAtLeastLocalUnnamedAddr() || !isAddressTaken(GV))))))
     return;
-  Fact(COFF::LinkFactVisibility, {State});
   if (!Var) {
     Fact(COFF::LinkFactAddressSignificant, {});
     return;

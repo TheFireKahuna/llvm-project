@@ -25,9 +25,11 @@
 ; ASM-NEXT:  f:
 ; ASM-NEXT:    b f._Mdotprod
 ; ASM-NEXT:  .globl f._Mdotprod_$fo_default$
+; ASM-NEXT:  .hidden f._Mdotprod_$fo_default$
 ; ASM-NEXT:  f._Mdotprod_$fo_default$ = f._Mdotprod
 ; ASM-NEXT:  .section f._Mdotprod_$fo_bdd$,"y",discard,f._Mdotprod_$fo$
 ; ASM-NEXT:  .globl f._Mdotprod_$fo$
+; ASM-NEXT:  .hidden f._Mdotprod_$fo$
 ; ASM-NEXT:  f._Mdotprod_$fo$:
 ; ASM-NEXT:    .word 1
 ; ASM-NEXT:    .word 48

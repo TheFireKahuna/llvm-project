@@ -73,6 +73,17 @@ class COFFAsmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSymbolAttribute>(".weak");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSymbolAttribute>(
         ".weak_anti_dep");
+    // Only Windows Itanium and NT-POSIX objects state a symbol's visibility,
+    // that an image exports it and that it is unique; elsewhere the directive
+    // is an error.
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveSymbolAttribute>(
+        ".hidden");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveSymbolAttribute>(
+        ".protected");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveSymbolAttribute>(
+        ".exported");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveSymbolAttribute>(
+        ".gnu_unique");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveCGProfile>(".cg_profile");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSecNum>(".secnum");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSecOffset>(".secoffset");
@@ -293,19 +304,26 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
 }
 
 /// ParseDirectiveSymbolAttribute
-///  ::= { ".weak", ... } [ identifier ( , identifier )* ]
+///  ::= { ".weak", ".hidden", ... } [ identifier ( , identifier )* ]
 bool COFFAsmParser::parseDirectiveSymbolAttribute(StringRef Directive, SMLoc) {
   MCSymbolAttr Attr = StringSwitch<MCSymbolAttr>(Directive)
     .Case(".weak", MCSA_Weak)
     .Case(".weak_anti_dep", MCSA_WeakAntiDep)
+    .Case(".hidden", MCSA_Hidden)
+    .Case(".protected", MCSA_Protected)
+    .Case(".exported", MCSA_Exported)
+    .Case(".gnu_unique", MCSA_ELF_TypeGnuUniqueObject)
     .Default(MCSA_Invalid);
   assert(Attr != MCSA_Invalid && "unexpected symbol attribute directive!");
   return getParser().parseMany([&] {
     StringRef Name;
+    SMLoc Loc = getTok().getLoc();
     if (getParser().parseIdentifier(Name))
       return TokError("expected identifier in directive");
-    if (!getParser().discardLTOSymbol(Name))
-      getStreamer().emitSymbolAttribute(getContext().parseSymbol(Name), Attr);
+    if (!getParser().discardLTOSymbol(Name) &&
+        !getStreamer().emitSymbolAttribute(getContext().parseSymbol(Name),
+                                           Attr))
+      return Error(Loc, "unable to emit symbol attribute");
     return false;
   });
 }

@@ -82,6 +82,13 @@ LLVM_ABI const ConstantInt *getFunctionTypePrefixMarker(const GlobalObject &F);
 LLVM_ABI unsigned getTypePrefixWords(const GlobalObject &F,
                                      const GlobalValue **TPEntry = nullptr);
 
+/// Returns what the symbol of \p GV states beside its visibility in an object
+/// for \p TT, and in bitcode's symbol table: the flags of a
+/// COFF::SymbolVisibility that a definition alone states, which tell a link
+/// whether an image exports it.
+LLVM_ABI uint16_t getSymbolFlagsForGlobalCOFF(const GlobalValue *GV,
+                                              const Triple &TT);
+
 /// An operand of a link fact: a symbol or a number.
 struct LinkFactOperand {
   const GlobalValue *Symbol = nullptr;

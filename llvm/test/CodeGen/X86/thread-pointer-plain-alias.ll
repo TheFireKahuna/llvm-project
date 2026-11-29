@@ -57,8 +57,8 @@ define void @none() "thread-pointer-argument" "thread-pointer-unused" {
 ; CHECK-LABEL: addr:
 ; CHECK-NEXT:  {{.quad|.xword}} ee{{$}}
 
-; CHECK:       .ascii " -export:ee$tp"
-; CHECK:       .ascii " -export:\"ee\""
+; CHECK:       .exported ee$tp{{$}}
+; CHECK:       .exported ee{{$}}
 ; CHECK:       .ascii " /INCLUDE:aa$tp"
 ; CHECK:       .ascii " /INCLUDE:e$tp"
 ; CHECK:       .ascii " /INCLUDE:\"aa\""

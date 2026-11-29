@@ -615,6 +615,13 @@ static int dumpSymtab(int argc, char **argv) {
         outs() << "         size " << Sym.getCommonSize() << " align "
                << Sym.getCommonAlignment() << '\n';
 
+      // What a definition's symbol states in an object for Windows Itanium or
+      // NT-POSIX.
+      if (Sym.isExported() || Sym.isLinkOnce() || Sym.isUnique())
+        outs() << "         symbol" << (Sym.isExported() ? " exported" : "")
+               << (Sym.isLinkOnce() ? " linkonce" : "")
+               << (Sym.isUnique() ? " unique" : "") << '\n';
+
       int Comdat = Sym.getComdatIndex();
       if (Comdat != -1) {
         outs() << "         comdat ";

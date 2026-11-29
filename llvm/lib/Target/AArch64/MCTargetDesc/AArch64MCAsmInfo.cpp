@@ -296,6 +296,12 @@ AArch64MCAsmInfoGNUCOFF::AArch64MCAsmInfoGNUCOFF(const Triple &T,
   // the same one in two objects.
   if (T.isGenericWindowsItaniumEnvironment())
     UseWeakDefinitionForWeakODR = true;
+  // A Windows Itanium or NT-POSIX object states each symbol's visibility, as
+  // an ELF object does, from which the linker tells what an image exports.
+  if (T.isWindowsItaniumOrNTPOSIXEnvironment()) {
+    HiddenVisibilityAttr = HiddenDeclarationVisibilityAttr = MCSA_Hidden;
+    ProtectedVisibilityAttr = MCSA_Protected;
+  }
 
   InternalSymbolPrefix = ".L";
 

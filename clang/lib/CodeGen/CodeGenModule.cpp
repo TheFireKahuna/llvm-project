@@ -2610,7 +2610,8 @@ void CodeGenModule::setDLLImportDLLExport(llvm::GlobalValue *GV,
                                           const NamedDecl *D) const {
   // A global can be local although its declaration is visible: the
   // construction vtables of an available_externally VTT are internal. An
-  // image exports a record of a thread-local variable, never the variable.
+  // image imports a record of a thread-local variable, never the variable,
+  // and the C++ ABI marks the variable whose record the image exports.
   if (D && D->isExternallyVisible() && !GV->hasLocalLinkage() &&
       !(GV->isThreadLocal() && hasThreadLocalRecords())) {
     if (D->hasAttr<DLLImportAttr>())
@@ -2750,12 +2751,12 @@ void CodeGenModule::setGVPropertiesAux(llvm::GlobalValue *GV,
     GV->setDSOLocal(false);
   // On Windows Itanium and NT-POSIX a function or variable that is declared
   // dllexport is defined in this image, which binds it unless another may
-  // preempt a function.
+  // preempt a function: it is protected, which its symbol tells the link.
   if (isa_and_nonnull<DeclaratorDecl>(D) && D->hasAttr<DLLExportAttr>() &&
-      !GV->hasExternalWeakLinkage() &&
+      !GV->hasLocalLinkage() && !GV->hasExternalWeakLinkage() &&
       !(isa<llvm::Function>(GV) && getLangOpts().SemanticInterposition) &&
       getTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-    GV->setDSOLocal(true);
+    GV->setVisibility(llvm::GlobalValue::ProtectedVisibility);
   GV->setPartition(CodeGenOpts.SymbolPartition);
 }
 
@@ -7352,7 +7353,8 @@ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
 
   GV->setLinkage(Linkage);
   setGnuUnique(*D, *GV);
-  // An image exports a record of a thread-local variable in its place.
+  // An image exports a record of a thread-local variable in its place, for
+  // which the C++ ABI marks the variable.
   if (D->getTLSKind() && hasThreadLocalRecords())
     GV->setDLLStorageClass(llvm::GlobalVariable::DefaultStorageClass);
   else if (D->hasAttr<DLLImportAttr>())

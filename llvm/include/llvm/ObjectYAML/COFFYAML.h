@@ -103,6 +103,9 @@ struct Symbol {
   COFF::symbol Header;
   COFF::SymbolBaseType SimpleType = COFF::IMAGE_SYM_TYPE_NULL;
   COFF::SymbolComplexType ComplexType = COFF::IMAGE_SYM_DTYPE_NULL;
+  /// The bits of the type above the simple and the complex type, where an
+  /// object for Windows Itanium or NT-POSIX states a COFF::SymbolVisibility.
+  yaml::Hex16 Visibility = 0;
   std::optional<COFF::AuxiliaryFunctionDefinition> FunctionDefinition;
   std::optional<COFF::AuxiliarybfAndefSymbol> bfAndefSymbol;
   std::optional<COFF::AuxiliaryWeakExternal> WeakExternal;

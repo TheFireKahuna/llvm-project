@@ -3561,8 +3561,8 @@ void ItaniumCXXABI::EmitThreadLocalInitFuncs(
   // the variable's offset and the offset of its guard, a thread-local byte
   // that is not zero once the thread has initialized the variable. A
   // definition states its guard for the record, and one that the image
-  // exports has the record and its initialization function exported in its
-  // place.
+  // exports is marked so with its initialization function, for which the
+  // linker exports the record in the variable's place.
   if (!CGM.hasThreadLocalRecords())
     return;
   llvm::Module &M = CGM.getModule();
@@ -3612,7 +3612,7 @@ void ItaniumCXXABI::EmitThreadLocalInitFuncs(
     CGM.setThreadLocalRecordGuard(Var, Guard);
     if (Exported) {
       Init->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
-      CGM.AppendLinkFact(("-export:" + Var->getName() + "$tls,data").str());
+      Var->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
     }
   }
 }

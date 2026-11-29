@@ -12,6 +12,7 @@
 ;; selects among, and Windows rewrites the jump, and each call, as it maps
 ;; the image. A call of the function is direct, under -fno-plt too. Nothing
 ;; calls the resolver at run time, so it is not emitted and pulls in nothing.
+;; The names of the convention are the image's linker's to read, and hidden.
 
 ; ASM-LABEL: caller:
 ; ASM:         callq wide
@@ -32,9 +33,11 @@
 ; ASM-NEXT:  wide:
 ; ASM-NEXT:    jmp wide.avx2
 ; ASM-NEXT:  .globl wide.avx2_$fo_default$
+; ASM-NEXT:  .hidden wide.avx2_$fo_default$
 ; ASM-NEXT:  wide.avx2_$fo_default$ = wide.avx2
 ; ASM-NEXT:  .section wide.avx2_$fo_bdd$,"y",discard,wide.avx2_$fo$
 ; ASM-NEXT:  .globl wide.avx2_$fo$
+; ASM-NEXT:  .hidden wide.avx2_$fo$
 ; ASM-NEXT:  wide.avx2_$fo$:
 ; ASM-NEXT:    .long 1
 ; ASM-NEXT:    .long 48
@@ -88,6 +91,7 @@
 ; OBJ-NEXT:   0x4 IMAGE_REL_AMD64_REL32 wide.avx512f
 ; OBJ-NEXT: }
 ; OBJ:      Name: wide.avx2_$fo$
+; OBJ:        Hidden (0x200)
 ; OBJ:      StorageClass: External
 ; OBJ:      Name: wide.avx2_$fo_rvas$
 ; OBJ:      Selection: Associative

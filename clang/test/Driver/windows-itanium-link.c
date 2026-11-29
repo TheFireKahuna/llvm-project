@@ -15,7 +15,8 @@
 // RUN:   --implicit-check-not=-nodefaultlib:oldnames \
 // RUN:   --implicit-check-not=-auto-import --implicit-check-not=-runtime-pseudo-reloc \
 // RUN:   --implicit-check-not=-import-slots --implicit-check-not=-start-stop-symbols \
-// RUN:   --implicit-check-not=-boundary-symbols --implicit-check-not=_load_config_used
+// RUN:   --implicit-check-not=-boundary-symbols --implicit-check-not=_load_config_used \
+// RUN:   --implicit-check-not=-export-dynamic
 // C:      lld-link{{(.exe)?}}" "-out:a.exe" "-lldignoreenv" "-subsystem:default,10.0"
 // C-SAME: "-manifest:embed"
 // C-SAME: "-manifestinput:{{[^"]*}}segment_heap.manifest" "-Brepro"
@@ -91,7 +92,8 @@
 // NO-GUARD: lld-link{{(.exe)?}}"
 
 // Without the default libraries an executable still embeds the manifest.
-// -rdynamic passes nothing to the linker and is not reported as unused.
+// -rdynamic has the linker export every definition that is not hidden, as on
+// ELF.
 // RUN: %{cxx-x64} -nostdlib 2>&1 | FileCheck --check-prefix=NODEFAULTLIBS %s \
 // RUN:   --implicit-check-not=-defaultlib: --implicit-check-not=-nodefaultlib:
 // RUN: %clangxx -### --target=aarch64-unknown-windows-itanium %s -nodefaultlibs 2>&1 \
@@ -99,11 +101,12 @@
 // RUN:   --implicit-check-not=-defaultlib: --implicit-check-not=-nodefaultlib:
 // RUN: %{cxx-x64} -nolibc -rdynamic 2>&1 | FileCheck --check-prefix=NOLIBC %s \
 // RUN:   --implicit-check-not=wincrt --implicit-check-not=ucrt.lib \
-// RUN:   --implicit-check-not=rdynamic --implicit-check-not='"-export'
+// RUN:   --implicit-check-not=rdynamic --implicit-check-not='"-export:'
 // NODEFAULTLIBS:      lld-link{{(.exe)?}}" "-out:a.exe" "-lldignoreenv"
 // NODEFAULTLIBS-SAME: "-manifest:embed"
 // NODEFAULTLIBS-SAME: "-manifestinput:{{[^"]*}}segment_heap.manifest"
-// NOLIBC:      "-defaultlib:libc++.dll.lib" "-defaultlib:libunwind.dll.lib"
+// NOLIBC:      "-export-dynamic"
+// NOLIBC-SAME: "-defaultlib:libc++.dll.lib" "-defaultlib:libunwind.dll.lib"
 // NOLIBC-SAME: "-defaultlib:clang_rt.builtins{{[^"]*}}.lib" "-nodefaultlib:msvcrt"
 
 // -l finds the "lib"-prefixed import library, then archive, in every library

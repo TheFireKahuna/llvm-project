@@ -110,8 +110,8 @@ StrongOfWeak::~StrongOfWeak() {}
 // CHECK-DAG: @_ZN11WeakOfLocalIiED2Ev = weak_odr dso_local unnamed_addr alias void (ptr), ptr @_ZN5LocalD2Ev
 // CHECK-DAG: define dso_local void @_ZN12StrongOfWeakD2Ev(
 // CHECK-DAG: declare {{.*}}extern_weak void @_ZN6StrongD2Ev({{.*}}) unnamed_addr #[[FWD:[0-9]+]]
-// CHECK-DAG: declare {{.*}}extern_weak dllexport void @_ZN8ExportedD2Ev({{.*}}) unnamed_addr #[[FWD]]
-// CHECK-DAG: declare {{.*}}extern_weak dllexport void @_ZN8ExportedD1Ev({{.*}}) unnamed_addr #[[FWD]]
+// CHECK-DAG: declare {{.*}}extern_weak protected dllexport void @_ZN8ExportedD2Ev({{.*}}) unnamed_addr #[[FWD]]
+// CHECK-DAG: declare {{.*}}extern_weak protected dllexport void @_ZN8ExportedD1Ev({{.*}}) unnamed_addr #[[FWD]]
 // CHECK-DAG: declare {{.*}}extern_weak void @_ZN6StrongD1Ev({{.*}}) unnamed_addr #[[FWD]]
 // CHECK-DAG: declare {{.*}}extern_weak void @_ZN4TmplIiED2Ev({{.*}}) unnamed_addr #[[FWD]]
 // CHECK-DAG: declare {{.*}}extern_weak void @_ZN4TmplIiED1Ev({{.*}}) unnamed_addr #[[FWD]]

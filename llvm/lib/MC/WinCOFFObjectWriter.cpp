@@ -504,6 +504,32 @@ void WinCOFFWriter::defineSymbol(const MCSymbolCOFF &MCSym) {
       Local->Aux[0].AuxType = ATFunctionDefinition;
       Local->Aux[0].Aux.FunctionDefinition.TotalSize = Size;
     }
+
+    // The default of a weak symbol is no name of the object's, so in an
+    // object for Windows Itanium or NT-POSIX, where a link may export what is
+    // not hidden, it is hidden.
+    if (Local != Sym &&
+        Local->Data.StorageClass == COFF::IMAGE_SYM_CLASS_EXTERNAL &&
+        getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      Local->Data.Type |= COFF::SymbolVisibilityHidden;
+  }
+
+  // The entry of an external or a weak external symbol states the symbol's
+  // visibility beside its type, and of a definition what tells a link
+  // whether an image exports it. A weak external has a default, and so
+  // states what a definition does.
+  if (uint16_t Visibility = MCSym.getVisibility();
+      Visibility &&
+      (Sym->Data.StorageClass == COFF::IMAGE_SYM_CLASS_EXTERNAL ||
+       Sym->Data.StorageClass == COFF::IMAGE_SYM_CLASS_WEAK_EXTERNAL)) {
+    Sym->Data.Type |= Visibility;
+    if (!COFF::isValidSymbolVisibility(Sym->Data.Type,
+                                       Sec || !Base || MCSym.isCommon() ||
+                                           Sym != Local))
+      getContext().reportError(
+          SMLoc(), "symbol '" + MCSym.getName() +
+                       "' states a visibility or an export that its "
+                       "definition, or its lack of one, cannot have");
   }
 
   Sym->MC = &MCSym;

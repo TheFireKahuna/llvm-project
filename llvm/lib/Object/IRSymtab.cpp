@@ -303,6 +303,13 @@ Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
 
   if (TT.isOSBinFormatCOFF()) {
     emitLinkerFlagsForGlobalCOFF(COFFLinkerOptsOS, GV, TT, Mang);
+    uint16_t SymbolFlags = getSymbolFlagsForGlobalCOFF(GV, TT);
+    if (SymbolFlags & COFF::SymbolExported)
+      Sym.Flags |= 1 << storage::Symbol::FB_exported;
+    if (SymbolFlags & COFF::SymbolLinkOnce)
+      Sym.Flags |= 1 << storage::Symbol::FB_linkonce;
+    if (SymbolFlags & COFF::SymbolUnique)
+      Sym.Flags |= 1 << storage::Symbol::FB_unique;
     // A function's facts are of its attachments, which a lazily read module
     // holds only once the function is materialized.
     if (TT.isWindowsItaniumOrNTPOSIXEnvironment())

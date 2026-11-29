@@ -610,6 +610,7 @@ void MappingTraits<COFFYAML::Symbol>::mapping(IO &IO, COFFYAML::Symbol &S) {
   IO.mapRequired("SectionNumber", S.Header.SectionNumber);
   IO.mapRequired("SimpleType", S.SimpleType);
   IO.mapRequired("ComplexType", S.ComplexType);
+  IO.mapOptional("Visibility", S.Visibility, Hex16(0));
   IO.mapRequired("StorageClass", NS->StorageClass);
   IO.mapOptional("FunctionDefinition", S.FunctionDefinition);
   IO.mapOptional("bfAndefSymbol", S.bfAndefSymbol);

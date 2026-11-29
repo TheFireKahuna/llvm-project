@@ -20,6 +20,10 @@ class MCSymbolCOFF : public MCSymbol {
   /// This corresponds to the e_type field of the COFF symbol.
   mutable uint16_t Type = 0;
 
+  /// The COFF::SymbolVisibility bits that the symbol's entry states beside
+  /// its type.
+  mutable uint16_t Visibility = 0;
+
   /// An expression describing how to calculate the size of a symbol. If a
   /// symbol has no size this field will be NULL.
   const MCExpr *SymbolSize = nullptr;
@@ -48,6 +52,12 @@ public:
   }
   void setType(uint16_t Ty) const {
     Type = Ty;
+  }
+
+  uint16_t getVisibility() const { return Visibility; }
+  /// Sets the bits of \p Mask to those of \p Bits.
+  void setVisibility(uint16_t Bits, uint16_t Mask) const {
+    Visibility = (Visibility & ~Mask) | Bits;
   }
 
   uint16_t getClass() const {

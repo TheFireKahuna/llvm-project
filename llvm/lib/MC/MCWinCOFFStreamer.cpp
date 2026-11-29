@@ -169,6 +169,37 @@ void MCWinCOFFStreamer::emitLabel(MCSymbol *S, SMLoc Loc) {
 bool MCWinCOFFStreamer::emitSymbolAttribute(MCSymbol *S,
                                             MCSymbolAttr Attribute) {
   auto *Symbol = static_cast<MCSymbolCOFF *>(S);
+
+  // An object for Windows Itanium or NT-POSIX states a symbol's visibility,
+  // and what tells a link whether an image exports a definition, in the
+  // symbol's entry. Stating either gives the symbol no entry: a declaration
+  // that nothing refers to has none, as on ELF.
+  uint16_t Visibility = 0, Mask = COFF::SymbolVisibilityMask;
+  switch (Attribute) {
+  default:
+    break;
+  case MCSA_Hidden:
+    Visibility = COFF::SymbolVisibilityHidden;
+    break;
+  case MCSA_Protected:
+    Visibility = COFF::SymbolVisibilityProtected;
+    break;
+  case MCSA_Exported:
+    Visibility = Mask = COFF::SymbolExported;
+    break;
+  case MCSA_WeakDefAutoPrivate:
+    Visibility = Mask = COFF::SymbolLinkOnce;
+    break;
+  case MCSA_ELF_TypeGnuUniqueObject:
+    Visibility = Mask = COFF::SymbolUnique;
+    break;
+  }
+  if (Visibility &&
+      getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
+    Symbol->setVisibility(Visibility, Mask);
+    return true;
+  }
+
   getAssembler().registerSymbol(*Symbol);
 
   switch (Attribute) {

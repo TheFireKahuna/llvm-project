@@ -1,11 +1,11 @@
 // DEFINE: %{cc} = %clang_cc1 -std=c++17 -emit-llvm -o - %s
 // DEFINE: %{explicit} = -mdefault-visibility-export-mapping=explicit
 // DEFINE: %{all} = -mdefault-visibility-export-mapping=all
-// RUN: %{cc} -triple x86_64-unknown-windows-itanium %{explicit} | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS "-DE=dllexport " -DA= "-DI=dllimport " -DL=
-// RUN: %{cc} -triple aarch64-pc-windows-ntposix %{explicit} | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS "-DE=dllexport " -DA= "-DI=dllimport " -DL=
-// RUN: %{cc} -triple x86_64-w64-mingw32 %{explicit} | FileCheck %s --check-prefixes=CHECK,TLS "-DE=dllexport " -DA= "-DI=dllimport " "-DL=dso_local "
-// RUN: %{cc} -triple x86_64-unknown-windows-itanium %{all} | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS "-DE=dllexport " "-DA=dllexport " "-DI=dllimport " -DL=
-// RUN: %{cc} -triple x86_64-unknown-windows-itanium | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS -DE= -DA= -DI= -DL=
+// RUN: %{cc} -triple x86_64-unknown-windows-itanium %{explicit} | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS "-DE=dllexport " -DA= "-DI=dllimport " -DL= "-DR=dllexport " -DX=protected
+// RUN: %{cc} -triple aarch64-pc-windows-ntposix %{explicit} | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS "-DE=dllexport " -DA= "-DI=dllimport " -DL= "-DR=dllexport " -DX=protected
+// RUN: %{cc} -triple x86_64-w64-mingw32 %{explicit} | FileCheck %s --check-prefixes=CHECK,TLS "-DE=dllexport " -DA= "-DI=dllimport " "-DL=dso_local " -DR= -DX=dso_local
+// RUN: %{cc} -triple x86_64-unknown-windows-itanium %{all} | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS "-DE=dllexport " "-DA=dllexport " "-DI=dllimport " -DL= "-DR=dllexport " -DX=protected
+// RUN: %{cc} -triple x86_64-unknown-windows-itanium | FileCheck %s --check-prefixes=CHECK,ITANIUM,TLS -DE= -DA= -DI= -DL= -DR= -DX=protected
 
 /// On COFF the mapping exports a definition whose default or protected
 /// visibility the source marks (under "all", implied too) unless every user
@@ -116,7 +116,7 @@ void use() {
 // CHECK-DAG: @inlineVar = linkonce_odr [[L]][[E]]global
 // CHECK-DAG: @_ZGV9inlineVar = linkonce_odr [[L]][[E]]global
 // CHECK-DAG: @plainInlineVar = linkonce_odr [[L]][[A]]global
-// CHECK-DAG: @tls = dso_local thread_local global
+// CHECK-DAG: @tls = dso_local [[R]]thread_local global
 // CHECK-DAG: define linkonce_odr dso_local noundef nonnull align 4 dereferenceable(4) ptr @_Z5localv()
 // CHECK-DAG: @_ZZ5localvE1s = linkonce_odr [[L]][[E]]global
 // CHECK-DAG: @_ZGVZ5localvE1s = linkonce_odr [[L]][[E]]global
@@ -198,7 +198,7 @@ int varDefinedLater = 1;
 // CHECK-DAG: declare {{(!kcfi_type ![0-9]+ )?}}protected void @_Z9boundDeclv()
 // CHECK-DAG: declare {{(!kcfi_type ![0-9]+ )?}}{{(dso_local )?}}void @_Z9plainDeclv()
 // CHECK-DAG: declare {{(!kcfi_type ![0-9]+ )?}}extern_weak void @_Z8weakDeclv()
-// CHECK-DAG: declare {{(!kcfi_type ![0-9]+ )?}}dso_local void @_Z12exportedDeclv()
+// CHECK-DAG: declare {{(!kcfi_type ![0-9]+ )?}}[[X]] void @_Z12exportedDeclv()
 // CHECK-DAG: define dso_local [[E]]void @_Z12definedLaterv()
 // CHECK-DAG: declare {{(!kcfi_type ![0-9]+ )?}}[[I]]void @_ZN8Imported8declaredEv(
 // CHECK-DAG: define linkonce_odr dso_local void @_ZN8Imported12inlineMemberEv(

@@ -190,6 +190,12 @@ X86MCAsmInfoGNUCOFF::X86MCAsmInfoGNUCOFF(const Triple &Triple,
   // the same one in two objects.
   if (Triple.isGenericWindowsItaniumEnvironment())
     UseWeakDefinitionForWeakODR = true;
+  // A Windows Itanium or NT-POSIX object states each symbol's visibility, as
+  // an ELF object does, from which the linker tells what an image exports.
+  if (Triple.isWindowsItaniumOrNTPOSIXEnvironment()) {
+    HiddenVisibilityAttr = HiddenDeclarationVisibilityAttr = MCSA_Hidden;
+    ProtectedVisibilityAttr = MCSA_Protected;
+  }
 
   AssemblerDialect = X86_MC::getCLOpts(Options).asm_syntax;
 

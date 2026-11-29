@@ -2951,6 +2951,7 @@ void AsmPrinter::emitGlobalIFunc(Module &M, const GlobalIFunc &GI) {
                                                     TM));
     if (!GI.hasLocalLinkage())
       OutStreamer->emitSymbolAttribute(Stub, MCSA_Global);
+    emitVisibility(Stub, GI.getVisibility());
     OutStreamer->beginCOFFSymbolDef(Stub);
     OutStreamer->emitCOFFSymbolStorageClass(
         GI.hasLocalLinkage() ? COFF::IMAGE_SYM_CLASS_STATIC
@@ -2968,8 +2969,11 @@ void AsmPrinter::emitGlobalIFunc(Module &M, const GlobalIFunc &GI) {
     bool Local = FO.Default->hasLocalLinkage();
     auto GetSymbol = [&](const char *Suffix) {
       MCSymbol *Sym = OutContext.getOrCreateSymbol(X->getName() + Suffix);
-      if (!Local)
+      // The linker of the image reads these names, and no other image does.
+      if (!Local) {
         OutStreamer->emitSymbolAttribute(Sym, MCSA_Global);
+        emitVisibility(Sym, GlobalValue::HiddenVisibility);
+      }
       return Sym;
     };
     auto GetSection = [&](const char *Suffix, int Selection) {

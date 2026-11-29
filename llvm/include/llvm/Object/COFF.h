@@ -361,6 +361,23 @@ public:
     return (getType() & 0xF0) >> COFF::SCT_COMPLEX_TYPE_SHIFT;
   }
 
+  /// Returns what the symbol states of its visibility and of whether an image
+  /// exports it, a set of COFF::SymbolVisibility. Only an external or weak
+  /// external symbol states any, and only in an object that LLVM wrote for
+  /// Windows Itanium or NT-POSIX.
+  uint16_t getVisibilityBits() const {
+    return isExternal() || isWeakExternal()
+               ? COFF::getSymbolVisibilityBits(getType())
+               : 0;
+  }
+
+  /// Whether the symbol of such an object states its visibility and export
+  /// as it may: a definition's flags only where it is not a plain reference.
+  bool hasValidVisibility() const {
+    return !(isExternal() || isWeakExternal()) ||
+           COFF::isValidSymbolVisibility(getType(), !isUndefined());
+  }
+
   template <typename T> const T *getAux() const {
     return CS16 ? reinterpret_cast<const T *>(CS16 + 1)
                 : reinterpret_cast<const T *>(CS32 + 1);

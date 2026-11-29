@@ -1,7 +1,7 @@
 // On Windows Itanium and NT-POSIX clang states of a variable with vague
 // linkage GCC's unique binding under -fgnu-unique, how it is initialized where
 // that runs code, and that it is a type_info object. It, each of its names and
-// its guard are not DSO local unless hidden or dllexport.
+// its guard are not DSO local unless hidden, or dllexport and so protected.
 
 // RUN: %clang_cc1 -triple x86_64-unknown-windows-itanium -std=c++17 \
 // RUN:   -fgnu-unique -emit-llvm -o - %s | FileCheck %s --check-prefixes=CHECK,UNIQUE
@@ -53,7 +53,7 @@ int use() { return iv + dyn + S<int>::m + S<int>::d + local() + tl + hid; }
 // CHECK-DAG: @weak = weak {{.*}}global i32 1, align 4{{$}}
 // CHECK-DAG: @al = alias i32, ptr @iv
 // CHECK-DAG: @hid = linkonce_odr hidden global i32 5, comdat, align 4
-// CHECK-DAG: @exported = weak_odr dso_local dllexport global i32 6, comdat, align 4
+// CHECK-DAG: @exported = weak_odr protected dllexport global i32 6, comdat, align 4
 
 // A variable that the image initializes with itself, one that is initialized
 // where control first passes its declaration, and neither guard, which is

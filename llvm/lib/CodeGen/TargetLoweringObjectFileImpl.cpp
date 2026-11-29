@@ -2042,6 +2042,18 @@ void TargetLoweringObjectFileCOFF::emitLinkerDirectives(MCStreamer &Streamer,
       Streamer.emitBytes(Flags);
     }
     Flags.clear();
+    // An object for Windows Itanium or NT-POSIX states in a definition's
+    // symbol what tells a link whether an image exports it.
+    if (uint16_t SymbolFlags = getSymbolFlagsForGlobalCOFF(
+            &GV, getContext().getTargetTriple())) {
+      MCSymbol *Sym = TM->getSymbol(&GV);
+      if (SymbolFlags & COFF::SymbolExported)
+        Streamer.emitSymbolAttribute(Sym, MCSA_Exported);
+      if (SymbolFlags & COFF::SymbolLinkOnce)
+        Streamer.emitSymbolAttribute(Sym, MCSA_WeakDefAutoPrivate);
+      if (SymbolFlags & COFF::SymbolUnique)
+        Streamer.emitSymbolAttribute(Sym, MCSA_ELF_TypeGnuUniqueObject);
+    }
     emitLinkFactsForGlobalCOFF(
         &GV, getContext().getTargetTriple(),
         [&](uint64_t Tag, ArrayRef<LinkFactOperand> Operands) {

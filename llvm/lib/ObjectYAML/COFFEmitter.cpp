@@ -109,6 +109,7 @@ struct COFFParser {
 
       Sym.Header.Type = Sym.SimpleType;
       Sym.Header.Type |= Sym.ComplexType << COFF::SCT_COMPLEX_TYPE_SHIFT;
+      Sym.Header.Type |= Sym.Visibility;
     }
     return true;
   }
