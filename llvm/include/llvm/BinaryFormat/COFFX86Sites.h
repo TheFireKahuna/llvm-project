@@ -22,7 +22,7 @@
 #define LLVM_BINARYFORMAT_COFFX86SITES_H
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/Support/Endian.h"
 
 namespace llvm {

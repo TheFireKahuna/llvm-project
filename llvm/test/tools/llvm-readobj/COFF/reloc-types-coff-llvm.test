@@ -53,16 +53,16 @@
 # X64-NEXT:   Symbol: -
 # X64-NEXT:   SymbolIndex: 9
 # X64:        Type: IMAGE_REL_LLVM_SSPAN_EPILOGV2 (32772)
-# X64:        Type: IMAGE_REL_LLVM_BRANCH32 (33809)
-# X64:        Type: IMAGE_REL_LLVM_JUMP32 (33829)
-# X64:        Type: IMAGE_REL_LLVM_JUMP8 (33856)
+# X64:        Type: IMAGE_REL_LLVM_BRANCH32 (33825)
+# X64:        Type: IMAGE_REL_LLVM_JUMP32 (33861)
+# X64:        Type: IMAGE_REL_LLVM_JUMP8 (33888)
 # X64:        Type: IMAGE_REL_LLVM_MEM_CALL (32803)
-# X64:        Type: IMAGE_REL_LLVM_MEM_JUMP (32804)
-# X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_P1 (32805)
+# X64:        Type: IMAGE_REL_LLVM_MEM_JUMP (32896)
+# X64:        Type: IMAGE_REL_LLVM_MEM_JUMP (32897)
 # X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33408)
 # X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33457)
 # X64:        Type: IMAGE_REL_LLVM_LEA (33280)
-# X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL (32808)
+# X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL (32900)
 # X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (34048)
 # X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (34185)
 # X64:        Type: IMAGE_REL_LLVM_ADDR32_IMM (33603)
@@ -145,12 +145,12 @@ sections:
     Relocations:
       - { VirtualAddress: 0, SymbolTableIndex: 9, Type: IMAGE_REL_AMD64_ABSOLUTE }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_SSPAN_EPILOGV2 }
-      - { VirtualAddress: 0, Type: 0x8411 }
-      - { VirtualAddress: 0, Type: 0x8425 }
+      - { VirtualAddress: 0, Type: 0x8421 }
+      - { VirtualAddress: 0, Type: 0x8445 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_JUMP8 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_CALL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP_P1 }
+      - { VirtualAddress: 0, Type: 0x8081 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD }
       - { VirtualAddress: 0, Type: 0x82B1 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA }

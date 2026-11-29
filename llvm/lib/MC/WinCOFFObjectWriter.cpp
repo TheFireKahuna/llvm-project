@@ -20,6 +20,7 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
@@ -694,14 +695,16 @@ uint32_t WinCOFFWriter::writeSectionContents(const MCSection &MCSec) {
       uint32_t At = R.Data.VirtualAddress;
       if (R.Data.Type != COFF::IMAGE_REL_LLVM_TLS_BASE)
         continue;
-      // The relocation's index states the site's registers.
+      // The relocation's index states the site's registers. The relocations
+      // in its 24 bytes are the site's, by their offsets from it.
+      SmallVector<COFF::relocation, 8> SiteRelocs;
+      for (const COFFRelocation &S : Sec->Relocations)
+        if (S.Data.VirtualAddress >= At && S.Data.VirtualAddress - At < 24)
+          SiteRelocs.push_back({S.Data.VirtualAddress - At,
+                                S.Data.SymbolTableIndex, S.Data.Type});
       std::optional<uint32_t> Index = COFF::getTlsBaseIndex(
           Header.Machine, Bytes.drop_front(std::min<size_t>(At, Buf.size())),
-          [&](uint32_t Off, uint16_t Type) {
-            return any_of(Sec->Relocations, [&](const COFFRelocation &S) {
-              return S.Data.VirtualAddress == At + Off && S.Data.Type == Type;
-            });
-          });
+          SiteRelocs);
       if (Index)
         R.Data.SymbolTableIndex = *Index;
       else
@@ -1230,7 +1233,8 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     OWriter.addSpan(F, Fixup, A.getSection(), COFF::SpanAddend32,
                     FixedValue - Asm->getSymbolOffset(A));
 
-  if (OWriter.FoldedParts.contains({&F, Fixup.getOffset()}))
+  if (!OWriter.FoldedParts.empty() &&
+      OWriter.FoldedParts.contains({&F, Fixup.getOffset()}))
     Reloc.Data.Type = COFF::getFoldType(Reloc.Data.Type);
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {

@@ -27,9 +27,6 @@
 #ifndef COFF_LLVM_ROW
 #define COFF_LLVM_ROW(...)
 #endif
-#ifndef COFF_LLVM_COUNTED_ROW
-#define COFF_LLVM_COUNTED_ROW(...)
-#endif
 #ifndef COFF_LLVM_FAMILY_ROW
 #define COFF_LLVM_FAMILY_ROW(...)
 #endif
@@ -106,5 +103,4 @@ COFF_LLVM_FAMILY_ROW(FUSED_INDEX,  10, None,     None,   Whole, 0, Index,  Moves
 
 #undef COFF_RELOC
 #undef COFF_LLVM_ROW
-#undef COFF_LLVM_COUNTED_ROW
 #undef COFF_LLVM_FAMILY_ROW

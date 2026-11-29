@@ -48,7 +48,7 @@
 // ASM-NEXT: }
 // ASM:      Section ({{[0-9]+}}) .text$mem {
 // ASM-NEXT:   0x2 IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_g
-// ASM-NEXT:   0x9 IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1 __imp_g
+// ASM-NEXT:   0x9 IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_g
 // ASM-NEXT:   0x13 IMAGE_REL_LLVM_MEM_JUMP __imp_g
 // ASM-NEXT:   0x1D IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_g
 // ASM-NEXT:   0x25 IMAGE_REL_LLVM_MEM_JUMP __imp_g

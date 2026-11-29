@@ -163,27 +163,26 @@ protected:
 
   /// What a target states of the instruction at a fused marker: the marker's
   /// type, and the bits of its COFF::SiteFactIndex and
-  /// COFF::SiteFactThreadPointer values beyond what assembly states.
+  /// COFF::SiteFactThreadPointer values beyond what assembly states. At a
+  /// fused index of a record chain's value, SecondStep says that the
+  /// instruction is the second of the two steps that read such a value: of
+  /// the place word's address the test of the form and not the load of the
+  /// place, of the place the load of the wide word and not the forming of the
+  /// base, and of the wide word or the key the decoding and not the rotation.
   struct FusedSiteForm {
     uint16_t Type;
     uint64_t IndexBits = 0;
     uint64_t ThreadPointerBits = 0;
+    bool SecondStep = false;
   };
-  /// Returns what \p Inst, which is emitted next and reads the register of
-  /// \p Site's pointer in its operand \p RegOp, states of the site.
+  /// Returns what \p Inst, which is emitted next for \p STI and reads the
+  /// register of \p Site's pointer in its operand \p RegOp, states of the
+  /// site.
   virtual FusedSiteForm getFusedSiteForm(const MCInst &Inst,
+                                         const MCSubtargetInfo &STI,
                                          const PendingMarker &Site,
                                          unsigned RegOp) {
     return {Site.Type};
-  }
-  /// Returns true if \p Inst, at a fused index of a record chain's value
-  /// \p Code, is the second of the two steps that read such a value: of the
-  /// place word's address the test of the form and not the load of the
-  /// place, of the place the load of the wide word and not the forming of
-  /// the base, and of the wide word or the key the decoding and not the
-  /// rotation.
-  virtual bool isSecondChainStep(const MCInst &Inst, unsigned Code) const {
-    return false;
   }
 
   /// The instructions still to come of the site at a marker of code that the
@@ -205,17 +204,17 @@ protected:
 
   void reportMisplacedFusedSite();
   /// Checks the fused relocation types against \p Inst, which is emitted
-  /// next. \p Use says how it reads the register of its operand \p RegOp in
-  /// the form of a fused site, as the target describes one, which the pending
-  /// marker is to state. \p Load is the pointer it loads whole into the
-  /// register it writes, and \p IsRead says that it does as a fused read.
-  /// \p Tail says that the linker may
-  /// delete a jump there once it has made it direct, which makes a fused jump
-  /// a FUSED_JUMP_TAIL.
+  /// next for \p STI. \p Use says how it reads the register of its operand
+  /// \p RegOp in the form of a fused site, as the target describes one, which
+  /// the pending marker is to state. \p Load is the pointer it loads whole
+  /// into the register it writes, and \p IsRead says that it does as a fused
+  /// read. \p Tail says that the linker may delete a jump there once it has
+  /// made it direct, which makes a fused jump a FUSED_JUMP_TAIL.
   /// Returns the label that is the pending marker where the site begins at
   /// \p Inst, which a target may move with the site.
-  MCSymbol *checkFused(const MCInst &Inst, COFF::FusedUse Use, unsigned RegOp,
-                       const MCSymbol *Load, bool IsRead, bool Tail = false);
+  MCSymbol *checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
+                       COFF::FusedUse Use, unsigned RegOp, const MCSymbol *Load,
+                       bool IsRead, bool Tail = false);
   /// Before checkFused, where a fused index is pending: the index of the
   /// address of the TLS index is the access through it, and any other reads
   /// the first or the second of the registers that \p Inst adds, as its

@@ -11,7 +11,9 @@
 #include "AArch64MCTargetDesc.h"
 #include "TargetInfo/AArch64TargetInfo.h"
 #include "llvm/ADT/ScopeExit.h"
-#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -58,13 +60,9 @@ class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
     MCRegister Reg;
   } LastRead;
 
-  FusedSiteForm getFusedSiteForm(const MCInst &Inst, const PendingMarker &Site,
+  FusedSiteForm getFusedSiteForm(const MCInst &Inst, const MCSubtargetInfo &STI,
+                                 const PendingMarker &Site,
                                  unsigned RegOp) override;
-  // On ARM64 one instruction rotates a wide word and decodes it with the
-  // key.
-  bool isSecondChainStep(const MCInst &Inst, unsigned Code) const override {
-    return Code == COFF::SiteFactIndexWide || Code == COFF::SiteFactIndexKey;
-  }
 
 public:
   AArch64WinCOFFStreamer(MCContext &C, std::unique_ptr<MCAsmBackend> AB,
@@ -139,14 +137,24 @@ static bool readsPartAlone(uint16_t Type, uint32_t Add, uint32_t Next,
 
 // The marker of an access states how the instruction holds its offset, of a
 // record's word which word it loads, of a test whether it is cbz or cbnz, and
-// of an index the instruction's form. An access or an add directly after the
-// fused read of its pointer into the register it reads states so.
+// of an index the instruction's form, each read from the word the code
+// emitter writes where an opcode does not tell. An access or an add directly
+// after the fused read of its pointer into the register it reads states so.
 MCWinCOFFStreamer::FusedSiteForm
 AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
+                                         const MCSubtargetInfo &STI,
                                          const PendingMarker &Site,
                                          unsigned RegOp) {
   FusedSiteForm Form{Site.Type};
   unsigned Opcode = Inst.getOpcode();
+  // One instruction rotates a wide word and decodes it with the key.
+  Form.SecondStep = (Site.Index & 15) == COFF::SiteFactIndexWide ||
+                    (Site.Index & 15) == COFF::SiteFactIndexKey;
+  SmallString<4> Code;
+  SmallVector<MCFixup, 1> Fixups;
+  getAssembler().getEmitter().encodeInstruction(Inst, Code, Fixups, STI);
+  uint32_t Word = support::endian::read32le(Code.data()),
+           Top = Word & 0xffc00000;
   bool Own = Site.Pointer && LastRead.Pointer == Site.Pointer &&
              LastRead.Frag == getCurrentFragment() &&
              LastRead.Offset == getCurFragSize() &&
@@ -174,31 +182,16 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
                                       Site.IndexedRead);
       break;
     }
-    COFF::Arm64AccessKind Kind = COFF::Arm64AccessKind::Scaled;
-    switch (Opcode) {
-    case AArch64::LDRWui:
-      Kind = COFF::Arm64AccessKind::LoadW;
-      break;
-    case AArch64::LDRXui:
-      Kind = COFF::Arm64AccessKind::LoadX;
-      break;
-    case AArch64::LDRSWui:
-      Kind = COFF::Arm64AccessKind::LoadSW;
-      break;
-    case AArch64::LDPWi:
-    case AArch64::LDPXi:
-    case AArch64::LDPSWi:
-    case AArch64::LDPSi:
-    case AArch64::LDPDi:
-    case AArch64::LDPQi:
-    case AArch64::STPWi:
-    case AArch64::STPXi:
-    case AArch64::STPSi:
-    case AArch64::STPDi:
-    case AArch64::STPQi:
-      Kind = COFF::Arm64AccessKind::Pair;
-      break;
-    }
+    // An ldr of a word, a doubleword or a signed word, which have a literal
+    // form, at an unsigned offset; or an ldp or stp at a signed offset, but
+    // stgp, whose offset counts tag granules.
+    COFF::Arm64AccessKind Kind =
+        Top == 0xb9400000   ? COFF::Arm64AccessKind::LoadW
+        : Top == 0xf9400000 ? COFF::Arm64AccessKind::LoadX
+        : Top == 0xb9800000 ? COFF::Arm64AccessKind::LoadSW
+        : (Word & 0x3b800000) == 0x29000000 && Top != 0x69000000
+            ? COFF::Arm64AccessKind::Pair
+            : COFF::Arm64AccessKind::Scaled;
     Form.Type = COFF::IMAGE_REL_LLVM_FUSED_ACCESS +
                 (unsigned(Kind) | (Own ? unsigned(COFF::Arm64OwnSite) : 0));
     break;
@@ -219,39 +212,6 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
     case AArch64::LDPXi:
       Kind = COFF::Arm64IndexKind::LoadPair;
       break;
-    case AArch64::LDRBBroX:
-    case AArch64::LDRSBWroX:
-    case AArch64::LDRSBXroX:
-    case AArch64::LDRBroX:
-    case AArch64::STRBBroX:
-    case AArch64::STRBroX:
-      Kind = COFF::Arm64IndexKind::Mem1;
-      break;
-    case AArch64::LDRHHroX:
-    case AArch64::LDRSHWroX:
-    case AArch64::LDRSHXroX:
-    case AArch64::LDRHroX:
-    case AArch64::STRHHroX:
-    case AArch64::STRHroX:
-      Kind = COFF::Arm64IndexKind::Mem2;
-      break;
-    case AArch64::LDRWroX:
-    case AArch64::LDRSWroX:
-    case AArch64::LDRSroX:
-    case AArch64::STRWroX:
-    case AArch64::STRSroX:
-      Kind = COFF::Arm64IndexKind::Mem4;
-      break;
-    case AArch64::LDRXroX:
-    case AArch64::LDRDroX:
-    case AArch64::STRXroX:
-    case AArch64::STRDroX:
-      Kind = COFF::Arm64IndexKind::Mem8;
-      break;
-    case AArch64::LDRQroX:
-    case AArch64::STRQroX:
-      Kind = COFF::Arm64IndexKind::Mem16;
-      break;
     // A select states which of its arms' registers it writes, if either.
     case AArch64::CSELXr:
       if (Inst.getOperand(0).getReg() == Inst.getOperand(1).getReg())
@@ -260,11 +220,14 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
         Form.IndexBits = COFF::SiteFactIndexSecondArm;
       break;
     }
-    // A load or store at an extended or shifted register stays as it is.
-    if (Kind >= COFF::Arm64IndexKind::Mem1 &&
-        Kind <= COFF::Arm64IndexKind::Mem16 &&
-        (Inst.getOperand(3).getImm() || Inst.getOperand(4).getImm()))
-      Kind = COFF::Arm64IndexKind::MemExtended;
+    // A load or store at a register plus a 64-bit register, of the size
+    // ldr's scale reads, but a prefetch; one at a register sign-extended or
+    // shifted, bit 15 or 12, stays as it is.
+    if ((Word & 0x3b206c00) == 0x38206800 && Top != 0xf8800000)
+      Kind = Word & 0x9000 ? COFF::Arm64IndexKind::MemExtended
+                           : COFF::Arm64IndexKind(
+                                 unsigned(COFF::Arm64IndexKind::Mem1) +
+                                 COFF::detail::getLdrScale(Word));
     Form.Type = COFF::IMAGE_REL_LLVM_FUSED_INDEX + unsigned(Kind);
     break;
   }
@@ -394,7 +357,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     selectFusedIndex(Inst, Use, RegOp);
     Tail = FusedSite.Offset && FusedSite.Use == COFF::FusedUse::Jump &&
            Use == FusedSite.Use && !getCurrentWinFrameInfo();
-    checkFused(Inst, Use, RegOp, Load, Read, Tail);
+    checkFused(Inst, STI, Use, RegOp, Load, Read, Tail);
     if (Read)
       ReadOf = Load;
   }

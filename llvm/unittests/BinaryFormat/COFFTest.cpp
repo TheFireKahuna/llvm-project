@@ -8,6 +8,7 @@
 
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/BinaryFormat/COFFX86Sites.h"
 #include "llvm/Support/Endian.h"
 #include "gtest/gtest.h"
@@ -162,25 +163,17 @@ TEST(COFFRelocTest, DataFields) {
   EXPECT_EQ(Leb[2] & 0x80, 0);
 }
 
-// A counted type is four numbers, each with its own name and the prefix bytes
-// before its opcode: a jump through a pointer may have none. Only AMD64
-// counts them.
-TEST(COFFRelocTest, CountedTypes) {
-  const RelocRow *Jump =
-      getRelocRow(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3);
-  ASSERT_TRUE(Jump);
-  EXPECT_EQ(Jump->Prefixes, 3);
-  EXPECT_STREQ(Jump->Name, "IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3");
-  EXPECT_EQ(getCountedForm(IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3),
-            IMAGE_REL_LLVM_MEM_JUMP_TAIL);
-  EXPECT_EQ(getCountedForm(IMAGE_REL_LLVM_LEA_NARROW),
-            IMAGE_REL_LLVM_LEA_NARROW);
-  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64,
-                          IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3)
-                .Before,
-            5);
-  EXPECT_FALSE(
-      getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_MEM_JUMP_TAIL_P3));
+// A jump through a pointer states the prefix bytes before its opcode, of
+// which it may have none. Only AMD64 has the type.
+TEST(COFFRelocTest, JumpPrefixes) {
+  uint16_t Jump = IMAGE_REL_LLVM_MEM_JUMP_TAIL + 3;
+  ASSERT_TRUE(getRelocRow(IMAGE_FILE_MACHINE_AMD64, Jump));
+  EXPECT_STREQ(getRelocRow(IMAGE_FILE_MACHINE_AMD64, Jump)->Name,
+               "IMAGE_REL_LLVM_MEM_JUMP_TAIL");
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Jump).Before, 5);
+  EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_AMD64,
+                           IMAGE_REL_LLVM_MEM_JUMP_TAIL + 4));
+  EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, Jump));
 }
 
 // A family is one type of many numbers: each has the family's row and name,
@@ -229,6 +222,8 @@ TEST(COFFRelocTest, Families) {
                 .Before,
             2);
   EXPECT_TRUE(getBranchOp(IMAGE_REL_LLVM_BRANCH32 + BranchOpCall).IsCall);
+  EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_BRANCH32 + 17).IsCall);
+  EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_BRANCH32 + 17).IsJcc);
   EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_JUMP8).IsJcc);
   // REL32_INSN: the bytes before and after, the read and the stack pointer.
   uint16_t Insn = makeRel32Insn(4, 4, getRel32ReadCode(16), true);

@@ -12,7 +12,7 @@
 #include "MCTargetDesc/X86MCAsmInfo.h"
 #include "MCTargetDesc/X86MCOptions.h"
 #include "llvm/ADT/StringSwitch.h"
-#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -663,11 +663,11 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
     return MCAsmBackend::getFixupKindInfo(Kind);
   // A kind that states its instruction's form has a field of 32 bits, but a
   // jump that the assembler left at 8 and a mov of a 64-bit address.
-  if (X86::isSiteFixupKind(Kind))
+  if (uint16_t Family = X86::getSiteFamily(Kind))
     return {"reloc_site", 0,
-            uint8_t(X86::isJump1Byte(Kind)   ? 8
-                    : X86::isAbs8Reg(Kind) ? 64
-                                           : 32),
+            uint8_t(Family == COFF::IMAGE_REL_LLVM_JUMP8        ? 8
+                    : Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? 64
+                                                                : 32),
             0};
 
   assert(unsigned(Kind - FirstTargetFixupKind) < X86::NumTargetFixupKinds &&
@@ -677,8 +677,10 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 }
 
 static unsigned getFixupKindSize(unsigned Kind) {
-  if (X86::isSiteFixupKind(Kind))
-    return X86::isJump1Byte(Kind) ? 1 : X86::isAbs8Reg(Kind) ? 8 : 4;
+  if (uint16_t Family = X86::getSiteFamily(Kind))
+    return Family == COFF::IMAGE_REL_LLVM_JUMP8        ? 1
+           : Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? 8
+                                                       : 4;
   switch (Kind) {
   default:
     llvm_unreachable("invalid fixup kind!");
@@ -732,20 +734,24 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
     if (F.getKind() == MCFragment::FT_Relaxable &&
         Fixup.getOffset() >= F.getFixedSize() && STI.hasFeature(X86::Is64Bit) &&
         STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
-        (Fixup.getKind() == FK_Data_1 || X86::isBranchOp(Fixup.getKind()))) {
+        (Fixup.getKind() == FK_Data_1 ||
+         X86::getSiteFamily(Fixup.getKind()) ==
+             COFF::IMAGE_REL_LLVM_BRANCH32)) {
       MCInst Jump = F.getInst();
       unsigned Op = Jump.getOpcode() == X86::JCC_1 ||
                             Jump.getOpcode() == X86::JCC_4
                         ? COFF::BranchOpJcc + Jump.getOperand(1).getImm()
                         : unsigned(COFF::BranchOpJmp);
       Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
-                              (Fixup.getKind() == FK_Data_1
-                                   ? X86::reloc_jump_1byte_pcrel
-                                   : X86::reloc_jump_4byte_pcrel) +
-                                  Op,
+                              X86::getSiteFixupKind(
+                                  (Fixup.getKind() == FK_Data_1
+                                       ? COFF::IMAGE_REL_LLVM_JUMP8
+                                       : COFF::IMAGE_REL_LLVM_JUMP32) +
+                                  Op),
                               true);
     }
-    if (Fixup.getKind() == FK_Data_1 || X86::isJump1Byte(Fixup.getKind())) {
+    if (Fixup.getKind() == FK_Data_1 ||
+        X86::getSiteFamily(Fixup.getKind()) == COFF::IMAGE_REL_LLVM_JUMP8) {
       Target.setConstant(Target.getConstant() - 1);
       return {};
     }
@@ -780,11 +786,12 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // pointer less the four bytes of the field. What the assembler added to
   // that states the load to the linker, which reads it only from a
   // relocation.
+  uint16_t Family = X86::getSiteFamily(Fixup.getKind());
   if (int64_t States = Target.getConstant() + 4;
       IsResolved && States &&
       (Fixup.getKind() == X86::reloc_riprel_4byte_movq_load ||
        Fixup.getKind() == X86::reloc_riprel_4byte_movq_load_rex2 ||
-       X86::isRipRelLoad(Fixup.getKind())))
+       Family == COFF::IMAGE_REL_LLVM_MEM_LOAD))
     return applyFixup(F, Fixup,
                       MCValue::get(Target.getAddSym(), Target.getSubSym(), -4),
                       Data, Value - States, IsResolved);
@@ -804,7 +811,7 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                     .statesSpans(*F.getParent());
   bool IsJump = States && F.isLinkerRelaxable() &&
                 F.getKind() == MCFragment::FT_Relaxable &&
-                (X86::isJump4Byte(Fixup.getKind()) ||
+                (Family == COFF::IMAGE_REL_LLVM_JUMP32 ||
                  Fixup.getKind() == X86::reloc_tail_4byte_pcrel);
   // The je or jne that reads a fused test keeps its relocation, by which the
   // linker finds it and from which it has its width and condition.
@@ -818,10 +825,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     unsigned After = Fixup.getKind() == X86::reloc_riprel_4byte_imm1   ? 1
                      : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
                      : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
-                     : X86::isRipRelInsn(Fixup.getKind())
-                         ? COFF::getRel32Insn(COFF::IMAGE_REL_LLVM_REL32_INSN +
-                                              Fixup.getKind() -
-                                              X86::reloc_riprel_4byte_insn)
+                     : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
+                         ? COFF::getRel32Insn(X86::getSiteType(Fixup.getKind()))
                                .After
                          : 0;
     // A jump whose width is the linker's states whether it is a jmp or a
@@ -830,8 +835,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
               IsJump      ? COFF::SpanJump32
               : Size == 1 ? COFF::SpanRel8
                           : COFF::SpanRel32 + After,
-              IsJump && X86::isJump4Byte(Fixup.getKind())
-                  ? Fixup.getKind() - X86::reloc_jump_4byte_pcrel
+              IsJump && Family == COFF::IMAGE_REL_LLVM_JUMP32
+                  ? X86::getSiteType(Fixup.getKind()) - Family
                   : 0);
     return true;
   };
@@ -839,7 +844,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // relocation beside the span, as does one through a pointer that the
   // linker may write as such a jump.
   if (!IsResolved && States && F.isLinkerRelaxable() &&
-      (IsJump || X86::isRipRelJump(Fixup.getKind()))) {
+      (IsJump || Family == COFF::IMAGE_REL_LLVM_MEM_JUMP ||
+       Family == COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL)) {
     IsJump = true;
     StatesSpan();
   }
@@ -847,7 +853,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
       (IsJump || IsTestJump || !isPCRelFixupResolved(Target.getAddSym(), F)) &&
       !StatesSpan()) {
     unsigned Kind = Fixup.getKind();
-    if (X86::isJump1Byte(Kind) || X86::isJump4Byte(Kind))
+    if (Family == COFF::IMAGE_REL_LLVM_JUMP8 ||
+        Family == COFF::IMAGE_REL_LLVM_JUMP32)
       Kind = X86::reloc_tail_4byte_pcrel;
     switch (Kind) {
     case X86::reloc_tail_4byte_pcrel:

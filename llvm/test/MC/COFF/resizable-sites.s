@@ -43,7 +43,7 @@
 // X64-NEXT:   0x10 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$memjumpp1 {
-// X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1 __imp_f
+// X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_f
 // X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }

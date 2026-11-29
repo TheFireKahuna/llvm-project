@@ -18,7 +18,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/Support/AArch64LogicalImmediate.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Endian.h"

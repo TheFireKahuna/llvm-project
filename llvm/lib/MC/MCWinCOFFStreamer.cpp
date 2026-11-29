@@ -15,6 +15,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -655,9 +656,11 @@ bool MCWinCOFFStreamer::readsFusedRegisterOnce(const MCInst &Inst,
 // The linker rewrites a fused site as its type says, so each is checked
 // against the instructions the run shows; what wrote a register before the
 // run began rests on whoever states the type.
-MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
-                                        unsigned RegOp, const MCSymbol *Load,
-                                        bool IsRead, bool Tail) {
+MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
+                                        const MCSubtargetInfo &STI,
+                                        COFF::FusedUse Use, unsigned RegOp,
+                                        const MCSymbol *Load, bool IsRead,
+                                        bool Tail) {
   const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
   MCSymbol *Marker = nullptr;
   const MCSymbol *WordOf = nullptr;
@@ -709,7 +712,7 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
     }
     unsigned Source = Sources[First || Sources.size() == 1 ? 0 : 1];
     MCRegister Reg = Inst.getOperand(Source).getReg();
-    Sites.push_back({Site, getFusedSiteForm(Inst, Site, Source)});
+    Sites.push_back({Site, getFusedSiteForm(Inst, STI, Site, Source)});
     if (any_of(MRI.regunits(Reg), [&](MCRegUnit Unit) {
           auto Write = RunWrites.find(static_cast<unsigned>(Unit));
           return Write != RunWrites.end() && !MRI.isArtificialRegUnit(Unit) &&
@@ -755,7 +758,7 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
     // index its site gives.
     FusedSiteForm Form{FusedSite.Type};
     if (Here && IsSite)
-      Form = getFusedSiteForm(Inst, FusedSite, RegOp);
+      Form = getFusedSiteForm(Inst, STI, FusedSite, RegOp);
     if (FusedSite.Use == COFF::FusedUse::Jump)
       Form.Type = IsSite && Tail ? COFF::IMAGE_REL_LLVM_FUSED_JUMP_TAIL
                                  : COFF::IMAGE_REL_LLVM_FUSED_JUMP;
@@ -843,7 +846,7 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst, COFF::FusedUse Use,
           Refine = 2;
         else if (Code != COFF::SiteFactIndexBase &&
                  Code != COFF::SiteFactIndexForm)
-          Refine = isSecondChainStep(Inst, Code);
+          Refine = Form.SecondStep;
       }
       getWriter().SiteFacts[Site.IndexFact].Value =
           Site.Index | Refine << COFF::SiteFactIndexStepShift | Form.IndexBits;

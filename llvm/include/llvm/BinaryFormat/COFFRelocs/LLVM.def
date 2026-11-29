@@ -9,9 +9,6 @@
 // The relocation types of AMD64 and ARM64 objects that only LLD applies:
 // COFF_LLVM_RELOC(Name, Value). A number has one meaning on every machine that
 // has it; AMD64.def and ARM64.def say which machines do and what it is there.
-// COFF_LLVM_COUNTED(Name, Value) names four numbers from Value, a multiple of
-// four, as Name and Name_P1 to Name_P3: an instruction's form with no more
-// prefix bytes than it must have, and with one to three more.
 // COFF_LLVM_FAMILY(Name, Value, Count) names Count numbers from Value as one
 // type, Name being the first: a number less Value states operands of the
 // site, which each machine packs as its row's comment says.
@@ -20,13 +17,6 @@
 
 #ifndef COFF_LLVM_RELOC
 #error "COFF_LLVM_RELOC must be defined"
-#endif
-#ifndef COFF_LLVM_COUNTED
-#define COFF_LLVM_COUNTED(Name, Value)                                         \
-  COFF_LLVM_RELOC(Name, Value)                                                 \
-  COFF_LLVM_RELOC(Name##_P1, Value + 1)                                        \
-  COFF_LLVM_RELOC(Name##_P2, Value + 2)                                        \
-  COFF_LLVM_RELOC(Name##_P3, Value + 3)
 #endif
 #ifndef COFF_LLVM_FAMILY
 #define COFF_LLVM_FAMILY(Name, Value, Count) COFF_LLVM_RELOC(Name, Value)
@@ -50,8 +40,6 @@ COFF_LLVM_RELOC(USPAN16, 0x8018)
 COFF_LLVM_RELOC(USPAN8_W, 0x8019)
 COFF_LLVM_RELOC(USPAN16_W, 0x801A)
 COFF_LLVM_RELOC(MEM_CALL, 0x8023)
-COFF_LLVM_COUNTED(MEM_JUMP, 0x8024)
-COFF_LLVM_COUNTED(MEM_JUMP_TAIL, 0x8028)
 COFF_LLVM_RELOC(MOVW_UABS_G0, 0x8038)
 COFF_LLVM_RELOC(MOVW_UABS_G0_NC, 0x8039)
 COFF_LLVM_RELOC(MOVW_UABS_G1, 0x803A)
@@ -83,6 +71,8 @@ COFF_LLVM_RELOC(TPOFF_HIGH12A_FOLD, 0x8062)
 COFF_LLVM_RELOC(TPOFF_LOW12A_NC_FOLD, 0x8063)
 COFF_LLVM_RELOC(DTPOFF_LOW12A_FOLD, 0x8064)
 COFF_LLVM_RELOC(TPOFF_LOW12A_FOLD, 0x8065)
+COFF_LLVM_FAMILY(MEM_JUMP, 0x8080, 4)
+COFF_LLVM_FAMILY(MEM_JUMP_TAIL, 0x8084, 4)
 COFF_LLVM_FAMILY(LEA, 0x8200, 128)
 COFF_LLVM_FAMILY(MEM_LOAD, 0x8280, 64)
 COFF_LLVM_FAMILY(FUSED_READ, 0x82C0, 64)
@@ -90,9 +80,9 @@ COFF_LLVM_FAMILY(MEM_LOAD_CALL, 0x8300, 16)
 COFF_LLVM_FAMILY(GOTTPOFF32, 0x8320, 32)
 COFF_LLVM_FAMILY(ADDR32_IMM, 0x8340, 32)
 COFF_LLVM_FAMILY(MEM_LOAD_OFF, 0x8380, 128)
-COFF_LLVM_FAMILY(BRANCH32, 0x8400, 18)
-COFF_LLVM_FAMILY(JUMP32, 0x8420, 17)
-COFF_LLVM_FAMILY(JUMP8, 0x8440, 17)
+COFF_LLVM_FAMILY(BRANCH32, 0x8400, 34)
+COFF_LLVM_FAMILY(JUMP32, 0x8440, 17)
+COFF_LLVM_FAMILY(JUMP8, 0x8460, 17)
 COFF_LLVM_FAMILY(ADDR64_REG, 0x8480, 128)
 COFF_LLVM_FAMILY(LEA_NARROW, 0x8500, 256)
 COFF_LLVM_FAMILY(REL32_INSN, 0x8800, 2048)
@@ -104,4 +94,3 @@ COFF_LLVM_FAMILY(ADDR32_REG, 0xE000, 4096)
 // clang-format on
 
 #undef COFF_LLVM_FAMILY
-#undef COFF_LLVM_COUNTED

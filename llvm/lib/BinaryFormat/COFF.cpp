@@ -13,6 +13,7 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/Support/AArch64LogicalImmediate.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/LEB128.h"
@@ -139,17 +140,15 @@ static_assert(std::size(COFF::detail::FieldsBits) ==
 
 using COFF::detail::RelocRows;
 
-// A row of a machine's table T: Members numbers from Type, the first of them
-// Prefixes bytes behind its opcode.
-#define COFF_ROW(Index, Type, Name, Prefixes, Members, Field, Expr, Part, K,   \
-                 Use, Flags, Site, Before, After)                              \
+// A row of a machine's table T: Members numbers from Type.
+#define COFF_ROW(Index, Type, Name, Members, Field, Expr, Part, K, Use, Flags, \
+                 Site, Before, After)                                          \
   T.R[Index] = {Type,                                                          \
                 COFF::RelocField::Field,                                       \
                 COFF::RelocExpr::Expr,                                         \
                 COFF::RelocPart::Part,                                         \
                 K,                                                             \
                 COFF::FusedUse::Use,                                           \
-                Prefixes,                                                      \
                 COFF::RelocSite::Site,                                         \
                 Before,                                                        \
                 After,                                                         \
@@ -160,11 +159,11 @@ using COFF::detail::RelocRows;
 // machine other than AMD64 and ARM64 states no sites.
 #define COFF_NATIVE_SITED(Name, Value, Field, Expr, Part, K, Use, Flags, Site, \
                           Before, After)                                       \
-  COFF_ROW(Value, Value, MachinePrefix #Name, 0, 1, Field, Expr, Part, K, Use, \
+  COFF_ROW(Value, Value, MachinePrefix #Name, 1, Field, Expr, Part, K, Use,    \
            Flags, Site, Before, After)
 #define COFF_NATIVE(Name, Value, F, Expr, Part, K, Use, Flags)                 \
-  COFF_ROW(Value, Value, MachinePrefix #Name, 0, 1, F, Expr, Part, K, Use,     \
-           Flags, Field, 0, 0)
+  COFF_ROW(Value, Value, MachinePrefix #Name, 1, F, Expr, Part, K, Use, Flags, \
+           Field, 0, 0)
 static constexpr RelocRows<64> makeNativeRows(uint16_t Machine) {
   using namespace COFF::RelocFlag;
   RelocRows<64> T;
@@ -213,46 +212,26 @@ static constexpr RelocRows<64> makeNativeRows(uint16_t Machine) {
 #define COFF_LLVM_SINGLE(Name, Field, Expr, Part, K, Use, Flags, Site, Before, \
                          After)                                                \
   COFF_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f, COFF::IMAGE_REL_LLVM_##Name,    \
-           "IMAGE_REL_LLVM_" #Name, 0, 1, Field, Expr, Part, K, Use, Flags,    \
-           Site, Before, After)
-#define COFF_LLVM_COUNTED_MEMBER(Name, Suffix, P, Min, Field, Expr, Part, K,   \
-                                 Use, Flags, Site, Before, After)              \
-  COFF_ROW(COFF::IMAGE_REL_LLVM_##Name##Suffix & 0x7f,                         \
-           COFF::IMAGE_REL_LLVM_##Name##Suffix,                                \
-           "IMAGE_REL_LLVM_" #Name #Suffix, Min + P, 1, Field, Expr, Part, K,  \
-           Use, (Flags) | Counted, Site, Before, After)
-#define COFF_LLVM_COUNTED(Name, Min, Field, Expr, Part, K, Use, Flags, Site,   \
-                          Before, After)                                       \
-  COFF_LLVM_COUNTED_MEMBER(Name, , 0, Min, Field, Expr, Part, K, Use, Flags,   \
-                           Site, Before, After)                                \
-  COFF_LLVM_COUNTED_MEMBER(Name, _P1, 1, Min, Field, Expr, Part, K, Use,       \
-                           Flags, Site, Before, After)                         \
-  COFF_LLVM_COUNTED_MEMBER(Name, _P2, 2, Min, Field, Expr, Part, K, Use,       \
-                           Flags, Site, Before, After)                         \
-  COFF_LLVM_COUNTED_MEMBER(Name, _P3, 3, Min, Field, Expr, Part, K, Use,       \
-                           Flags, Site, Before, After)
+           "IMAGE_REL_LLVM_" #Name, 1, Field, Expr, Part, K, Use, Flags, Site, \
+           Before, After)
 static constexpr RelocRows<128> makeLLVMRows(uint16_t Machine) {
   using namespace COFF::RelocFlag;
   RelocRows<128> T;
   if (Machine == COFF::IMAGE_FILE_MACHINE_AMD64) {
 #define COFF_LLVM_ROW COFF_LLVM_SINGLE
-#define COFF_LLVM_COUNTED_ROW COFF_LLVM_COUNTED
 #include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
   } else {
 #define COFF_LLVM_ROW COFF_LLVM_SINGLE
-#define COFF_LLVM_COUNTED_ROW COFF_LLVM_COUNTED
 #include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
   }
   return T;
 }
 #undef COFF_LLVM_SINGLE
-#undef COFF_LLVM_COUNTED_MEMBER
-#undef COFF_LLVM_COUNTED
 
 #define COFF_LLVM_FAMILY(Name, Members, Field, Expr, Part, K, Use, Flags,      \
                          Site, Before, After)                                  \
   COFF_ROW(COFF::getRelocFamilyIndex(COFF::IMAGE_REL_LLVM_##Name),             \
-           COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, 0, Members,   \
+           COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, Members,      \
            Field, Expr, Part, K, Use, Flags, Site, Before, After)
 static constexpr RelocRows<std::size(COFF::RelocFamilies)>
 makeFamilyRows(uint16_t Machine) {
@@ -328,9 +307,9 @@ bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
   return !(Type >> 15) || !detail::getNativeRows(Machine);
 }
 
-std::optional<uint32_t> llvm::COFF::getTlsBaseIndex(
-    uint16_t Machine, ArrayRef<uint8_t> B,
-    function_ref<bool(uint32_t, uint16_t)> HasRelocation) {
+std::optional<uint32_t>
+llvm::COFF::getTlsBaseIndex(uint16_t Machine, ArrayRef<uint8_t> B,
+                            ArrayRef<relocation> Relocs) {
   if (Machine == IMAGE_FILE_MACHINE_AMD64) {
     if (B.size() < 22)
       return std::nullopt;
@@ -350,20 +329,29 @@ std::optional<uint32_t> llvm::COFF::getTlsBaseIndex(
   }
   if (B.size() < 24)
     return std::nullopt;
-  auto Word = [&](uint32_t At) { return support::endian::read32le(&B[At]); };
-  // adrp Xd and ldr Xd, [Xd, #lo12] of one symbol, Xd not register 31.
-  auto Pair = [&](uint32_t At) {
-    uint32_t Adrp = Word(At), Ldr = Word(At + 4), D = Adrp & 31;
-    return (Adrp & 0x9f000000) == 0x90000000 && D != 31 &&
-           (Ldr & 0xffc003ff) == (0xf9400000 | D << 5 | D) &&
-           HasRelocation(At, IMAGE_REL_ARM64_PAGEBASE_REL21) &&
-           HasRelocation(At + 4, IMAGE_REL_ARM64_PAGEOFFSET_12L);
-  };
-  uint32_t R = Word(0) & 31, Load = Word(8), TP = Load >> 5 & 31;
-  uint32_t K = Word(12) & 31;
-  if (Pair(0) && Pair(12) && K != R && TP != R && TP != 31 &&
-      Load == (0xf8606800 | R << 16 | TP << 5 | R) &&
-      Word(20) == (0xcac00000 | R << 16 | TP_ROTATE << 10 | K << 5 | R))
+  uint32_t W[6];
+  for (unsigned I = 0; I != 6; ++I)
+    W[I] = support::endian::read32le(&B[I * 4]);
+  // adrp Xd and ldr Xd, [Xd, #lo12] of one symbol at 0 and at 12, Xd not
+  // register 31, each instruction with its relocation.
+  unsigned Relocated = 0;
+  for (const relocation &Rel : Relocs) {
+    unsigned At = Rel.VirtualAddress % 12;
+    if (Rel.VirtualAddress < 24 &&
+        ((At == 0 && Rel.Type == IMAGE_REL_ARM64_PAGEBASE_REL21) ||
+         (At == 4 && Rel.Type == IMAGE_REL_ARM64_PAGEOFFSET_12L)))
+      Relocated |= 1 << Rel.VirtualAddress / 4;
+  }
+  bool Pairs = Relocated == 0x1b;
+  for (unsigned I : {0, 3}) {
+    uint32_t D = W[I] & 31;
+    Pairs &= (W[I] & 0x9f000000) == 0x90000000 && D != 31 &&
+             (W[I + 1] & 0xffc003ff) == (0xf9400000 | D << 5 | D);
+  }
+  uint32_t R = W[0] & 31, TP = W[2] >> 5 & 31, K = W[3] & 31;
+  if (Pairs && K != R && TP != R && TP != 31 &&
+      W[2] == (0xf8606800 | R << 16 | TP << 5 | R) &&
+      W[5] == (0xcac00000 | R << 16 | TP_ROTATE << 10 | K << 5 | R))
     return makeTlsBaseIndex(R, TP, K);
   return std::nullopt;
 }

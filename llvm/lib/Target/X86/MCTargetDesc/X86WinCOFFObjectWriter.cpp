@@ -10,6 +10,7 @@
 #include "MCTargetDesc/X86MCAsmInfo.h"
 #include "MCTargetDesc/X86MCTargetDesc.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCFixup.h"
@@ -48,21 +49,14 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   bool PCRel = Fixup.isPCRel();
   // An absolute field of an instruction is one of 32 or 64 bits, whose kind
   // states the instruction where the field is to hold an address.
+  uint16_t Type = X86::getSiteType(FixupKind);
+  uint16_t Family = X86::getSiteFamily(FixupKind);
   unsigned AbsType = 0;
-  if (X86::isAbsInsn(FixupKind))
-    AbsType = COFF::IMAGE_REL_LLVM_ADDR32_INSN +
-              (FixupKind - X86::reloc_abs_4byte_insn);
-  else if (X86::isAbsImm(FixupKind))
-    AbsType = COFF::IMAGE_REL_LLVM_ADDR32_IMM +
-              (FixupKind - X86::reloc_abs_4byte_imm);
-  else if (X86::isAbsReg(FixupKind))
-    AbsType = COFF::IMAGE_REL_LLVM_ADDR32_REG +
-              (FixupKind - X86::reloc_abs_4byte_reg);
-  else if (X86::isAbs8Reg(FixupKind))
-    AbsType = COFF::IMAGE_REL_LLVM_ADDR64_REG +
-              (FixupKind - X86::reloc_abs_8byte_reg);
-  if (AbsType)
-    FixupKind = X86::isAbs8Reg(FixupKind) ? FK_Data_8 : FK_Data_4;
+  if (Type && COFF::isAbsoluteSite(Type)) {
+    AbsType = Type;
+    FixupKind =
+        Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? FK_Data_8 : FK_Data_4;
+  }
   if (IsCrossSection) {
     // IMAGE_REL_AMD64_REL64 does not exist. We treat FK_Data_8 as FK_PCRel_4 so
     // that .quad a-b can lower to IMAGE_REL_AMD64_REL32. This allows generic
@@ -104,11 +98,9 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
         Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
     // A 64-bit mov, lea or add states the register it writes, and with 32
     // that its prefix is REX2, in the number of its type.
-    bool IsLoad = X86::isRipRelLoad(FixupKind);
-    bool IsLoadOff = X86::isRipRelLoadOff(FixupKind);
-    unsigned Member = IsLoad      ? FixupKind - X86::reloc_riprel_4byte_load
-                      : IsLoadOff ? FixupKind - X86::reloc_riprel_4byte_load_off
-                                  : 0;
+    bool IsLoad = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD;
+    bool IsLoadOff = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF;
+    unsigned Member = Type - Family;
     // A fused read is the load of a pointer that MEM_LOAD would state, and a
     // fused test its 64-bit compare with an 8-bit zero.
     if (Spec == X86::S_COFF_FUSED) {
@@ -143,56 +135,25 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     }
     // The word that holds it, which the linker makes, is relative to rip. A
     // linker that knows the offset writes it as the immediate of the mov or
-    // add that read the word, into one of the first sixteen registers.
+    // add that read the word, into one of the first sixteen registers. The
+    // code emitter states such an add as one.
     if (Spec == X86::S_GOTTPOFF) {
       if ((IsLoad || IsLoadOff) && (Member & 63) < 16)
         return COFF::IMAGE_REL_LLVM_GOTTPOFF32 + (Member & 15);
-      if (X86::isRipRelAdd(FixupKind))
-        return COFF::IMAGE_REL_LLVM_GOTTPOFF32 +
-               (COFF::GotTpoffAdd | (FixupKind - X86::reloc_riprel_4byte_add));
+      if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
+        return Type;
       Ctx.reportError(Fixup.getLoc(),
                       "@GOTTPOFF is on neither a 64-bit mov nor a 64-bit add "
                       "of a field relative to rip into one of the first "
                       "sixteen registers");
       return COFF::IMAGE_REL_AMD64_ABSOLUTE;
     }
-    if (X86::isRipRelInsn(FixupKind))
-      return COFF::IMAGE_REL_LLVM_REL32_INSN +
-             (FixupKind - X86::reloc_riprel_4byte_insn);
-    // A jump through a pointer states the prefix bytes before it.
-    if (X86::isRipRelTail(FixupKind))
-      return COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL +
-             (FixupKind - X86::reloc_riprel_4byte_tail);
-    if (X86::isRipRelJump(FixupKind))
-      return COFF::IMAGE_REL_LLVM_MEM_JUMP +
-             (FixupKind - X86::reloc_riprel_4byte_jump);
-    // The field of a lea, and of a load of a symbol plus an offset, holds
-    // the offset.
-    if (X86::isRipRelLea(FixupKind))
-      return COFF::IMAGE_REL_LLVM_LEA +
-             (FixupKind - X86::reloc_riprel_4byte_lea);
-    if (X86::isRipRelNarrow(FixupKind))
-      return COFF::IMAGE_REL_LLVM_LEA_NARROW +
-             (FixupKind - X86::reloc_riprel_4byte_narrow);
-    if (IsLoad)
-      return COFF::IMAGE_REL_LLVM_MEM_LOAD + Member;
-    if (IsLoadOff)
-      return COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF + Member;
     // An add of anything but that word is an instruction of three bytes
-    // before its field that reads eight.
-    if (X86::isRipRelAdd(FixupKind))
+    // before its field that reads eight. Every other kind is its type.
+    if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
       return COFF::makeRel32Insn(3, 0, COFF::getRel32ReadCode(8), false);
-    // A direct branch states whether it is a call, a jmp or a jcc and of
-    // which condition, and a jump the width the assembler gave it.
-    if (X86::isBranchOp(FixupKind))
-      return COFF::IMAGE_REL_LLVM_BRANCH32 +
-             (FixupKind - X86::reloc_branch_4byte_op);
-    if (X86::isJump4Byte(FixupKind))
-      return COFF::IMAGE_REL_LLVM_JUMP32 +
-             (FixupKind - X86::reloc_jump_4byte_pcrel);
-    if (X86::isJump1Byte(FixupKind))
-      return COFF::IMAGE_REL_LLVM_JUMP8 +
-             (FixupKind - X86::reloc_jump_1byte_pcrel);
+    if (Type && !AbsType)
+      return Type;
     switch (FixupKind) {
     case X86::reloc_riprel_4byte_imm1:
       return COFF::IMAGE_REL_AMD64_REL32_1;

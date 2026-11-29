@@ -43,10 +43,10 @@
   leal g(%rip), %esp
   {rex} leal g(%rip), %ecx
 
-// BRANCH32 is 0x8400 and JUMP32 0x8420: a call is 17, je 1 + 4, jne 1 + 5.
-// CHECK:      Type: IMAGE_REL_LLVM_BRANCH32 (33809)
-// CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33829)
-// CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33830)
+// BRANCH32 is 0x8400 and JUMP32 0x8440: a call is 33, je 1 + 4, jne 1 + 5.
+// CHECK:      Type: IMAGE_REL_LLVM_BRANCH32 (33825)
+// CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33861)
+// CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33862)
   callq g
   je g
   jne g
@@ -68,7 +68,7 @@
 // relocation.
 // CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (33456)
 // CHECK:      Type: IMAGE_REL_LLVM_FUSED_TEST_P1 (32830)
-// CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33829)
+// CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33861)
   movq __imp_f(%rip), %r16
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_f
   testq %r16, %r16

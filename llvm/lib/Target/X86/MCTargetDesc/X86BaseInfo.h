@@ -1423,6 +1423,10 @@ inline bool needSIB(MCRegister BaseReg, MCRegister IndexReg, bool In64BitMode) {
 } // namespace X86II
 
 namespace X86 {
+/// The prefix bytes that a direct jump may not drop: fs, gs, operand size,
+/// address size, lock and rep.
+inline constexpr uint8_t KeptPrefixes[] = {0x64, 0x65, 0x66, 0x67, 0xF0, 0xF3};
+
 /// How \p I, an MCInst or a MachineInstr that \p Desc describes, reads a
 /// register that holds a pointer, in a form that an object for Windows
 /// Itanium or NT-POSIX states as a fused site, with the operand that reads it
