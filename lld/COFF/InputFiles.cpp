@@ -30,6 +30,7 @@
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/DataExtractor.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -72,38 +73,32 @@ const COFFSyncStream &coff::operator<<(const COFFSyncStream &s,
   return s << toString(f);
 }
 
-/// Checks that Source is compatible with being a weak alias to Target.
-/// If Source is Undefined and has no weak alias set, makes it a weak
-/// alias to Target.
-static void checkAndSetWeakAlias(SymbolTable &symtab, InputFile *f,
-                                 Symbol *source, Symbol *target,
-                                 bool isAntiDep) {
-  if (auto *u = dyn_cast<Undefined>(source)) {
-    if (u->weakAlias && u->weakAlias != target) {
-      // Ignore duplicated anti-dependency symbols.
-      if (isAntiDep)
-        return;
-      if (!u->isAntiDep) {
-        // Weak aliases as produced by GCC are named in the form
-        // .weak.<weaksymbol>.<othersymbol>, where <othersymbol> is the name
-        // of another symbol emitted near the weak symbol.
-        if (symtab.ctx.config.allowDuplicateWeak) {
-          auto isAbsZero = [](Symbol *sym) -> bool {
-            return isa<DefinedAbsolute>(sym) &&
-                   dyn_cast<DefinedAbsolute>(sym)->getVA() == 0;
-          };
-          // If the alias we had points at absolute zero, and we get another
-          // weak symbol which isn't absolute zero, prefer that one.
-          if (isAbsZero(u->weakAlias) && !isAbsZero(target)) {
-            u->setWeakAlias(target, isAntiDep);
-          }
-          return;
-        }
-        symtab.reportDuplicate(source, f);
-      }
-    }
-    u->setWeakAlias(target, isAntiDep);
-  }
+// Whether a weak alias's default is a definition, not a weak reference's
+// undefined or zero default.
+static bool isDefinition(Symbol *s) {
+  auto *abs = dyn_cast_or_null<DefinedAbsolute>(s);
+  return isa_and_nonnull<Defined>(s) && !(abs && abs->getVA() == 0);
+}
+
+// Makes source, if undefined, a weak alias to target. An anti-dependency
+// binds only a symbol that has no alias, and yields to any other alias; among
+// the others the first whose default is a definition wins, as ELF linkers
+// choose the first weak definition.
+static void addWeakAlias(Symbol *source, Symbol *target,
+                         Symbol::WeakKind kind = Symbol::Alias) {
+  auto *u = dyn_cast<Undefined>(source);
+  if (!u)
+    return;
+  bool replaces = kind != Symbol::AntiDependency &&
+                  (u->isAntiDep() ||
+                   (!isDefinition(u->weakAlias) && isDefinition(target)));
+  if (!u->weakAlias || replaces)
+    u->setWeakAlias(target, kind);
+}
+
+// link.exe takes a weak external with a section number as a definition.
+static bool isDefinedWeakExternal(COFFSymbolRef sym) {
+  return sym.isWeakExternal() && sym.getSectionNumber() != IMAGE_SYM_UNDEFINED;
 }
 
 static bool ignoredSymbolName(StringRef name) {
@@ -235,6 +230,13 @@ void ArchiveFile::parse() {
 }
 
 // Returns a buffer pointing to a member file containing a given symbol.
+std::optional<MemoryBufferRef> ArchiveFile::findMember(StringRef name) {
+  std::optional<Archive::Child> c = CHECK(file->findSym(name), this);
+  if (!c)
+    return std::nullopt;
+  return CHECK(c->getMemoryBufferRef(), this);
+}
+
 void ArchiveFile::addMember(const Archive::Symbol &sym) {
   const Archive::Child &c =
       CHECK(sym.getMember(), "could not get the member for symbol " +
@@ -249,15 +251,16 @@ void ArchiveFile::addMember(const Archive::Symbol &sym) {
   symtab.ctx.driver.enqueueArchiveMember(c, sym, getName());
 }
 
-std::vector<MemoryBufferRef>
-lld::coff::getArchiveMembers(COFFLinkerContext &ctx, Archive *file) {
-  std::vector<MemoryBufferRef> v;
+void ArchiveFile::addAllMembers(bool lazy) {
+  COFFLinkerContext &ctx = symtab.ctx;
   Error err = Error::success();
 
   // Thin archives refer to .o files, so --reproduces needs the .o files too.
   bool addToTar = file->isThin() && ctx.driver.tar;
 
   for (const Archive::Child &c : file->children(err)) {
+    if (!seen.insert(c.getChildOffset()).second)
+      continue;
     MemoryBufferRef mbref =
         CHECK(c.getMemoryBufferRef(),
               file->getFileName() +
@@ -266,12 +269,15 @@ lld::coff::getArchiveMembers(COFFLinkerContext &ctx, Archive *file) {
       ctx.driver.tar->append(relativeToRoot(check(c.getFullName())),
                              mbref.getBuffer());
     }
-    v.push_back(mbref);
+    if (file->isThin())
+      ctx.driver.addThinArchiveBuffer(mbref, "<whole-archive>", lazy);
+    else
+      ctx.driver.addArchiveBuffer(mbref, "<whole-archive>", getName(),
+                                  c.getChildOffset(), lazy);
   }
   if (err)
     Fatal(ctx) << file->getFileName()
                << ": Archive::children failed: " << toString(std::move(err));
-  return v;
 }
 
 ObjFile::ObjFile(SymbolTable &symtab, COFFObjectFile *coffObj, bool lazy)
@@ -303,8 +309,8 @@ void ObjFile::parseLazy() {
   uint32_t numSymbols = coffObj->getNumberOfSymbols();
   for (uint32_t i = 0; i < numSymbols; ++i) {
     COFFSymbolRef coffSym = check(coffObj->getSymbol(i));
-    if (coffSym.isUndefined() || !coffSym.isExternal() ||
-        coffSym.isWeakExternal())
+    if (coffSym.isUndefined() ||
+        !(coffSym.isExternal() || isDefinedWeakExternal(coffSym)))
       continue;
     StringRef name = check(coffObj->getSymbolName(coffSym));
     if (coffSym.isAbsolute() && ignoredSymbolName(name))
@@ -358,6 +364,52 @@ void ObjFile::parse() {
   initializeFlags();
   initializeDependencies();
   initializeECThunks();
+
+  // Link records name symbols by index, so they are read last. A typed
+  // object always has a Symbols group.
+  if (!linkRecordsSec && !typed)
+    return;
+  ArrayRef<uint8_t> contents;
+  if (linkRecordsSec)
+    cantFail(coffObj->getSectionContents(linkRecordsSec, contents));
+  COFFLinkRecordReader groups(toStringRef(contents));
+  uint64_t flags, kind;
+  StringRef payload, facts;
+  bool hasSymbols = false;
+  groups.readHeader(flags);
+  while (groups.nextGroup(kind, payload)) {
+    if (kind == LinkRecordSymbols) {
+      if (std::exchange(hasSymbols, true))
+        groups.fail("two Symbols groups");
+      facts = payload;
+    } else if (kind & LinkRecordCritical) {
+      // A reader steps over a kind it does not know, but one that marks
+      // itself as changing what the object means.
+      groups.fail("unknown critical kind " + Twine(kind));
+    }
+  }
+  if (typed && !hasSymbols)
+    groups.fail("no Symbols group");
+  // The facts are read only where the whole container is valid.
+  Error e = groups.takeError();
+  if (!e)
+    e = readLinkFacts(facts, symbols);
+  if (e)
+    Err(symtab.ctx) << this << ": .llvm_link_records: " << std::move(e);
+}
+
+Error InputFile::readLinkFacts(StringRef facts, ArrayRef<Symbol *> symbols) {
+  COFFLinkRecordReader reader(facts);
+  uint64_t index, tag;
+  StringRef operands;
+  while (reader.nextFact(index, tag, operands)) {
+    if (index >= symbols.size())
+      reader.fail("fact of symbol " + Twine(index) +
+                  ", which the file does not have");
+    else if (tag & LinkRecordCritical)
+      reader.fail("unknown critical tag " + Twine(tag));
+  }
+  return reader.takeError();
 }
 
 const coff_section *ObjFile::getSection(uint32_t i) {
@@ -411,6 +463,11 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     return nullptr;
   }
 
+  if (name == ".llvm_link_records") {
+    linkRecordsSec = sec;
+    return nullptr;
+  }
+
   if (name == ".llvm.call-graph-profile") {
     callgraphSec = sec;
     return nullptr;
@@ -442,6 +499,12 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     c = make<SectionChunk>(this, sec);
   if (def)
     c->checksum = def->CheckSum;
+  for (const coff_relocation &rel : c->getRelocs())
+    if (rel.SymbolTableIndex >= coffObj->getNumberOfSymbols() &&
+        !relocationNamesNoSymbol(c->getMachine(), rel.Type))
+      Err(symtab.ctx) << this << ": relocation in " << name
+                      << " has invalid symbol index "
+                      << Twine(rel.SymbolTableIndex);
 
   // CodeView sections are stored to a different vector because they are not
   // linked in the regular manner.
@@ -556,7 +619,7 @@ void ObjFile::maybeAssociateSEHForMingw(
 
 Symbol *ObjFile::createRegular(COFFSymbolRef sym) {
   SectionChunk *sc = sparseChunks[sym.getSectionNumber()];
-  if (sym.isExternal()) {
+  if (sym.isExternal() || isDefinedWeakExternal(sym)) {
     StringRef name = check(coffObj->getSymbolName(sym));
     if (sc)
       return symtab.addRegular(this, name, sym.getGeneric(), sc,
@@ -587,7 +650,8 @@ void ObjFile::initializeSymbols() {
   uint32_t numSymbols = coffObj->getNumberOfSymbols();
   symbols.resize(numSymbols);
 
-  SmallVector<std::pair<Symbol *, const coff_aux_weak_external *>, 8>
+  SmallVector<
+      std::tuple<Symbol *, const coff_aux_weak_external *, Symbol::WeakKind>, 8>
       weakAliases;
   std::vector<uint32_t> pendingIndexes;
   pendingIndexes.reserve(numSymbols);
@@ -602,8 +666,17 @@ void ObjFile::initializeSymbols() {
     bool prevailingComdat;
     if (coffSym.isUndefined()) {
       symbols[i] = createUndefined(coffSym, false);
-    } else if (coffSym.isWeakExternal()) {
+    } else if (coffSym.isWeakExternal() &&
+               coffSym.getSectionNumber() == IMAGE_SYM_UNDEFINED) {
       auto aux = coffSym.getAux<coff_aux_weak_external>();
+      if (aux->TagIndex >= numSymbols) {
+        Err(ctx) << this << ": weak external "
+                 << check(coffObj->getSymbolName(coffSym))
+                 << " has invalid symbol index " << Twine(aux->TagIndex);
+        symbols[i] = createUndefined(coffSym, false);
+        i += coffSym.getNumberOfAuxSymbols();
+        continue;
+      }
       bool overrideLazy = true;
 
       // On ARM64EC, external function calls emit a pair of weak-dependency
@@ -628,8 +701,41 @@ void ObjFile::initializeSymbols() {
           overrideLazy = false;
         }
       }
+
+      // Weak externals bind as link.exe binds them, except GNU as's weak
+      // definition (a NOLIBRARY one whose default is defined), which binds as
+      // an ELF weak definition does. An earlier strong reference drops a
+      // NOLIBRARY or LIBRARY default, and an ANTI_DEPENDENCY one sets none for
+      // a name an earlier file mentioned.
+      Symbol *prior = symtab.find(check(coffObj->getSymbolName(coffSym)));
+      auto *priorUndef = dyn_cast_or_null<Undefined>(prior);
+      bool sets = true;
+      Symbol::WeakKind kind = Symbol::Alias;
+      switch (aux->Characteristics) {
+      case IMAGE_WEAK_EXTERN_SEARCH_NOLIBRARY:
+        if (check(coffObj->getSymbol(aux->TagIndex)).getSectionNumber() > 0) {
+          kind = Symbol::WeakDefinition;
+          if (prior && prior->isLazy())
+            symtab.warnWeakDefinition(prior, prior->getFile(), this);
+          break;
+        }
+        kind = Symbol::NoLibrary;
+        // A bitcode file's weak reference defers the undefined symbol.
+        sets = !priorUndef || priorUndef->weakAlias || prior->deferUndefined;
+        break;
+      case IMAGE_WEAK_EXTERN_SEARCH_LIBRARY:
+        kind = Symbol::Library;
+        overrideLazy = false;
+        sets = !priorUndef || priorUndef->weakAlias;
+        break;
+      case IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY:
+        kind = Symbol::AntiDependency;
+        sets = !prior || prior->isLazy() || symtab.isEC();
+        break;
+      }
       symbols[i] = createUndefined(coffSym, overrideLazy);
-      weakAliases.emplace_back(symbols[i], aux);
+      if (sets)
+        weakAliases.emplace_back(symbols[i], aux, kind);
     } else if (std::optional<Symbol *> optSym =
                    createDefined(coffSym, comdatDefs, prevailingComdat)) {
       symbols[i] = *optSym;
@@ -666,13 +772,8 @@ void ObjFile::initializeSymbols() {
     symbols[i] = createRegular(sym);
   }
 
-  for (auto &kv : weakAliases) {
-    Symbol *sym = kv.first;
-    const coff_aux_weak_external *aux = kv.second;
-    checkAndSetWeakAlias(symtab, this, sym, symbols[aux->TagIndex],
-                         aux->Characteristics ==
-                             IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY);
-  }
+  for (auto [sym, aux, kind] : weakAliases)
+    addWeakAlias(sym, symbols[aux->TagIndex], kind);
 
   // Free the memory used by sparseChunks now that symbol loading is finished.
   decltype(sparseChunks)().swap(sparseChunks);
@@ -681,6 +782,8 @@ void ObjFile::initializeSymbols() {
 Symbol *ObjFile::createUndefined(COFFSymbolRef sym, bool overrideLazy) {
   StringRef name = check(coffObj->getSymbolName(sym));
   Symbol *s = symtab.addUndefined(name, this, overrideLazy);
+  if (!sym.isWeakExternal())
+    symtab.addStrongReference(s);
 
   // Add an anti-dependency alias for undefined AMD64 symbols on the ARM64EC
   // target.
@@ -691,7 +794,7 @@ Symbol *ObjFile::createUndefined(COFFSymbolRef sym, bool overrideLazy) {
               getArm64ECMangledFunctionName(name)) {
         Symbol *m = symtab.addUndefined(saver().save(*mangledName), this,
                                         /*overrideLazy=*/false);
-        u->setWeakAlias(m, /*antiDep=*/true);
+        u->setWeakAlias(m, Symbol::AntiDependency);
       }
     }
   }
@@ -852,11 +955,13 @@ std::optional<Symbol *> ObjFile::createDefined(
 
     if (name == "@feat.00")
       feat00Flags = sym.getValue();
+    else if (name == "@comp.id" && sym.getValue() == LLVMCompId)
+      typed = symtab.ctx.typedImage = true;
     // Skip special symbols.
     if (ignoredSymbolName(name))
       return nullptr;
 
-    if (sym.isExternal())
+    if (sym.isExternal() || isDefinedWeakExternal(sym))
       return symtab.addAbsolute(name, sym);
     return make<DefinedAbsolute>(ctx, name, sym);
   }
@@ -866,31 +971,15 @@ std::optional<Symbol *> ObjFile::createDefined(
     return nullptr;
 
   if (sym.isEmptySectionDeclaration()) {
-    // As there is no coff_section in the object file for these, make a
-    // new virtual one, with everything zeroed out (i.e. an empty section),
-    // with only the name and characteristics set.
-    StringRef name = getName();
-    auto *hdr = make<coff_section>();
-    memset(hdr, 0, sizeof(*hdr));
-    strncpy(hdr->Name, name.data(),
-            std::min(name.size(), (size_t)COFF::NameSize));
-    // The Value field in a section symbol may contain the characteristics,
-    // or it may be zero, where we make something up (that matches what is
-    // used in .idata sections in the regular object files in import libraries).
-    if (sym.getValue())
-      hdr->Characteristics = sym.getValue() | IMAGE_SCN_ALIGN_4BYTES;
-    else
-      hdr->Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA |
-                             IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE |
-                             IMAGE_SCN_ALIGN_4BYTES;
-    auto *sc = make<SectionChunk>(this, hdr);
-    chunks.push_back(sc);
-
+    // The symbol names the section of that name another object defines,
+    // which the driver binds once every object is read.
     auto *symGen = cloneSymbol(sym);
     // Ignore the Value offset of these symbols, as it may be a bitmask.
     symGen->Value = 0;
-    return make<DefinedRegular>(this, /*name=*/"", /*isCOMDAT=*/false,
-                                /*isExternal=*/false, symGen, sc);
+    auto *d = make<DefinedRegular>(this, /*name=*/"", /*isCOMDAT=*/false,
+                                   /*isExternal=*/false, symGen);
+    ctx.sectionSymbols.push_back(d);
+    return d;
   }
 
   if (llvm::COFF::isReservedSectionNumber(sectionNumber))
@@ -1400,6 +1489,8 @@ BitcodeFile::~BitcodeFile() = default;
 
 void BitcodeFile::parse() {
   llvm::StringSaver &saver = lld::saver();
+  if (Triple(obj->getTargetTriple()).isWindowsItaniumOrNTPOSIXEnvironment())
+    typed = symtab.ctx.typedImage = true;
 
   std::vector<std::pair<Symbol *, bool>> comdat(obj->getComdatTable().size());
   for (size_t i = 0; i != obj->getComdatTable().size(); ++i)
@@ -1419,6 +1510,8 @@ void BitcodeFile::parse() {
       sym = symtab.addUndefined(symName, this, false);
       if (objSym.isWeak())
         sym->deferUndefined = true;
+      else
+        symtab.addStrongReference(sym);
       // If one LTO object file references (i.e. has an undefined reference to)
       // a symbol with an __imp_ prefix, the LTO compilation itself sees it
       // as unprefixed but with a dllimport attribute instead, and doesn't
@@ -1435,11 +1528,8 @@ void BitcodeFile::parse() {
     } else if (objSym.isCommon()) {
       sym = symtab.addCommon(this, symName, objSym.getCommonSize());
     } else if (objSym.isWeak() && objSym.isIndirect()) {
-      // Weak external.
+      // Weak external, whose alias is set once every symbol is read.
       sym = symtab.addUndefined(symName, this, true);
-      std::string fallback = std::string(objSym.getCOFFWeakExternalFallback());
-      Symbol *alias = symtab.addUndefined(saver.save(fallback));
-      checkAndSetWeakAlias(symtab, this, sym, alias, false);
     } else if (comdatIndex != -1) {
       if (symName == obj->getComdatTable()[comdatIndex].first) {
         sym = comdat[comdatIndex].first;
@@ -1458,13 +1548,54 @@ void BitcodeFile::parse() {
     if (objSym.isUsed())
       symtab.ctx.config.gcroot.push_back(sym);
   }
+
+  // A weak external is bound once every symbol is read. A weak declaration
+  // that names its alternate is a weak reference to it. An alias to a symbol
+  // the table lists is a weak external, which LTO does not link: the link
+  // binds it, and the references to it, to its target, which the object that
+  // LTO generates defines. An alias to a local symbol, which the table does
+  // not list, is a weak definition.
+  for (auto [objSym, sym] : llvm::zip(obj->symbols(), symbols)) {
+    if (!objSym.isWeak())
+      continue;
+    StringRef alt = objSym.getCOFFWeakExternalFallback();
+    if (objSym.isUndefined() && !alt.empty()) {
+      Symbol *alias = symtab.addUndefined(alt, this, false);
+      if (auto *u = dyn_cast<Undefined>(sym))
+        u->setWeakAlias(alias);
+      alias->isUsedInRegularObj = true;
+    } else if (!objSym.isIndirect()) {
+      continue;
+    } else if (Symbol *alias = symtab.find(alt)) {
+      addWeakAlias(sym, alias);
+      sym->isUsedInRegularObj = alias->isUsedInRegularObj = true;
+    } else if (isa<Undefined>(sym)) {
+      symtab.addRegular(this, sym->getName(), nullptr,
+                        objSym.isExecutable()
+                            ? &symtab.ctx.ltoTextSectionChunk.chunk
+                            : &symtab.ctx.ltoDataSectionChunk.chunk,
+                        0, true);
+    }
+  }
   directives = saver.save(obj->getCOFFLinkerOpts());
+
+  // A link fact names a symbol by its index among all the symbols of the
+  // bitcode, of which obj->symbols() holds the ones that take part in the
+  // link.
+  std::vector<Symbol *> named;
+  ArrayRef<int> indices = obj->getCOFFLinkFactSymbols();
+  for (int i : indices)
+    named.push_back(i < 0 ? nullptr : symbols[i]);
+  if (Error e = readLinkFacts(obj->getCOFFLinkFacts(), named))
+    Err(symtab.ctx) << this << ": link facts: " << std::move(e);
 }
 
 void BitcodeFile::parseLazy() {
+  // The names may be in a symbol table that obj builds, which LTO frees with
+  // obj, so the table keeps copies, as parse() does.
   for (const lto::InputFile::Symbol &sym : obj->symbols())
     if (!sym.isUndefined()) {
-      symtab.addLazyObject(this, sym.getName());
+      symtab.addLazyObject(this, saver().save(sym.getName()));
       if (!lazy)
         return;
     }
@@ -1557,28 +1688,36 @@ MachineTypes DLLFile::getMachineType() const {
   return machine == ARM64X ? ARM64 : machine;
 }
 
-void DLLFile::makeImport(DLLFile::Symbol *s) {
-  if (!seen.insert(s->symbolName).second)
-    return;
-
-  size_t impSize = s->dllName.size() + s->symbolName.size() + 2; // +2 for NULs
+ImportFile *ImportFile::create(COFFLinkerContext &ctx, MachineTypes machine,
+                               StringRef name, StringRef dll, ImportType type,
+                               ImportNameType nameType, StringRef exportAs,
+                               uint16_t hint) {
+  // +2 for NULs, and the name to import by and its NUL.
+  size_t impSize = dll.size() + name.size() + 2 +
+                   (exportAs.empty() ? 0 : exportAs.size() + 1);
   size_t size = sizeof(coff_import_header) + impSize;
   char *buf = bAlloc().Allocate<char>(size);
   memset(buf, 0, size);
-  char *p = buf;
-  auto *imp = reinterpret_cast<coff_import_header *>(p);
-  p += sizeof(*imp);
+  auto *imp = reinterpret_cast<coff_import_header *>(buf);
   imp->Sig2 = 0xFFFF;
-  imp->Machine = static_cast<uint16_t>(getMachineType());
+  imp->Machine = static_cast<uint16_t>(machine);
   imp->SizeOfData = impSize;
-  imp->OrdinalHint = 0; // Only linking by name
-  imp->TypeInfo = (s->nameType << 2) | s->importType;
+  imp->OrdinalHint = hint;
+  imp->TypeInfo = (nameType << 2) | type;
 
   // Write symbol name and DLL name.
-  memcpy(p, s->symbolName.data(), s->symbolName.size());
-  p += s->symbolName.size() + 1;
-  memcpy(p, s->dllName.data(), s->dllName.size());
-  MemoryBufferRef mbref = MemoryBufferRef(StringRef(buf, size), s->dllName);
-  ImportFile *impFile = make<ImportFile>(symtab.ctx, mbref);
-  symtab.ctx.driver.addFile(impFile);
+  char *p = buf + sizeof(*imp);
+  memcpy(p, name.data(), name.size());
+  p += name.size() + 1;
+  memcpy(p, dll.data(), dll.size());
+  if (!exportAs.empty())
+    memcpy(p + dll.size() + 1, exportAs.data(), exportAs.size());
+  return make<ImportFile>(ctx, MemoryBufferRef(StringRef(buf, size), dll));
+}
+
+void DLLFile::makeImport(DLLFile::Symbol *s) {
+  if (seen.insert(s->symbolName).second)
+    symtab.ctx.driver.addFile(
+        ImportFile::create(symtab.ctx, getMachineType(), s->symbolName,
+                           s->dllName, s->importType, s->nameType));
 }

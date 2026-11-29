@@ -300,7 +300,10 @@ InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
 }
 
 void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
-                             bool wholeArchive, bool lazy) {
+                             InputOpt inputOpt, bool lazy) {
+  bool wholeArchive =
+      inputOpt == InputOpt::WholeArchive ||
+      (inputOpt == InputOpt::None && ctx.config.wholeArchive);
   StringRef filename = mb->getBufferIdentifier();
 
   MemoryBufferRef mbref = takeBuffer(std::move(mb));
@@ -313,6 +316,8 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
   case file_magic::archive: {
     std::unique_ptr<Archive> file =
         CHECK(Archive::create(mbref), filename + ": failed to parse archive");
+    if (wholeArchiveNames.erase(sys::path::filename(filename).lower()))
+      wholeArchive = true;
 
     // On ARM64EC/ARM64X, the archive may contain both, potentially conflicting,
     // native and EC symbols in the symbol table. Regular archives handle this
@@ -320,22 +325,14 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
     // separate section, but it is not available for thin archives.
     // Work around this limitation by lazily parsing all thin archive members
     // instead of relying on the archive symbol table.
-    if (wholeArchive || (ctx.symtab.isEC() && file->isThin())) {
-      Archive *archive = file.get();
-      make<std::unique_ptr<Archive>>(std::move(file)); // take ownership
-
-      int memberIndex = 0;
-      for (MemoryBufferRef m : getArchiveMembers(ctx, archive)) {
-        if (!archive->isThin())
-          addArchiveBuffer(m, "<whole-archive>", filename, memberIndex++,
-                           !wholeArchive);
-        else
-          addThinArchiveBuffer(m, "<whole-archive>", !wholeArchive);
-      }
-
+    bool allMembers = wholeArchive || (ctx.symtab.isEC() && file->isThin());
+    auto *f = make<ArchiveFile>(ctx, mbref, file);
+    archives.push_back({f, inputOpt == InputOpt::None});
+    if (allMembers) {
+      f->addAllMembers(!wholeArchive);
       return;
     }
-    addFile(make<ArchiveFile>(ctx, mbref, file));
+    addFile(f);
     break;
   }
   case file_magic::bitcode:
@@ -451,8 +448,7 @@ void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
         Err(ctx) << msg << "; did you mean '" << nearest << "'";
     } else {
       handleReproFile(pathStr, inputOpt);
-      ctx.driver.addBuffer(std::move(mb), inputOpt == InputOpt::WholeArchive,
-                           lazy);
+      ctx.driver.addBuffer(std::move(mb), inputOpt, lazy);
     }
   });
 }
@@ -540,6 +536,26 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
   });
 }
 
+void LinkerDriver::addWholeArchives(StringRef lib) {
+  if (lib.empty()) {
+    for (auto [f, named] : archives)
+      if (named)
+        enqueueTask([file = f] { file->addAllMembers(/*lazy=*/false); });
+    return;
+  }
+  // lib is the first library of its file name read or queued, else the one
+  // found as /defaultlib finds one, but despite /nodefaultlib.
+  StringRef path = findLib(lib);
+  std::string name = sys::path::filename(path).lower();
+  if (!visitedLibs.count(name))
+    if (std::optional<StringRef> newPath = findFileIfNew(path))
+      return enqueuePath(*newPath, false, InputOpt::WholeArchive);
+  for (auto [f, named] : archives)
+    if (sys::path::filename(f->getName()).equals_insensitive(name))
+      return enqueueTask([file = f] { file->addAllMembers(/*lazy=*/false); });
+  wholeArchiveNames.insert(name);
+}
+
 bool LinkerDriver::isDecorated(StringRef sym) {
   return sym.starts_with("@") || sym.contains("@@") || sym.starts_with("?") ||
          (!ctx.config.mingw && sym.contains('@'));
@@ -611,6 +627,9 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
         enqueuePath(*path, false, InputOpt::DefaultLib);
       break;
+    case OPT_didatownsection:
+      ctx.config.didatOwnSection = true;
+      break;
     case OPT_entry:
       if (!arg->getValue()[0])
         Fatal(ctx) << "missing entry point symbol name";
@@ -656,6 +675,26 @@ void LinkerDriver::parseDirectives(InputFile *file) {
     }
     // Only add flags here that link.exe accepts in
     // `#pragma comment(linker, "/flag")`-generated sections.
+    case OPT_coffsecttopdbstrm:
+      parseSectionStream(arg->getValue());
+      break;
+    case OPT_icfsection:
+      ctx.config.icfSections.insert(arg->getValue());
+      break;
+    case OPT_includecoffsection:
+      ctx.config.includeCoffSections.insert(arg->getValue());
+      break;
+    case OPT_nofunctionpadsection:
+      ctx.config.noFunctionPadSections.insert(arg->getValue());
+      break;
+    case OPT_wholearchive_file:
+      addWholeArchives(arg->getValue());
+      break;
+    case OPT_wholearchive_flag:
+      // As in link.exe, it applies to the libraries the command line names.
+      ctx.config.wholeArchive = true;
+      addWholeArchives();
+      break;
     case OPT_editandcontinue:
     case OPT_guardsym:
     case OPT_throwingnew:
@@ -695,6 +734,8 @@ StringRef LinkerDriver::findFile(StringRef filename) {
         return saver().save(path.str());
     }
   }
+  if (addPendingWinSysRootLibSearchPaths())
+    return findFile(filename);
   return filename;
 }
 
@@ -784,6 +825,22 @@ void LinkerDriver::setMachine(MachineTypes machine) {
   }
 
   addWinSysRootLibSearchPaths();
+}
+
+// The MSVC and Windows SDK library directories come last in the search order,
+// so they matter only once a search misses every other path. Unless the
+// command line names them, detecting them, which can query the registry and
+// the Visual Studio setup COM server, waits for that miss.
+bool LinkerDriver::addPendingWinSysRootLibSearchPaths() {
+  // The directories depend on the machine type.
+  if (!pendingWinSysRootArgs ||
+      ctx.config.machine == IMAGE_FILE_MACHINE_UNKNOWN)
+    return false;
+  const opt::InputArgList &args = *std::exchange(pendingWinSysRootArgs, {});
+  size_t numSearchPaths = searchPaths.size();
+  detectWinSysRoot(args);
+  addWinSysRootLibSearchPaths();
+  return searchPaths.size() != numSearchPaths;
 }
 
 void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
@@ -878,6 +935,7 @@ void LinkerDriver::addClangLibSearchPaths(const std::string &argv0) {
 }
 
 void LinkerDriver::addWinSysRootLibSearchPaths() {
+  size_t numSearchPaths = searchPaths.size();
   if (!diaPath.empty()) {
     // The DIA SDK always uses the legacy vc arch, even in new MSVC versions.
     path::append(diaPath, "lib", archToLegacyVCArch(getArch()));
@@ -906,6 +964,8 @@ void LinkerDriver::addWinSysRootLibSearchPaths() {
 
   // Libraries specified by `/nodefaultlib:` may not be found in incomplete
   // search paths before lld infers a machine type from input files.
+  if (searchPaths.size() == numSearchPaths)
+    return;
   llvm::StringSet<> noDefaultLibs;
   for (auto &iter : ctx.config.noDefaultLibs)
     noDefaultLibs.insert(findLib(iter.first()).lower());
@@ -1074,6 +1134,78 @@ std::string LinkerDriver::getImportName(bool asLib) {
   }
 
   return std::string(out);
+}
+
+// Reads what mb, the link-records member of an import library, states: into
+// images its DLL and every image loaded with it, and into overrides the
+// overridable defaults that they define.
+static Error readLinkImages(MemoryBufferRef mb,
+                            std::vector<COFFLinkImage> &images,
+                            COFFLinkOverrides &overrides) {
+  Expected<std::unique_ptr<COFFObjectFile>> obj =
+      ObjectFile::createCOFFObjectFile(mb);
+  if (!obj)
+    return obj.takeError();
+  bool seen[2] = {};
+  for (const SectionRef &sec : (*obj)->sections()) {
+    Expected<StringRef> name = sec.getName();
+    if (!name)
+      return name.takeError();
+    if (*name != ".llvm_link_records")
+      continue;
+    Expected<StringRef> contents = sec.getContents();
+    if (!contents)
+      return contents.takeError();
+    COFFLinkRecordReader groups(*contents);
+    uint64_t flags, kind;
+    StringRef payload;
+    groups.readHeader(flags);
+    while (groups.nextGroup(kind, payload)) {
+      bool isImages = kind == LinkRecordImages;
+      if (!isImages && kind != LinkRecordOverrides) {
+        if (kind & LinkRecordCritical)
+          groups.fail("unknown critical kind " + Twine(kind));
+      } else if (std::exchange(seen[isImages], true)) {
+        groups.fail("two groups of kind " + Twine(kind));
+      } else if (Error e = isImages
+                               ? readCOFFLinkImages(payload, images)
+                               : readCOFFLinkOverrides(payload, overrides)) {
+        return e;
+      }
+    }
+    if (Error e = groups.takeError())
+      return e;
+  }
+  // An image is stated once, under one name.
+  StringSet<> names;
+  for (const COFFLinkImage &image : images)
+    if (!names.insert(image.Name.lower()).second)
+      return createStringError("two images named " + image.Name);
+  return Error::success();
+}
+
+const LinkerDriver::LinkImages &LinkerDriver::getLinkImages(StringRef path) {
+  auto [it, inserted] = linkImages.try_emplace(path);
+  LinkImages &lib = it->second;
+  if (!inserted)
+    return lib;
+  // A library of another linker has no such member, and states no image.
+  std::optional<MemoryBufferRef> mb;
+  for (auto [f, named] : archives)
+    if (f->getName() == path)
+      mb = f->findMember(LinkRecordsMemberSymbol);
+  if (!mb)
+    return lib;
+  COFFLinkOverrides overrides;
+  if (Error e = readLinkImages(*mb, lib.images, overrides)) {
+    Err(ctx) << path << ": link records: " << std::move(e);
+    lib.images.clear();
+    return lib;
+  }
+  for (auto [i, image] : llvm::enumerate(lib.images))
+    for (const COFFLinkImage::Entity &e : image.Kept)
+      lib.kept.try_emplace({uint32_t(i), e.Name}, &e);
+  return lib;
 }
 
 void LinkerDriver::createImportLibrary(bool asLib) {
@@ -1505,7 +1637,7 @@ void LinkerDriver::maybeExportMinGWSymbols(const opt::InputArgList &args) {
     AutoExporter exporter(symtab, excludedSymbols);
 
     for (auto *arg : args.filtered(OPT_wholearchive_file))
-      if (std::optional<StringRef> path = findFile(arg->getValue()))
+      if (std::optional<StringRef> path = findLib(arg->getValue()))
         exporter.addWholeArchive(*path);
 
     for (auto *arg : args.filtered(OPT_exclude_symbols)) {
@@ -1742,7 +1874,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       // Don't automatically deduce the lib path from the environment or MSVC
       // installations when operating in mingw mode. (This also makes LLD ignore
       // winsysroot and vctoolsdir arguments.)
-      detectWinSysRoot(args);
+      if (args.hasArg(OPT_winsysroot, OPT_vctoolsdir, OPT_winsdkdir))
+        detectWinSysRoot(args);
+      else
+        pendingWinSysRootArgs = &args;
       if (!args.hasArg(OPT_lldignoreenv, OPT_winsysroot, OPT_vctoolsdir,
                        OPT_vctoolsversion, OPT_winsdkdir, OPT_winsdkversion))
         addLibSearchPaths();
@@ -1983,8 +2118,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     parseVersion(arg->getValue(), &config->majorImageVersion,
                  &config->minorImageVersion);
 
-  // Handle /subsystem
-  if (auto *arg = args.getLastArg(OPT_subsystem))
+  // Handle /subsystem. As link.exe does, a later one without a version keeps
+  // the version an earlier one gave.
+  for (auto *arg : args.filtered(OPT_subsystem))
     parseSubsystem(arg->getValue(), &config->subsystem,
                    &config->majorSubsystemVersion,
                    &config->minorSubsystemVersion);
@@ -2151,8 +2287,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Add default section merging rules after user rules. User rules take
   // precedence, but we will emit a warning if there is a conflict.
-  parseMerge(".idata=.rdata");
-  parseMerge(".didat=.rdata");
+  config->merge.insert({".idata", ".rdata"});
+  config->merge.insert({".didat", ".rdata"});
   parseMerge(".edata=.rdata");
   parseMerge(".xdata=.rdata");
   parseMerge(".00cfg=.rdata");
@@ -2211,11 +2347,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /manifestinput
   for (auto *arg : args.filtered(OPT_manifestinput))
     config->manifestInput.push_back(arg->getValue());
-
-  if (!config->manifestInput.empty() &&
-      config->manifest != Configuration::Embed) {
-    Fatal(ctx) << "/manifestinput: requires /manifest:embed";
-  }
 
   // Handle /thinlto-distributor:<path>
   config->dtltoDistributor = args.getLastArgValue(OPT_thinlto_distributor);
@@ -2294,12 +2425,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->stdcallFixup =
       args.hasFlag(OPT_stdcall_fixup, OPT_stdcall_fixup_no, config->mingw);
   config->warnStdcallFixup = !args.hasArg(OPT_stdcall_fixup);
-  config->allowDuplicateWeak =
-      args.hasFlag(OPT_lld_allow_duplicate_weak,
-                   OPT_lld_allow_duplicate_weak_no, config->mingw);
 
   if (args.hasFlag(OPT_inferasanlibs, OPT_inferasanlibs_no, false))
     Warn(ctx) << "ignoring '/inferasanlibs', this flag is not supported";
+
+  if (args.hasArg(OPT_rpath))
+    Warn(ctx) << "ignoring '-rpath', a PE image has no run-time library "
+                 "search path";
 
   if (config->incremental && args.hasArg(OPT_profile)) {
     Warn(ctx) << "ignoring '/incremental' due to '/profile' specification";
@@ -2346,7 +2478,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   SmallSet<sys::fs::UniqueID, 0> wholeArchives;
   for (auto *arg : args.filtered(OPT_wholearchive_file))
-    if (std::optional<StringRef> path = findFile(arg->getValue()))
+    if (std::optional<StringRef> path = findLib(arg->getValue()))
       if (std::optional<sys::fs::UniqueID> id = getUniqueID(*path))
         wholeArchives.insert(*id);
 
@@ -2381,7 +2513,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         inLib = true;
         break;
       case OPT_wholearchive_file:
-        if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))
+        if (std::optional<StringRef> path =
+                findFileIfNew(findLib(arg->getValue())))
           enqueuePath(*path, inLib, InputOpt::WholeArchive);
         break;
       case OPT_INPUT:
@@ -2450,6 +2583,22 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /functionpadmin
   for (auto *arg : args.filtered(OPT_functionpadmin, OPT_functionpadmin_opt))
     parseFunctionPadMin(arg);
+
+  // Handle /coffsecttopdbstrm
+  for (auto *arg : args.filtered(OPT_coffsecttopdbstrm))
+    parseSectionStream(arg->getValue());
+
+  // Handle /icfsection
+  for (auto *arg : args.filtered(OPT_icfsection))
+    config->icfSections.insert(arg->getValue());
+
+  // Handle /includecoffsection
+  for (auto *arg : args.filtered(OPT_includecoffsection))
+    config->includeCoffSections.insert(arg->getValue());
+
+  // Handle /nofunctionpadsection
+  for (auto *arg : args.filtered(OPT_nofunctionpadsection))
+    config->noFunctionPadSections.insert(arg->getValue());
 
   // MS link.exe compatibility, at least 6 bytes of function padding is
   // required if hotpatchable
@@ -2578,6 +2727,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         }
       });
     }
+    if (args.hasArg(OPT_didatownsection))
+      config->didatOwnSection = true;
+    config->noOptDidat = args.hasArg(OPT_nooptdidat);
   }
 
   // Set default image name if neither /out or /def set it.
@@ -2648,6 +2800,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
+    // An object names this where it holds a record whose meaning a linker
+    // may not ignore, so that one which does not know the records fails.
+    symtab.addAbsolute("__llvm_link_records_v1", 0);
     if (symtab.machine == I386) {
       symtab.addAbsolute("___safe_se_handler_table", 0);
       symtab.addAbsolute("___safe_se_handler_count", 0);
@@ -2845,10 +3000,33 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (isArm64EC(config->machine))
     createECExportThunks();
 
+  // Define the section bounds that GNU linkers define.
+  if (config->mingw || ctx.typedImage)
+    ctx.forEachSymtab(
+        [](SymbolTable &symtab) { symtab.addStartStopSymbols(); });
+
   // Resolve remaining undefined symbols and warn about imported locals.
   std::vector<Undefined *> aliases;
   ctx.forEachSymtab(
       [&](SymbolTable &symtab) { symtab.resolveRemainingUndefines(aliases); });
+
+  // Bind each SECTION-class symbol to the first section of its name in an
+  // object of its object's name, as the members of an import library are.
+  if (!ctx.sectionSymbols.empty()) {
+    DenseMap<std::pair<StringRef, StringRef>, SectionChunk *> sections;
+    for (ObjFile *file : ctx.objFileInstances)
+      for (Chunk *c : file->getChunks())
+        if (auto *sc = dyn_cast<SectionChunk>(c))
+          sections.try_emplace({file->getName(), sc->getSectionName()}, sc);
+    for (DefinedRegular *d : ctx.sectionSymbols) {
+      if (SectionChunk *sc =
+              sections.lookup({d->getFile()->getName(), d->getName()}))
+        d->data = &sc->repl;
+      else
+        Err(ctx) << d->getFile() << ": no object named like it defines section "
+                 << d->getName();
+    }
+  }
 
   if (errorCount())
     return;
@@ -2962,15 +3140,31 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   });
 
+  // An executable that holds an object for Windows Itanium or NT-POSIX embeds
+  // its manifest, so that neither .local redirection nor a loose manifest
+  // changes what the loader binds, and a .res manifest merges into it.
+  bool embeds = ctx.typedImage && !config->dll;
+  if (embeds && config->manifest == Configuration::No)
+    Err(ctx) << "/manifest:no: an executable that holds an object for Windows "
+                "Itanium or NT-POSIX embeds its manifest; remove /manifest:no";
+  if (embeds && config->manifest == Configuration::Default)
+    config->manifest = Configuration::Embed;
+  if (!config->manifestInput.empty() &&
+      config->manifest != Configuration::Embed)
+    Fatal(ctx) << "/manifestinput: requires /manifest:embed";
+
   // Windows specific -- Create an embedded or side-by-side manifest.
   // /manifestdependency: enables /manifest unless an explicit /manifest:no is
   // also passed.
-  if (config->manifest == Configuration::Embed)
-    addBuffer(createManifestRes(), false, false);
-  else if (config->manifest == Configuration::SideBySide ||
-           (config->manifest == Configuration::Default &&
-            !config->manifestDependencies.empty()))
+  if (config->manifest == Configuration::Embed) {
+    if (embeds)
+      takeManifestResources();
+    addBuffer(createManifestRes(), InputOpt::None, false);
+  } else if (config->manifest == Configuration::SideBySide ||
+             (config->manifest == Configuration::Default &&
+              !config->manifestDependencies.empty())) {
     createSideBySideManifest();
+  }
 
   // Handle /order. We want to do this at this moment because we
   // need a complete list of comdat sections to warn on nonexistent

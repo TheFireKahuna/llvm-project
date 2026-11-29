@@ -2502,44 +2502,27 @@ ResourceSectionRef::getContents(const coff_resource_data_entry &Entry) {
 Error object::readCOFFLinkRecords(
     StringRef Contents, uint64_t &Flags,
     function_ref<Error(uint64_t Kind, StringRef Payload)> Group) {
-  DataExtractor Data(Contents, /*IsLittleEndian=*/true);
-  DataExtractor::Cursor C(0);
-  StringRef Magic = Data.getBytes(C, sizeof(COFF::LinkRecordsMagic));
-  uint64_t Version = Data.getULEB128(C);
-  Flags = Data.getULEB128(C);
-  if (C && Magic != StringRef(COFF::LinkRecordsMagic,
-                              sizeof(COFF::LinkRecordsMagic)))
-    return createStringError(object_error::parse_failed, "bad magic");
-  if (C && Version != COFF::LinkRecordsVersion)
-    return createStringError(object_error::parse_failed,
-                             "unknown version " + Twine(Version));
-  while (C && !Data.eof(C)) {
-    uint64_t Kind = Data.getULEB128(C);
-    // The size is read against the bytes that remain, so a group cannot claim
-    // more than its container holds.
-    StringRef Payload = Data.getBytes(C, Data.getULEB128(C));
-    if (C)
-      if (Error E = Group(Kind, Payload))
-        return E;
-  }
-  return C.takeError();
+  COFFLinkRecordReader Reader(Contents);
+  Reader.readHeader(Flags);
+  uint64_t Kind;
+  StringRef Payload;
+  while (Reader.nextGroup(Kind, Payload))
+    if (Error E = Group(Kind, Payload))
+      return E;
+  return Reader.takeError();
 }
 
 Error object::readCOFFLinkFacts(
     StringRef Facts,
     function_ref<Error(uint64_t Symbol, uint64_t Tag, StringRef Operands)>
         Fact) {
-  DataExtractor Data(Facts, /*IsLittleEndian=*/true);
-  DataExtractor::Cursor C(0);
-  while (C && !Data.eof(C)) {
-    uint64_t Symbol = Data.getULEB128(C);
-    uint64_t Tag = Data.getULEB128(C);
-    StringRef Operands = Data.getBytes(C, Data.getULEB128(C));
-    if (C)
-      if (Error E = Fact(Symbol, Tag, Operands))
-        return E;
-  }
-  return C.takeError();
+  COFFLinkRecordReader Reader(Facts);
+  uint64_t Symbol, Tag;
+  StringRef Operands;
+  while (Reader.nextFact(Symbol, Tag, Operands))
+    if (Error E = Fact(Symbol, Tag, Operands))
+      return E;
+  return Reader.takeError();
 }
 
 Error object::readCOFFSiteFacts(

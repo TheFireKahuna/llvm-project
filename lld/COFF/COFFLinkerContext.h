@@ -62,6 +62,13 @@ public:
   std::vector<ObjFile *> objFileInstances;
   std::map<std::string, PDBInputFile *> pdbInputFileInstances;
   std::vector<ImportFile *> importFileInstances;
+  // SECTION-class symbols that name a section another object defines.
+  std::vector<DefinedRegular *> sectionSymbols;
+
+  // Whether the image holds a typed object, and so is one that the loader and
+  // the image's own start-up bind as such objects' relocation types and
+  // records say.
+  bool typedImage = false;
   std::int64_t consumedInputsSize = 0;
 
   MergeChunk *mergeChunkInstances[Log2MaxSectionAlignment + 1] = {};

@@ -57,16 +57,25 @@ def export  : P<"export", "Export a function">;
 // No help text because /failifmismatch is not intended to be used by the user.
 def failifmismatch : P<"failifmismatch", "">;
 def filealign : P<"filealign", "Section alignment in the output file">;
+def coffsecttopdbstrm : P<"coffsecttopdbstrm",
+    "Move the named section into a named PDB stream">,
+    MetaVarName<"<section>=<stream>">;
 def functionpadmin : F<"functionpadmin">;
 def functionpadmin_opt : P<"functionpadmin",
     "Prepares an image for hotpatching">;
+def nofunctionpadsection : P<"nofunctionpadsection",
+    "Do not pad the functions of the named output section">;
 def dependentloadflag : F<"dependentloadflag">;
 def dependentloadflag_opt : P<"dependentloadflag",
     "Sets the default load flags used to resolve the statically linked imports of a module">;
 def guard   : P<"guard", "Control flow guard">;
 def heap    : P<"heap", "Size of the heap">;
+def icfsection : P<"icfsection",
+    "Let /opt:icf fold the read-only data of the named section">;
 def ignore : P<"ignore", "Specify warning codes to ignore">;
 def implib  : P<"implib", "Import library name">;
+def includecoffsection : P<"includecoffsection",
+    "Keep the named section under /opt:ref">;
 def noimplib : F<"noimplib">,
     HelpText<"Don't output an import lib">;
 def lib : F<"lib">,
@@ -157,6 +166,8 @@ def defarm64native
 def debug : F<"debug">, HelpText<"Embed a symbol table in the image">;
 def debug_opt : P<"debug", "Embed a symbol table in the image with option">;
 def debugtype : P<"debugtype", "Debug Info Options">;
+def didatownsection : F<"didatownsection">,
+    HelpText<"Protect the delay-load IAT in its own .didat section">;
 def dll : F<"dll">, HelpText<"Create a DLL">;
 def driver : F<"driver">, HelpText<"Generate a Windows NT Kernel Mode Driver">;
 def driver_wdm : F<"driver:wdm">,
@@ -169,6 +180,8 @@ def nodefaultlib_all : F<"nodefaultlib">,
     HelpText<"Remove all default libraries">;
 def noentry : F<"noentry">,
     HelpText<"Don't add reference to DllMainCRTStartup; only valid with /dll">;
+def nooptdidat : F<"nooptdidat">,
+    HelpText<"Leave the delay-load IAT unprotected in .data">;
 def profile : F<"profile">;
 def repro : F<"Brepro">,
     HelpText<"Use a hash of the executable as the PE header timestamp">;
@@ -271,6 +284,9 @@ def pdb_source_path : P<"pdbsourcepath",
     "Base path used to make relative source file path absolute in PDB">;
 def rsp_quoting : Joined<["--"], "rsp-quoting=">,
   HelpText<"Quoting style for response files, 'windows' (default) or 'posix'">;
+def rpath : Separate<["--", "-"], "rpath">, MetaVarName<"<dir>">,
+  HelpText<"Ignored: a PE image has no run-time library search path">;
+def : Joined<["--", "-"], "rpath=">, Alias<rpath>;
 def start_lib : F<"start-lib">,
   HelpText<"Start group of objects treated as if they were in a library">;
 defm stdcall_fixup : B_priv<"stdcall-fixup">;

@@ -15,6 +15,7 @@
 #include "Symbols.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
+#include "lld/Common/Strings.h"
 #include "lld/Common/Timer.h"
 #include "llvm/DebugInfo/DIContext.h"
 #include "llvm/IR/LLVMContext.h"
@@ -246,8 +247,7 @@ void SymbolTable::reportUndefinedSymbol(const UndefinedDiag &undefDiag) {
 
 void SymbolTable::loadMinGWSymbols() {
   std::vector<Symbol *> undefs;
-  for (auto &i : symMap) {
-    Symbol *sym = i.second;
+  for (Symbol *sym : getSymbols()) {
     auto *undef = dyn_cast<Undefined>(sym);
     if (!undef)
       continue;
@@ -341,7 +341,7 @@ bool SymbolTable::handleMinGWAutomaticImport(Symbol *sym, StringRef name) {
     impSize = sizeof(DefinedRegular);
   } else {
     Warn(ctx) << "unable to automatically import " << name << " from "
-              << imp->getName() << " from " << cast<DefinedRegular>(imp)->file
+              << imp->getName() << " from " << imp->getFile()
               << "; unexpected symbol type";
     return false;
   }
@@ -427,8 +427,7 @@ void SymbolTable::reportProblemSymbols(
 
 void SymbolTable::reportUnresolvable() {
   SmallPtrSet<Symbol *, 8> undefs;
-  for (auto &i : symMap) {
-    Symbol *sym = i.second;
+  for (Symbol *sym : getSymbols()) {
     auto *undef = dyn_cast<Undefined>(sym);
     if (!undef || sym->deferUndefined)
       continue;
@@ -452,13 +451,71 @@ void SymbolTable::reportUnresolvable() {
   reportProblemSymbols(undefs, /*localImports=*/nullptr, true);
 }
 
+void SymbolTable::addStartStopSymbols() {
+  MapVector<StringRef, SectionRun> runs;
+  for (Symbol *sym : getSymbols()) {
+    StringRef name = sym->getName();
+    if (!isa<Undefined>(sym) || !sym->isUsedInRegularObj ||
+        (machine == I386 && !name.consume_front("_")))
+      continue;
+    if (is_contained({"_etext", "etext", "_edata", "edata", "_end", "end"},
+                     name)) {
+      // A plain reference, or a weak one, which resolves to its zero default.
+      auto *alias = cast<Undefined>(sym)->getWeakAlias();
+      auto *abs = dyn_cast_or_null<DefinedAbsolute>(alias);
+      if (alias && !(abs && abs->getVA() == 0))
+        continue;
+      if (!alias)
+        replaceSymbol<DefinedSynthetic>(sym, sym->getName(), nullptr);
+      boundarySymbols.push_back(sym);
+      continue;
+    }
+    bool isStop = name.consume_front("__stop_");
+    if ((isStop || name.consume_front("__start_")) &&
+        isValidCIdentifier(name)) {
+      SectionRun &run = runs[name];
+      run.name = name;
+      (isStop ? run.stop : run.start) = sym;
+    }
+  }
+  if (runs.empty())
+    return;
+
+  for (Chunk *c : ctx.driver.getChunks())
+    if (auto *sc = dyn_cast<SectionChunk>(c); sc && &sc->file->symtab == this)
+      if (auto it = runs.find(sc->getSectionName().split('$').first);
+          it != runs.end())
+        it->second.chunks.push_back(sc);
+
+  for (SectionRun &run : llvm::make_second_range(runs)) {
+    // With no section to bound, the reference stays undefined.
+    if (run.chunks.empty())
+      continue;
+    if (!run.start || !run.stop) {
+      std::string other = (run.start ? "__stop_" : "__start_") + run.name.str();
+      if (isa_and_nonnull<Defined>(find(mangle(other)))) {
+        Err(ctx) << (run.start ? run.start : run.stop)->getName()
+                 << " cannot be defined by the linker: " << mangle(other)
+                 << " is defined by an input";
+        continue;
+      }
+    }
+    for (Symbol *sym : {run.start, run.stop})
+      if (sym)
+        replaceSymbol<DefinedSynthetic>(sym, sym->getName(), nullptr);
+    // Folding a section of the run away would drop an entry.
+    for (SectionChunk *sc : run.chunks)
+      sc->keepDistinct = true;
+    sectionRuns.push_back(std::move(run));
+  }
+}
+
 void SymbolTable::resolveRemainingUndefines(std::vector<Undefined *> &aliases) {
   llvm::TimeTraceScope timeScope("Resolve remaining undefined symbols");
   SmallPtrSet<Symbol *, 8> undefs;
   DenseMap<Symbol *, Symbol *> localImports;
 
-  for (auto &i : symMap) {
-    Symbol *sym = i.second;
+  for (Symbol *sym : getSymbols()) {
     auto *undef = dyn_cast<Undefined>(sym);
     if (!undef)
       continue;
@@ -512,12 +569,15 @@ void SymbolTable::resolveRemainingUndefines(std::vector<Undefined *> &aliases) {
     if (ctx.config.autoImport && handleMinGWAutomaticImport(sym, name))
       continue;
 
-    // Remaining undefined symbols are not fatal if /force is specified.
-    // They are replaced with dummy defined symbols.
-    if (ctx.config.forceUnresolved)
-      replaceSymbol<DefinedAbsolute>(sym, ctx, name, 0);
     undefs.insert(sym);
   }
+
+  // Remaining undefined symbols are not fatal if /force is specified. They are
+  // replaced with dummy defined symbols once none is left to automatically
+  // import X, which would otherwise find __imp_X's dummy.
+  if (ctx.config.forceUnresolved)
+    for (Symbol *sym : undefs)
+      replaceSymbol<DefinedAbsolute>(sym, ctx, sym->getName(), 0);
 
   reportProblemSymbols(
       undefs, ctx.config.warnLocallyDefinedImported ? &localImports : nullptr,
@@ -525,19 +585,27 @@ void SymbolTable::resolveRemainingUndefines(std::vector<Undefined *> &aliases) {
 }
 
 std::pair<Symbol *, bool> SymbolTable::insert(StringRef name) {
-  bool inserted = false;
-  Symbol *&sym = symMap[CachedHashStringRef(name)];
-  if (!sym) {
-    sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
-    sym->isUsedInRegularObj = false;
-    sym->pendingArchiveLoad = false;
-    sym->canInline = true;
-    inserted = true;
+  CachedHashStringRef key(name);
+  auto [it, inserted] = symMap.try_emplace(key, symVector.size());
+  if (!inserted)
+    return {symVector[it->second], false};
 
-    if (isEC() && name.starts_with("EXP+"))
-      expSymbols.push_back(sym);
+  Symbol *sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+  sym->isUsedInRegularObj = false;
+  sym->pendingArchiveLoad = false;
+  sym->canInline = true;
+  symVector.push_back(sym);
+  if (isEC() && name.starts_with("EXP+"))
+    expSymbols.push_back(sym);
+
+  if (!archiveSymbols.empty()) {
+    auto ai = archiveSymbols.find(key);
+    if (ai != archiveSymbols.end()) {
+      replaceSymbol<LazyArchive>(sym, ai->second.first, ai->second.second);
+      return {sym, false};
+    }
   }
-  return {sym, inserted};
+  return {sym, true};
 }
 
 std::pair<Symbol *, bool> SymbolTable::insert(StringRef name, InputFile *file) {
@@ -688,12 +756,40 @@ Symbol *SymbolTable::addUndefined(StringRef name, InputFile *f,
                                   bool overrideLazy) {
   auto [s, wasInserted] = insert(name, f);
   if (wasInserted || (s->isLazy() && overrideLazy)) {
+    // A strong reference to a weak external still finds the archive symbol.
+    if (auto *l = dyn_cast<LazyArchive>(s))
+      archiveSymbols.try_emplace(CachedHashStringRef(l->sym.getName()), l->file,
+                                 l->sym);
+    else if (auto *l = dyn_cast<LazyObject>(s))
+      lazyObjects.try_emplace(CachedHashStringRef(l->getName()), l->file);
     replaceSymbol<Undefined>(s, name);
     return s;
   }
   if (s->isLazy())
     forceLazy(s);
   return s;
+}
+
+// A strong reference drops a NOLIBRARY or LIBRARY weak alias and loads the
+// archive member or lazy object the weak external kept out, and makes an
+// import that it names one the loader binds.
+void SymbolTable::addStrongReference(Symbol *s) {
+  auto *u = dyn_cast<Undefined>(s);
+  if (!u || !u->weakAlias ||
+      (u->weakKind != Symbol::NoLibrary && u->weakKind != Symbol::Library))
+    return;
+  u->setWeakAlias(nullptr);
+  if (s->pendingArchiveLoad)
+    return;
+  CachedHashStringRef key(s->getName());
+  if (auto it = archiveSymbols.find(key); it != archiveSymbols.end()) {
+    s->pendingArchiveLoad = true;
+    it->second.first->addMember(it->second.second);
+  } else if (InputFile *f = lazyObjects.lookup(key); f && f->lazy) {
+    s->pendingArchiveLoad = true;
+    f->lazy = false;
+    ctx.driver.addFile(f);
+  }
 }
 
 Symbol *SymbolTable::addGCRoot(StringRef name, bool aliasEC) {
@@ -712,14 +808,14 @@ Symbol *SymbolTable::addGCRoot(StringRef name, bool aliasEC) {
       auto u = dyn_cast<Undefined>(b);
       if (u && !u->weakAlias) {
         Symbol *t = addUndefined(saver().save(*mangledName));
-        u->setWeakAlias(t, true);
+        u->setWeakAlias(t, Symbol::AntiDependency);
       }
     } else if (std::optional<std::string> demangledName =
                    getArm64ECDemangledFunctionName(name)) {
       Symbol *us = addUndefined(saver().save(*demangledName));
       auto u = dyn_cast<Undefined>(us);
       if (u && !u->weakAlias)
-        u->setWeakAlias(b, true);
+        u->setWeakAlias(b, Symbol::AntiDependency);
     }
   }
   return b;
@@ -757,25 +853,55 @@ bool checkLazyECPair(SymbolTable *symtab, StringRef name, InputFile *f) {
   if (sym->pendingArchiveLoad)
     return false;
   if (auto u = dyn_cast<Undefined>(sym))
-    return !u->weakAlias || u->isAntiDep;
+    return !u->weakAlias || u->isAntiDep();
   // If the symbol is lazy, allow it only if it originates from the same
   // archive.
   auto lazy = dyn_cast<T>(sym);
   return lazy && lazy->file == f;
 }
 
+// Returns whether the definition f offers for s is loaded. A weak alias keeps
+// it out, except a LIBRARY one and an ARM64EC anti-dependency.
+bool SymbolTable::loadsLazy(Symbol *s, InputFile *f) {
+  auto *u = dyn_cast<Undefined>(s);
+  if (!u || s->pendingArchiveLoad)
+    return false;
+  if (!u->weakAlias || u->isECAlias(machine) || u->weakKind == Symbol::Library)
+    return true;
+  if (u->weakKind == Symbol::WeakDefinition)
+    warnWeakDefinition(s, f, u->weakAlias->getFile());
+  return false;
+}
+
+// GNU ld loads an archive member that defines a weak definition's name.
+void SymbolTable::warnWeakDefinition(Symbol *s, InputFile *lazy,
+                                     InputFile *weak) {
+  Warn(ctx) << lazy << " defines " << toString(ctx, *s)
+            << ", whose weak definition in " << weak << " is used";
+}
+
 void SymbolTable::addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym) {
   StringRef name = sym.getName();
   if (isEC() && !checkLazyECPair<LazyArchive>(this, name, f))
     return;
-  auto [s, wasInserted] = insert(name);
-  if (wasInserted) {
-    replaceSymbol<LazyArchive>(s, f, sym);
+  CachedHashStringRef key(name);
+  auto it = symMap.find(key);
+  if (it == symMap.end()) {
+    // Hybrid links check each lazy symbol against its counterpart as they
+    // enter it, and before the machine is known the link may become one.
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_UNKNOWN || ctx.hybridSymtab)
+      replaceSymbol<LazyArchive>(insert(name).first, f, sym);
+    else
+      archiveSymbols.try_emplace(key, f, sym);
     return;
   }
-  auto *u = dyn_cast<Undefined>(s);
-  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+  Symbol *s = symVector[it->second];
+  if (!loadsLazy(s, f)) {
+    // A later strong reference to a weak external finds the member.
+    if (isa<Undefined>(s))
+      archiveSymbols.try_emplace(key, f, sym);
     return;
+  }
   s->pendingArchiveLoad = true;
   f->addMember(sym);
 }
@@ -789,9 +915,11 @@ void SymbolTable::addLazyObject(InputFile *f, StringRef n) {
     replaceSymbol<LazyObject>(s, f, n);
     return;
   }
-  auto *u = dyn_cast<Undefined>(s);
-  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+  if (!loadsLazy(s, f)) {
+    if (isa<Undefined>(s))
+      lazyObjects.try_emplace(CachedHashStringRef(n), f);
     return;
+  }
   s->pendingArchiveLoad = true;
   f->lazy = false;
   ctx.driver.addFile(f);
@@ -804,8 +932,7 @@ void SymbolTable::addLazyDLLSymbol(DLLFile *f, DLLFile::Symbol *sym,
     replaceSymbol<LazyDLLSymbol>(s, f, sym, n);
     return;
   }
-  auto *u = dyn_cast<Undefined>(s);
-  if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+  if (!loadsLazy(s, f))
     return;
   s->pendingArchiveLoad = true;
   f->makeImport(sym);
@@ -988,29 +1115,42 @@ void SymbolTable::addLibcall(StringRef name) {
   }
 }
 
-Symbol *SymbolTable::find(StringRef name) const {
-  return symMap.lookup(CachedHashStringRef(name));
+Symbol *SymbolTable::find(StringRef name) {
+  CachedHashStringRef key(name);
+  if (auto it = symMap.find(key); it != symMap.end())
+    return symVector[it->second];
+  // An archive's symbol enters under the archive's copy of the name, which
+  // outlives the link.
+  auto it = archiveSymbols.find(key);
+  return it == archiveSymbols.end() ? nullptr : insert(it->first.val()).first;
 }
 
-Symbol *SymbolTable::findUnderscore(StringRef name) const {
+Symbol *SymbolTable::findUnderscore(StringRef name) {
   if (machine == I386)
     return find(("_" + name).str());
   return find(name);
 }
 
+std::vector<Symbol *>
+SymbolTable::findAll(function_ref<bool(StringRef)> match) {
+  for (auto &i : archiveSymbols)
+    if (match(i.first.val()))
+      insert(i.first.val());
+  std::vector<Symbol *> syms;
+  for (Symbol *sym : symVector)
+    if (match(sym->getName()))
+      syms.push_back(sym);
+  return syms;
+}
+
 // Return all symbols that start with Prefix, possibly ignoring the first
 // character of Prefix or the first character symbol.
 std::vector<Symbol *> SymbolTable::getSymsWithPrefix(StringRef prefix) {
-  std::vector<Symbol *> syms;
-  for (auto pair : symMap) {
-    StringRef name = pair.first.val();
-    if (name.starts_with(prefix) || name.starts_with(prefix.drop_front()) ||
-        name.drop_front().starts_with(prefix) ||
-        name.drop_front().starts_with(prefix.drop_front())) {
-      syms.push_back(pair.second);
-    }
-  }
-  return syms;
+  return findAll([&](StringRef name) {
+    return name.starts_with(prefix) || name.starts_with(prefix.drop_front()) ||
+           name.drop_front().starts_with(prefix) ||
+           name.drop_front().starts_with(prefix.drop_front());
+  });
 }
 
 Symbol *SymbolTable::findMangle(StringRef name) {
@@ -1151,14 +1291,7 @@ void SymbolTable::addUndefinedGlob(StringRef arg) {
     return;
   }
 
-  SmallVector<Symbol *, 0> syms;
-  forEachSymbol([&syms, &pat](Symbol *sym) {
-    if (pat->match(sym->getName())) {
-      syms.push_back(sym);
-    }
-  });
-
-  for (Symbol *sym : syms)
+  for (Symbol *sym : findAll([&](StringRef name) { return pat->match(name); }))
     addGCRoot(sym->getName());
 }
 
@@ -1328,9 +1461,27 @@ void SymbolTable::assignExportOrdinals() {
   for (Export &e : exports)
     if (e.ordinal == 0)
       e.ordinal = ++max;
-  if (max > std::numeric_limits<uint16_t>::max())
-    Fatal(ctx) << "too many exported symbols (got " << max << ", max "
-               << Twine(std::numeric_limits<uint16_t>::max()) << ")";
+  if (max <= std::numeric_limits<uint16_t>::max())
+    return;
+
+  // Name the files that define the most exported symbols, which are where the
+  // export set has to be narrowed.
+  MapVector<InputFile *, uint32_t> counts;
+  for (Export &e : exports)
+    if (e.sym)
+      ++counts[e.sym->getFile()];
+  auto byCount = counts.takeVector();
+  llvm::stable_sort(byCount, [](const auto &a, const auto &b) {
+    return a.second > b.second;
+  });
+  auto diag = Fatal(ctx);
+  diag << "too many exported symbols (got " << max << ", max "
+       << Twine(std::numeric_limits<uint16_t>::max()) << ")";
+  constexpr size_t maxFiles = 10;
+  for (const auto &[file, count] : ArrayRef(byCount).take_front(maxFiles))
+    diag << "\n>>> " << count << " defined in " << file;
+  if (byCount.size() > maxFiles)
+    diag << "\n>>> and " << byCount.size() - maxFiles << " more files";
 }
 
 void SymbolTable::parseModuleDefs(StringRef path) {
@@ -1419,7 +1570,7 @@ void SymbolTable::resolveAlternateNames() {
         // On ARM64EC, anti-dependency aliases are treated as undefined
         // symbols unless a demangled symbol aliases a defined one, which
         // is part of the implementation.
-        if (!isEC() || !u->isAntiDep)
+        if (!isEC() || !u->isAntiDep())
           continue;
         if (!isa<Undefined>(u->weakAlias) &&
             !isArm64ECMangledFunctionName(u->getName()))
@@ -1433,7 +1584,7 @@ void SymbolTable::resolveAlternateNames() {
       if (!toSym)
         continue;
       auto toUndef = dyn_cast<Undefined>(toSym);
-      if (toUndef && (!toUndef->weakAlias || toUndef->isAntiDep))
+      if (toUndef && (!toUndef->weakAlias || toUndef->isAntiDep()))
         continue;
       toSym->isUsedInRegularObj = true;
       if (toSym->isLazy())

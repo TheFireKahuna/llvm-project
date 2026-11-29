@@ -13,6 +13,10 @@
 #include "SymbolTable.h"
 #include "lld/Common/LLVM.h"
 #include "lld/Common/Reproduce.h"
+#include "lld/Common/VersionScript.h"
+#include "llvm/ADT/CachedHashString.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Object/Archive.h"
@@ -84,9 +88,19 @@ public:
 
   void addClangLibSearchPaths(const std::string &argv0);
 
-  // Used by ArchiveFile to enqueue members.
+  // Used by ArchiveFile to enqueue and add members.
   void enqueueArchiveMember(const Archive::Child &c, const Archive::Symbol &sym,
                             StringRef parentName);
+  void addArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
+                        StringRef parentName, uint64_t offsetInArchive,
+                        bool lazy);
+  void addThinArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
+                            bool lazy);
+
+  // Loads every member of lib, as /wholearchive:lib in a directive does,
+  // whenever lib is read; without lib, of the libraries the command line named
+  // that were read before, as a bare /wholearchive in a directive does.
+  void addWholeArchives(StringRef lib = "");
 
   enum class InputOpt { None, DefaultLib, WholeArchive };
   void enqueuePDB(StringRef Path) { enqueuePath(Path, false); }
@@ -113,6 +127,11 @@ private:
 
   // Determines the location of the sysroot based on `args`, environment, etc.
   void detectWinSysRoot(const llvm::opt::InputArgList &args);
+
+  // Detects the MSVC and Windows SDK library directories if that waits for a
+  // search to miss and the machine type is known, and appends them to the
+  // search paths. Returns whether it added any.
+  bool addPendingWinSysRootLibSearchPaths();
 
   // Adds various search paths based on the sysroot.  Must only be called once
   // config.machine has been set.
@@ -179,13 +198,25 @@ private:
 
   std::set<std::string> visitedLibs;
 
-  void addBuffer(std::unique_ptr<MemoryBuffer> mb, bool wholeArchive,
+  // The libraries read, and whether the command line named them; and the file
+  // names of those queued that a directive loads whole.
+  std::vector<std::pair<ArchiveFile *, bool>> archives;
+  llvm::StringSet<> wholeArchiveNames;
+  // The images that an import library's link records state, and the entities
+  // each keeps by the image's index and the entity's name.
+  struct LinkImages {
+    std::vector<llvm::object::COFFLinkImage> images;
+    llvm::DenseMap<std::pair<uint32_t, StringRef>,
+                   const llvm::object::COFFLinkImage::Entity *>
+        kept;
+  };
+  // The link records of the import library at path, read once, which enters
+  // the overridable defaults that they state.
+  const LinkImages &getLinkImages(StringRef path);
+  llvm::StringMap<LinkImages> linkImages;
+
+  void addBuffer(std::unique_ptr<MemoryBuffer> mb, InputOpt inputOpt,
                  bool lazy);
-  void addArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
-                        StringRef parentName, uint64_t offsetInArchive,
-                        bool lazy);
-  void addThinArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
-                            bool lazy);
 
   void enqueueTask(std::function<void()> task);
   bool run();
@@ -193,9 +224,17 @@ private:
   std::list<std::function<void()>> taskQueue;
   std::vector<MemoryBufferRef> resources;
 
+  // The manifests that .res inputs give an executable holding an object for
+  // Windows Itanium or NT-POSIX, which merge into the one it embeds.
+  std::vector<MemoryBufferRef> resourceManifests;
+
   llvm::DenseSet<StringRef> excludedSymbols;
 
   COFFLinkerContext &ctx;
+
+  // The arguments to detect the MSVC and Windows SDK library directories from
+  // once a search misses the other paths.
+  const llvm::opt::InputArgList *pendingWinSysRootArgs = nullptr;
 
   llvm::ToolsetLayout vsLayout = llvm::ToolsetLayout::OlderVS;
   std::string vcToolChainPath;
@@ -228,6 +267,7 @@ private:
   void parseMerge(StringRef);
   void parsePDBPageSize(StringRef);
   void parseSection(StringRef);
+  void parseSectionStream(StringRef);
   void parseSectionLayout(StringRef);
 
   void parseSameAddress(StringRef);
@@ -252,6 +292,7 @@ private:
 
   // Create a resource file containing a manifest XML.
   std::unique_ptr<MemoryBuffer> createManifestRes();
+  void takeManifestResources();
   void createSideBySideManifest();
   std::string createDefaultXml();
   std::string createManifestXmlWithInternalMt(StringRef defaultXml);

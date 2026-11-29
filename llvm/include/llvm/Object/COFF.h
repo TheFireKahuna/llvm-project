@@ -23,6 +23,7 @@
 #include "llvm/Support/BinaryByteStream.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/DataExtractor.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/TargetParser/SubtargetFeature.h"
@@ -1545,6 +1546,68 @@ class SectionStrippedError
     : public ErrorInfo<SectionStrippedError, BinaryError> {
 public:
   SectionStrippedError() { setErrorCode(object_error::section_stripped); }
+};
+
+/// Steps through the groups of a link-record container, the contents of a
+/// .llvm_link_records section, or through the facts of a Symbols group or of
+/// bitcode. A caller that finds an item invalid fails the reader, which then
+/// gives no more; takeError() returns the first failure, the caller's or that
+/// of a container that is not well formed.
+class COFFLinkRecordReader {
+public:
+  explicit COFFLinkRecordReader(StringRef Bytes)
+      : Data(Bytes, /*IsLittleEndian=*/true) {}
+
+  /// Reads a container's magic, version and flags.
+  void readHeader(uint64_t &Flags) {
+    StringRef Magic = Data.getBytes(C, sizeof(COFF::LinkRecordsMagic));
+    uint64_t Version = Data.getULEB128(C);
+    Flags = Data.getULEB128(C);
+    if (!C)
+      return;
+    if (Magic !=
+        StringRef(COFF::LinkRecordsMagic, sizeof(COFF::LinkRecordsMagic)))
+      fail("bad magic");
+    else if (Version != COFF::LinkRecordsVersion)
+      fail("unknown version " + Twine(Version));
+  }
+
+  bool nextGroup(uint64_t &Kind, StringRef &Payload) {
+    if (!hasMore())
+      return false;
+    Kind = Data.getULEB128(C);
+    // The size is read against the bytes that remain, so a group cannot claim
+    // more than its container holds.
+    Payload = Data.getBytes(C, Data.getULEB128(C));
+    return bool(C);
+  }
+
+  bool nextFact(uint64_t &Symbol, uint64_t &Tag, StringRef &Operands) {
+    if (!hasMore())
+      return false;
+    Symbol = Data.getULEB128(C);
+    Tag = Data.getULEB128(C);
+    Operands = Data.getBytes(C, Data.getULEB128(C));
+    return bool(C);
+  }
+
+  void fail(const Twine &Message) {
+    if (Failure.empty())
+      Failure = Message.str();
+  }
+
+  Error takeError() {
+    if (Failure.empty())
+      return C.takeError();
+    return createStringError(object_error::parse_failed, Failure);
+  }
+
+private:
+  bool hasMore() const { return Failure.empty() && C && !Data.eof(C); }
+
+  DataExtractor Data;
+  DataExtractor::Cursor C{0};
+  std::string Failure;
 };
 
 /// Reads a link-record container, the contents of a .llvm_link_records

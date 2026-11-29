@@ -149,10 +149,9 @@ void LinkerDriver::parseMerge(StringRef s) {
   auto [from, to] = s.split('=');
   if (from.empty() || to.empty())
     Fatal(ctx) << "/merge: invalid argument: " << s;
-  if (from == ".rsrc" || to == ".rsrc")
-    Fatal(ctx) << "/merge: cannot merge '.rsrc' with any section";
-  if (from == ".reloc" || to == ".reloc")
-    Fatal(ctx) << "/merge: cannot merge '.reloc' with any section";
+  for (StringRef name : {".didat", ".idata", ".reloc", ".rsrc"})
+    if (from == name || to == name)
+      Fatal(ctx) << "/merge: cannot merge '" << name << "' with any section";
   auto pair = ctx.config.merge.insert(std::make_pair(from, to));
   bool inserted = pair.second;
   if (!inserted) {
@@ -214,6 +213,15 @@ void LinkerDriver::parseSection(StringRef s) {
   if (name.empty() || attrs.empty())
     Fatal(ctx) << "/section: invalid argument: " << s;
   ctx.config.section[name] = parseSectionAttributes(ctx, attrs);
+}
+
+// Parses /coffsecttopdbstrm option argument, "<section>=<stream>".
+void LinkerDriver::parseSectionStream(StringRef s) {
+  auto [section, stream] = s.split('=');
+  if (section.empty() || stream.empty())
+    Err(ctx) << "/coffsecttopdbstrm: invalid argument: " << s;
+  else
+    ctx.config.sectionStreams.try_emplace(section, stream);
 }
 
 // Parses /sectionlayout: option argument.
@@ -480,6 +488,11 @@ LinkerDriver::createManifestXmlWithInternalMt(StringRef defaultXml) {
       Fatal(ctx) << "internal manifest tool failed on file " << filename << ": "
                  << toString(std::move(e));
   }
+  for (MemoryBufferRef manifest : resourceManifests)
+    if (auto e = merger.merge(manifest))
+      Fatal(ctx) << "internal manifest tool failed on "
+                 << manifest.getBufferIdentifier() << ": "
+                 << toString(std::move(e));
 
   return std::string(merger.getMergedManifest()->getBuffer());
 }
@@ -511,6 +524,13 @@ LinkerDriver::createManifestXmlWithExternalMt(StringRef defaultXml) {
       if (auto mbOrErr = MemoryBuffer::getFile(filename))
         takeBuffer(std::move(*mbOrErr));
   }
+  std::vector<TemporaryFile> resourceFiles;
+  for (MemoryBufferRef manifest : resourceManifests) {
+    resourceFiles.emplace_back(ctx, "resource", "manifest",
+                               manifest.getBuffer());
+    e.add("/manifest");
+    e.add(resourceFiles.back().path);
+  }
   e.add("/nologo");
   e.add("/out:" + StringRef(user.path));
   e.run();
@@ -523,7 +543,7 @@ LinkerDriver::createManifestXmlWithExternalMt(StringRef defaultXml) {
 
 std::string LinkerDriver::createManifestXml() {
   std::string defaultXml = createDefaultXml();
-  if (ctx.config.manifestInput.empty())
+  if (ctx.config.manifestInput.empty() && resourceManifests.empty())
     return defaultXml;
 
   if (windows_manifest::isAvailable())
@@ -574,6 +594,47 @@ static void writeResEntryHeader(char *&buf, size_t manifestSize,
   suffix->Version = 0;
   suffix->Characteristics = 0;
   buf += sizeof(object::WinResHeaderSuffix);
+}
+
+// Takes out of the .res inputs the manifests under the ID of the one the
+// linker embeds, to merge into it, keeping their other resources.
+void LinkerDriver::takeManifestResources() {
+  for (MemoryBufferRef &mb : resources) {
+    auto rf = check(object::WindowsResource::createWindowsResource(mb));
+    // A .res with no entry has none to take; converting the resources reports
+    // one that is not valid.
+    Expected<object::ResourceEntryRef> head = rf->getHeadEntry();
+    if (!head) {
+      consumeError(head.takeError());
+      continue;
+    }
+    const char *start = mb.getBufferStart();
+    // Each entry runs to the alignment after its data.
+    size_t entryStart =
+        object::WIN_RES_MAGIC_SIZE + object::WIN_RES_NULL_ENTRY_SIZE;
+    std::string kept(start, entryStart);
+    size_t taken = resourceManifests.size();
+    object::ResourceEntryRef entry = *head;
+    for (bool end = false; !end;) {
+      ArrayRef<uint8_t> data = entry.getData();
+      size_t entryEnd =
+          alignTo(reinterpret_cast<const char *>(data.end()) - start,
+                  object::WIN_RES_DATA_ALIGNMENT);
+      if (!entry.checkTypeString() && entry.getTypeID() == RT_MANIFEST &&
+          !entry.checkNameString() &&
+          entry.getNameID() == ctx.config.manifestID)
+        resourceManifests.emplace_back(toStringRef(data),
+                                       mb.getBufferIdentifier());
+      else
+        kept.append(start + entryStart, entryEnd - entryStart);
+      entryStart = entryEnd;
+      if (Error e = entry.moveNext(end))
+        Fatal(ctx) << mb.getBufferIdentifier() << ": "
+                   << toString(std::move(e));
+    }
+    if (resourceManifests.size() != taken)
+      mb = MemoryBufferRef(saver().save(kept), mb.getBufferIdentifier());
+  }
 }
 
 // Create a resource file containing a manifest XML.
@@ -679,22 +740,25 @@ err:
   llvm_unreachable("");
 }
 
-// Parses a string in the form of "key=value" and check
-// if value matches previous values for the same key.
+// Parses a string in the form of "key=value[,key=value...]" and checks that
+// each value matches previous values for the same key. As in link.exe, the
+// first value wins and every mismatch is reported.
 void LinkerDriver::checkFailIfMismatch(StringRef arg, InputFile *source) {
-  auto [k, v] = arg.split('=');
-  if (k.empty() || v.empty())
-    Fatal(ctx) << "/failifmismatch: invalid argument: " << arg;
-  std::pair<StringRef, InputFile *> existing = ctx.config.mustMatch[k];
-  if (!existing.first.empty() && v != existing.first) {
+  for (StringRef pair : llvm::split(arg, ',')) {
+    auto [k, v] = pair.split('=');
+    if (k.empty() || v.empty())
+      Fatal(ctx) << "/failifmismatch: invalid argument: " << arg;
     std::string sourceStr = source ? toString(source) : "cmd-line";
-    std::string existingStr =
-        existing.second ? toString(existing.second) : "cmd-line";
-    Fatal(ctx) << "/failifmismatch: mismatch detected for '" << k << "':\n>>> "
-               << existingStr << " has value " << existing.first << "\n>>> "
+    auto [it, inserted] = ctx.config.mustMatch.try_emplace(k, v, source);
+    auto [existing, existingSource] = it->second;
+    if (!inserted && v != existing) {
+      std::string existingStr =
+          existingSource ? toString(existingSource) : "cmd-line";
+      Err(ctx) << "/failifmismatch: mismatch detected for '" << k << "':\n>>> "
+               << existingStr << " has value " << existing << "\n>>> "
                << sourceStr << " has value " << v;
+    }
   }
-  ctx.config.mustMatch[k] = {v, source};
 }
 
 // Convert Windows resource files (.res files) to a .obj file.

@@ -74,15 +74,22 @@ private:
 // section is insignificant to the user program and the behaviour matches that
 // of the Visual C++ linker.
 bool ICF::isEligible(SectionChunk *c) {
-  // Non-comdat chunks, dead chunks, and writable chunks are not eligible.
+  // Non-comdat chunks, dead chunks, writable chunks and chunks kept distinct
+  // are not eligible.
   bool writable =
       c->getOutputCharacteristics() & llvm::COFF::IMAGE_SCN_MEM_WRITE;
-  if (!c->isCOMDAT() || !c->live || writable)
+  if (!c->isCOMDAT() || !c->live || writable || c->keepDistinct)
     return false;
 
-  // Under regular (not safe) ICF, all code sections are eligible.
-  if ((ctx.config.doICF == ICFLevel::All) &&
+  // Under regular (not safe) ICF, all code sections are eligible, but in a
+  // link for Windows Itanium or NT-POSIX, where a function whose address is
+  // significant keeps its own.
+  if (ctx.config.doICF == ICFLevel::All && !ctx.typedImage &&
       c->getOutputCharacteristics() & llvm::COFF::IMAGE_SCN_MEM_EXECUTE)
+    return true;
+
+  // So is a read-only section an /icfsection names, as in link.exe.
+  if (ctx.config.icfSections.contains(c->getSectionName()))
     return true;
 
   // .pdata and .xdata unwind info sections are eligible.

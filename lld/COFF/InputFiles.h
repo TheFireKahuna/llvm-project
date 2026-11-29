@@ -42,9 +42,6 @@ class COFFLinkerContext;
 
 const COFFSyncStream &operator<<(const COFFSyncStream &, const InputFile *);
 
-std::vector<MemoryBufferRef> getArchiveMembers(COFFLinkerContext &,
-                                               llvm::object::Archive *file);
-
 using llvm::COFF::IMAGE_FILE_MACHINE_UNKNOWN;
 using llvm::COFF::MachineTypes;
 using llvm::object::Archive;
@@ -101,9 +98,19 @@ public:
 
   SymbolTable &symtab;
 
+  // Whether the file is typed: its relocation types state what each
+  // instruction and word is, and its records the facts of its symbols, as
+  // LLVM writes an object for Windows Itanium or NT-POSIX. What any other
+  // object holds is classified from what its producer left in it.
+  bool typed = false;
+
 protected:
   InputFile(SymbolTable &s, Kind k, MemoryBufferRef m, bool lazy = false)
       : mb(m), symtab(s), fileKind(k), lazy(lazy) {}
+
+  // Checks the facts that a Symbols group or bitcode states of symbols,
+  // which it names by index.
+  llvm::Error readLinkFacts(StringRef facts, ArrayRef<Symbol *> symbols);
 
   StringRef directives;
 
@@ -127,6 +134,11 @@ public:
   // enqueued a load for the same archive member, this function does nothing,
   // which ensures that we don't load the same member more than once.
   void addMember(const Archive::Symbol &sym);
+  // Adds every member not enqueued or added yet, lazily if lazy.
+  void addAllMembers(bool lazy);
+
+  // The member that defines name, read but not added to the link.
+  std::optional<MemoryBufferRef> findMember(StringRef name);
 
 private:
   std::unique_ptr<Archive> file;
@@ -209,6 +221,9 @@ public:
   const coff_section *addrsigSec = nullptr;
 
   const coff_section *callgraphSec = nullptr;
+
+  // The section that holds the object's link records.
+  const coff_section *linkRecordsSec = nullptr;
 
   // When using Microsoft precompiled headers, this is the PCH's key.
   // The same key is used by both the precompiled object, and objects using the
@@ -364,6 +379,13 @@ public:
   static MachineTypes getMachineType(MemoryBufferRef m);
   bool isSameImport(const ImportFile *other) const;
   bool isEC() const { return impECSym != nullptr; }
+  // An import of name from dll as an import library's short member states
+  // it, with exportAs the name it imports by where the name type says so.
+  static ImportFile *create(COFFLinkerContext &ctx, MachineTypes machine,
+                            StringRef name, StringRef dll,
+                            llvm::COFF::ImportType type,
+                            llvm::COFF::ImportNameType nameType,
+                            StringRef exportAs = "", uint16_t hint = 0);
 
   DefinedImportData *impSym = nullptr;
   Defined *thunkSym = nullptr;

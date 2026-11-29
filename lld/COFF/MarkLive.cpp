@@ -29,10 +29,14 @@ void markLive(COFFLinkerContext &ctx) {
   // COMDAT section chunks are dead by default. Add non-COMDAT chunks. Do not
   // traverse DWARF sections. They are live, but they should not keep other
   // sections alive.
+  // /includecoffsection keeps a section as if it were not a COMDAT.
   for (Chunk *c : ctx.driver.getChunks())
-    if (auto *sc = dyn_cast<SectionChunk>(c))
+    if (auto *sc = dyn_cast<SectionChunk>(c)) {
+      if (ctx.config.includeCoffSections.contains(sc->getSectionName()))
+        sc->live = true;
       if (sc->live && !sc->isDWARF())
         worklist.push_back(sc);
+    }
 
   auto enqueue = [&](SectionChunk *c) {
     if (c->live)
@@ -40,6 +44,18 @@ void markLive(COFFLinkerContext &ctx) {
     c->live = true;
     worklist.push_back(c);
   };
+
+  // A reference to a run's bounds keeps none of its sections, as under ELF's
+  // -z start-stop-gc, except for runs named __libc_*: C libraries fill them
+  // with entries that nothing else references.
+  llvm::DenseMap<Symbol *, ArrayRef<SectionChunk *>> runs;
+  ctx.forEachSymtab([&](SymbolTable &symtab) {
+    for (SymbolTable::SectionRun &run : symtab.sectionRuns)
+      if (run.name.starts_with("__libc_"))
+        for (Symbol *bound : {run.start, run.stop})
+          if (bound)
+            runs[bound] = run.chunks;
+  });
 
   std::function<void(Symbol *)> addSym;
 
@@ -60,6 +76,9 @@ void markLive(COFFLinkerContext &ctx) {
     } else if (auto *sym = dyn_cast<DefinedImportThunk>(b)) {
       addImportFile(sym->wrappedSym->file);
       sym->getChunk()->live = true;
+    } else if (isa<DefinedSynthetic>(b)) {
+      for (SectionChunk *c : runs.lookup(b))
+        enqueue(c);
     }
   };
 

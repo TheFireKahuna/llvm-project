@@ -108,7 +108,7 @@ protected:
       : symbolKind(k), isExternal(true), isCOMDAT(false),
         writtenToSymtab(false), isUsedInRegularObj(false),
         pendingArchiveLoad(false), isGCRoot(false), isRuntimePseudoReloc(false),
-        deferUndefined(false), canInline(true), isWeak(false), isAntiDep(false),
+        deferUndefined(false), canInline(true), isWeak(false), weakKind(Alias),
         nameSize(n.size()), nameData(n.empty() ? nullptr : n.data()) {
     assert((!n.empty() || k <= LastDefinedCOFFKind) &&
            "If the name is empty, the Symbol must be a DefinedCOFF.");
@@ -153,8 +153,14 @@ public:
   // managing weak symbol overrides.
   unsigned isWeak : 1;
 
-  // True if the symbol is an anti-dependency.
-  unsigned isAntiDep : 1;
+  // How a weak alias binds. A strong reference to the symbol drops a
+  // NoLibrary or Library alias, and only a Library alias lets an archive
+  // member that defines the symbol be loaded. A WeakDefinition, GNU as's form
+  // of an ELF weak definition, binds as an Alias does. The kind outlives the
+  // alias's resolution, so that no alias chains through an anti-dependency.
+  enum WeakKind { Alias, NoLibrary, Library, WeakDefinition, AntiDependency };
+  unsigned weakKind : 3;
+  bool isAntiDep() const { return weakKind == AntiDependency; }
 
 protected:
   // Symbol name length. Assume symbol lengths fit in a 32-bit integer.
@@ -280,6 +286,12 @@ private:
 
 // This symbol is used for linker-synthesized symbols like __ImageBase and
 // __safe_se_handler_table.
+// Whether s is absolute zero, as a weak external nothing defines resolves.
+inline bool isAbsoluteZero(const Symbol *s) {
+  auto *d = dyn_cast<DefinedAbsolute>(s);
+  return d && d->getVA() == 0;
+}
+
 class DefinedSynthetic : public Defined {
 public:
   explicit DefinedSynthetic(StringRef name, Chunk *c, uint32_t offset = 0)
@@ -292,7 +304,7 @@ public:
   // A null chunk indicates that this is __ImageBase. Otherwise, this is some
   // other synthesized chunk, like SEHTableChunk.
   uint32_t getRVA() { return c ? c->getRVA() + offset : 0; }
-  Chunk *getChunk() { return c; }
+  Chunk *getChunk() const { return c; }
 
 private:
   Chunk *c;
@@ -312,6 +324,8 @@ public:
   static bool classof(const Symbol *s) { return s->kind() == LazyArchiveKind; }
 
   MemoryBufferRef getMemberBuffer();
+  // Whether the member is an import object, which defines another image's.
+  bool isImport();
 
   ArchiveFile *file;
   const Archive::Symbol sym;
@@ -358,13 +372,13 @@ public:
     return dyn_cast_or_null<Defined>(getWeakAlias());
   }
 
-  void setWeakAlias(Symbol *sym, bool antiDep = false) {
+  void setWeakAlias(Symbol *sym, WeakKind kind = Alias) {
     weakAlias = sym;
-    isAntiDep = antiDep;
+    weakKind = kind;
   }
 
   bool isECAlias(MachineTypes machine) const {
-    return weakAlias && isAntiDep && isArm64EC(machine);
+    return weakAlias && isAntiDep() && isArm64EC(machine);
   }
 
   // If this symbol is external weak, replace this object with aliased symbol.
@@ -444,7 +458,7 @@ public:
   }
 
   uint64_t getRVA() { return data->getRVA(); }
-  Chunk *getChunk() { return data; }
+  LocalImportChunk *getChunk() const { return data; }
 
 private:
   LocalImportChunk *data;
