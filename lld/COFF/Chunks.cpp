@@ -43,7 +43,7 @@ namespace lld::coff {
 SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
     : Chunk(k), file(f), header(h), keepUnique(false), resizable(false),
       movable(false), compacts(false), keepDistinct(false),
-      guardSuppressed(false), repl(this) {
+      guardSuppressed(false), beginsJump(false), repl(this) {
   // Initialize relocs.
   if (file)
     setRelocs(file->getCOFFObj()->getRelocations(header));

@@ -441,6 +441,10 @@ public:
   // another such section.
   bool guardSuppressed : 1;
 
+  // Whether the scan found an unconditional jump that begins an instruction
+  // here, which a branch to the instruction may continue through.
+  bool beginsJump : 1;
+
   // Of the places 0, 16, 32 and 48 bytes into a 64-byte line, as bits 0 to
   // 3, those where this chunk may not begin: a loop of it that a line is to
   // keep would cross one there. Never all four. The object states some, and

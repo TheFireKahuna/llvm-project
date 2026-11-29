@@ -1376,6 +1376,39 @@ static RelExpr getDelayBoundExpr(const SectionChunk &sc,
   return R_GUARD_CALL;
 }
 
+// Whether relocation i of sc, of expression expr, is a direct call or jump to
+// its symbol that the link may retarget: not a REL32_CALL, whose caller checks
+// its destination's type prefix, nor a JUMP8 that keeps its width.
+static bool isBranchSite(const SectionChunk &sc, const coff_relocation &rel,
+                         RelExpr expr) {
+  return expr == R_LOCAL_CALL || expr == R_LOCAL_JUMP ||
+         ((expr == R_JUMP ||
+           (expr == R_TYPE && rel.Type != IMAGE_REL_LLVM_JUMP8)) &&
+          isDirectBranch(sc, rel));
+}
+
+// The bytes before rel, a branch of sc the link may retarget of expression
+// expr, at which the unconditional jump it states begins its instruction,
+// where the image cannot write sc: an x86-64 jmp, or a jump made direct,
+// within three bytes of its field; an ARM64 b with no addend.
+static std::optional<unsigned> getJumpBefore(const SectionChunk &sc,
+                                             const coff_relocation &rel,
+                                             RelExpr expr) {
+  ArrayRef<uint8_t> b = sc.getContents();
+  bool x64 = isX64(sc);
+  uint32_t o = rel.VirtualAddress;
+  unsigned before =
+      expr == R_LOCAL_JUMP ? (x64 ? getBytesBefore(rel.Type) : 0)
+      : !x64               ? (read32le(&b[o]) == 0x14000000 ? 0 : ~0u)
+      : o && b[o - 1] == (rel.Type == IMAGE_REL_LLVM_JUMP8 ? 0xeb : 0xe9) ? 1
+                                                                          : ~0u;
+  if (before > (x64 ? 3u : 0u) ||
+      (sc.getOutputCharacteristics() &
+       (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE)) != IMAGE_SCN_MEM_EXECUTE)
+    return std::nullopt;
+  return before;
+}
+
 // Scans the parts of a function's code, whose sites the link decides as one:
 // a fused read is dead, and an ARM64 site takes an offset in a page, by what
 // every site of the pointer in them does, as a register's value crosses from
@@ -1425,6 +1458,8 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
                             << sc.getSectionName()
                             << ", which the link may resize, are not in order";
     std::optional<RelExpr> jump;
+    bool branches = file->forkObject &&
+                    (sc.getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE);
     for (size_t i = 0, e = rels.size(); i != e; ++i) {
       const coff_relocation &rel = rels[i];
       // A value that depends on the layout of resizable code may stop
@@ -1514,9 +1549,14 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
         for (size_t j = 0; j != i; ++j)
           out.push_back(getStated(sc, rels[j]));
       }
-      out.push_back({rel.VirtualAddress, rel.Type, expr, false, sym});
+      Relocation &r =
+          out.emplace_back(rel.VirtualAddress, rel.Type, expr, false, sym);
+      r.branch = branches && isBranchSite(sc, rel, expr);
+      if (std::optional<unsigned> before =
+              r.branch ? getJumpBefore(sc, rel, expr) : std::nullopt)
+        r.jump = true, r.jumpBefore = *before, sc.beginsJump = true;
       if (branch)
-        out[i - 1].expr = R_NONE;
+        out[i - 1].expr = R_NONE, out[i - 1].branch = out[i - 1].jump = false;
     }
   }
   auto reset = [&](Part &p, size_t j, Symbol *sym = nullptr) {
@@ -2004,17 +2044,6 @@ static void selectImports(COFFLinkerContext &ctx, const ImportBases &bases) {
       file->live = false;
 }
 
-// Whether relocation i of sc, of expression expr, is a direct call or jump to
-// its symbol that the link may retarget: not a REL32_CALL, whose caller checks
-// its destination's type prefix, nor a JUMP8 that keeps its width.
-static bool isBranchSite(const SectionChunk &sc, const coff_relocation &rel,
-                         RelExpr expr) {
-  return expr == R_LOCAL_CALL || expr == R_LOCAL_JUMP ||
-         ((expr == R_JUMP ||
-           (expr == R_TYPE && rel.Type != IMAGE_REL_LLVM_JUMP8)) &&
-          isDirectBranch(sc, rel));
-}
-
 bool lld::coff::isFunctionOverrideSite(const SectionChunk &sc,
                                        const coff_relocation &rel,
                                        RelExpr expr) {
@@ -2031,9 +2060,9 @@ bool lld::coff::isFunctionOverrideSite(const SectionChunk &sc,
 }
 
 // Calls fn(sc, s, i) for each direct call or jump of file's live code, if it
-// is a fork object's, that the link may retarget, relocation i of sc, whose
-// scanned relocations are s. With ends, only the last bytes of resizable
-// sections, where a jump that chains ends its section.
+// is a fork object's, that the scan found the link may retarget, relocation i
+// of sc, whose scanned relocations are s. With ends, only the last bytes of
+// resizable sections, where a jump that chains ends its section.
 template <typename Fn>
 static void forEachBranchSite(ObjFile *file, bool ends, Fn fn) {
   for (Chunk *c : file->forkObject ? file->getChunks() : ArrayRef<Chunk *>()) {
@@ -2052,72 +2081,54 @@ static void forEachBranchSite(ObjFile *file, bool ends, Fn fn) {
                                 }) -
           rels.begin();
     for (; i != rels.size(); ++i)
-      if (isBranchSite(*sc, rels[i], s->relocs[i].expr))
+      if (s->relocs[i].branch)
         fn(*sc, *s, i);
   }
 }
 
-// The offset of the instruction that the unconditional jump at relocation i
-// of sc begins, where the image cannot write sc and the jump is one its
-// relocation states with no addend, within three bytes of its field.
-static std::optional<uint32_t> getJumpStart(const SectionChunk &sc,
-                                            const ScannedSection &s, size_t i) {
-  const coff_relocation &rel = sc.getRelocs()[i];
-  ArrayRef<uint8_t> b = sc.getContents();
-  bool x64 = isX64(sc);
-  uint32_t o = rel.VirtualAddress;
-  RelExpr expr = s.relocs[i].expr;
-  uint32_t before =
-      expr == R_LOCAL_JUMP           ? (x64 ? getBytesBefore(rel.Type) : 0)
-      : !isBranchSite(sc, rel, expr) ? ~0u
-      : !x64                         ? (read32le(&b[o]) == 0x14000000 ? 0 : ~0u)
-      : o && b[o - 1] == (rel.Type == IMAGE_REL_LLVM_JUMP8 ? 0xeb : 0xe9) ? 1
-                                                                          : ~0u;
-  if (before > (x64 ? 3u : 0u) ||
-      (sc.getOutputCharacteristics() &
-       (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE)) != IMAGE_SCN_MEM_EXECUTE)
-    return std::nullopt;
-  return o - before;
-}
-
 // Retargets each direct call or jump of a fork object whose destination
 // begins with a jump, as lld/ELF does at the end of its scan. The objects go
-// in order, so a cycle of jumps ends at one place in every link. Each
-// object's branch sites, and the jumps its code begins instructions with,
-// are found first, in parallel: retargets change neither, only where a jump
-// leads, which the retargets read through its relocation.
+// in order, so a cycle of jumps ends at one place in every link. The scan
+// found the branches and the jumps that begin instructions, which retargets
+// change neither of, only where a jump leads, which the retargets read
+// through its relocation; the work before the retargets goes in parallel.
 static void applyBranchToBranch(COFFLinkerContext &ctx) {
   llvm::TimeTraceScope timeScope("Branch to branch");
-  using Place = std::pair<const SectionChunk *, uint32_t>;
-  struct Site {
-    SectionChunk *sc;
-    ScannedSection *s;
-    size_t i;
-  };
-  struct Found {
-    SmallVector<Site, 0> sites;
-    SmallVector<std::pair<Place, Symbol *const *>, 0> jumps;
-  };
   ArrayRef<ObjFile *> files = ctx.objFileInstances;
-  std::vector<Found> found(files.size());
+  // The jump that begins the instruction at each place a symbol names in a
+  // section the scan found such jumps in: a branch goes to a symbol, so only
+  // those places may continue. The first jump at a place counts.
+  using Place = std::pair<const SectionChunk *, uint32_t>;
+  std::vector<SmallVector<std::pair<Place, Symbol *const *>, 0>> found(
+      files.size());
   parallelFor(0, files.size(), [&](size_t k) {
-    forEachBranchSite(
-        files[k], false, [&](SectionChunk &sc, ScannedSection &s, size_t i) {
-          found[k].sites.push_back({&sc, &s, i});
-          if (std::optional<uint32_t> at = getJumpStart(sc, s, i))
-            found[k].jumps.push_back({{&sc, *at}, &s.relocs[i].sym});
-        });
+    for (Symbol *sym : files[k]->getSymbols()) {
+      auto *d = dyn_cast_or_null<DefinedRegular>(sym);
+      SectionChunk *c = d ? d->getChunk() : nullptr;
+      if (!c || !c->beginsJump || c->file != files[k])
+        continue;
+      ArrayRef<Relocation> relocs = c->getScanned()->relocs;
+      uint32_t v = d->getValue();
+      for (auto it = llvm::partition_point(
+               relocs, [&](const Relocation &r) { return r.offset < v; });
+           it != relocs.end() && it->offset <= v + 3; ++it)
+        if (it->jump && it->offset - it->jumpBefore == v) {
+          found[k].push_back({{c, v}, &it->sym});
+          break;
+        }
+    }
   });
+  DenseMap<Place, Symbol *const *> jumps;
+  for (auto &f : found)
+    for (auto [at, to] : f)
+      jumps.try_emplace(at, to);
   // The destination of the jump that sym's place begins with, where that and
   // the destination are in the image and neither is a function override,
-  // whose sites the kernel rewrites; the first jump at a place counts.
-  DenseMap<Place, Symbol *const *> jumps;
-  for (Found &f : found)
-    for (auto [at, to] : f.jumps)
-      jumps.try_emplace(at, to);
+  // whose sites the kernel rewrites.
   auto info = [&](Symbol *const &sym, uint64_t) {
     auto *d = dyn_cast_or_null<DefinedRegular>(sym);
-    Symbol *const *to = d && !FunctionOverride::get(d)
+    Symbol *const *to = d && d->getChunk() && d->getChunk()->beginsJump &&
+                                !FunctionOverride::get(d)
                             ? jumps.lookup({d->getChunk(), d->getValue()})
                             : nullptr;
     return std::pair<Symbol *const *, uint64_t>(
@@ -2127,16 +2138,28 @@ static void applyBranchToBranch(COFFLinkerContext &ctx) {
             : nullptr,
         0);
   };
-  // A branch whose destination begins with no jump keeps it: retargets
-  // change no jump's place, and leave a jump that leads out of the image
-  // alone.
+  // The branches whose destination begins with a jump, the only ones that
+  // may take another: a retarget changes no jump's place, and leaves a jump
+  // that leads out of the image alone.
+  struct Site {
+    SectionChunk *sc;
+    ScannedSection *s;
+    size_t i;
+  };
+  std::vector<SmallVector<Site, 0>> sites(files.size());
   parallelFor(0, files.size(), [&](size_t k) {
-    llvm::erase_if(found[k].sites, [&](const Site &x) {
-      return !info(x.s->relocs[x.i].sym, 0).first;
-    });
+    forEachBranchSite(files[k], false,
+                      [&](SectionChunk &sc, ScannedSection &s, size_t i) {
+                        if (info(s.relocs[i].sym, 0).first)
+                          sites[k].push_back({&sc, &s, i});
+                      });
   });
-  for (Found &f : found)
-    for (auto [sc, s, i] : f.sites) {
+  size_t n = 0;
+  for (auto &f : sites)
+    n += f.size();
+  ctx.retargets.reserve(ctx.retargets.size() + n);
+  for (auto &f : sites)
+    for (auto [sc, s, i] : f) {
       Relocation &r = s->relocs[i];
       Symbol *const from = r.sym;
       Symbol *to = from;

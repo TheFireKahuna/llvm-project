@@ -74,14 +74,26 @@ enum RelExpr : uint8_t {
 
 // A relocation of a section the link rewrites, index-aligned with the
 // section's relocation table. gone says that a resized section's rewrite
-// writes its bytes.
+// writes its bytes. The scan says which are direct calls or jumps the link
+// may retarget, and of those which are unconditional jumps that begin their
+// instruction jumpBefore bytes before them, in code the image cannot write,
+// which branch-to-branch continues through.
 struct Relocation {
+  Relocation(uint32_t offset, uint16_t type, RelExpr expr, bool gone,
+             Symbol *sym)
+      : offset(offset), type(type), expr(expr), gone(gone), branch(false),
+        jump(false), jumpBefore(0), sym(sym) {}
   uint32_t offset;
   uint16_t type;
   RelExpr expr;
-  bool gone = false;
+  // One type, so that every ABI packs the bits into one byte.
+  uint8_t gone : 1;
+  uint8_t branch : 1;
+  uint8_t jump : 1;
+  uint8_t jumpBefore : 2;
   Symbol *sym;
 };
+static_assert(sizeof(Relocation) == 8 + sizeof(void *));
 
 // What an edit of a resized section writes in place of the object's bytes:
 // padding, a jump in the width the link chose or none, a direct call, a dead
