@@ -1434,14 +1434,22 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
     Part(SectionChunk &sc) : sc(sc) {}
     SectionChunk &sc;
     SmallVector<Relocation, 0> out;
-    // The fused reads.
-    SmallVector<size_t, 0> reads;
     bool sorted, reported = false;
   };
+  // Each pointer the function's code reaches, by its symbol's index: the
+  // references to it, and what the link decides of it as one. A fused site
+  // that still reads it keeps it; ARM64 sites take an offset in its page; a
+  // fused read loads it; a relaxed import's read is released to what its
+  // sites read instead.
+  struct Pointer {
+    Symbol *target;
+    SmallVector<std::pair<Part *, uint32_t>, 4> refs;
+    bool kept = false, paged = false, loaded = false;
+    Symbol *released = nullptr;
+  };
   SmallVector<Part, 2> scans;
-  // The pointers a fused site still reads; those in whose page ARM64 sites
-  // take an offset.
-  SmallDenseSet<uint32_t, 4> kept, paged;
+  scans.reserve(parts.size());
+  SmallDenseMap<uint32_t, Pointer, 4> pointers;
   // A resized section, and an x86-64 site that stays in place, are rewritten
   // by what the relocations beside each site say.
   auto checkOrder = [&](Part &p, const coff_relocation &rel) {
@@ -1533,12 +1541,18 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
       if (rel.Type == IMAGE_REL_LLVM_FUSED_ADD && x64 && file->fusedChecked &&
           !out.empty() && out.back().expr == R_LOCAL_LOAD && checkSite(sc, rel))
         expr = R_DEAD;
-      if (isRead(rel.Type))
-        p.reads.push_back(i);
-      else if (expr == R_PAGEOFF)
-        paged.insert(rel.SymbolTableIndex), file->fitChecks.emplace_back(&sc, i);
-      else if (expr == R_TYPE && sym && getUse(sc, rel.Type) != FusedUse::None)
-        kept.insert(rel.SymbolTableIndex);
+      if (expr == R_PAGEOFF)
+        file->fitChecks.emplace_back(&sc, i);
+      if (isa_and_nonnull<DefinedLocalImport, DefinedImportData>(target)) {
+        auto [it, made] = pointers.try_emplace(rel.SymbolTableIndex);
+        Pointer &ptr = it->second;
+        ptr.target = target;
+        ptr.refs.push_back({&p, uint32_t(i)});
+        ptr.loaded |= isRead(rel.Type);
+        ptr.paged |= expr == R_PAGEOFF;
+        ptr.kept |= expr == R_TYPE && sym &&
+                    getUse(sc, rel.Type) != FusedUse::None;
+      }
       // A section keeps its relocations from its first rewrite or retarget
       // on, and a resizable one and one with a fused read keep them all.
       if (out.empty()) {
@@ -1557,124 +1571,152 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
   auto reset = [&](Part &p, size_t j, Symbol *sym = nullptr) {
     p.out[j] = getStated(p.sc, p.sc.getRelocs()[j], R_TYPE, sym);
   };
+  auto marker = [](const Part &p, uint32_t i) {
+    return getUse(p.sc, p.sc.getRelocs()[i].Type) != FusedUse::None;
+  };
 
   // An owned-model record chain relaxes whole or not at all: where a site of
   // it stays, but a word's load or access of the image's own record, which
   // keeps its value, every site of its pointer reads the record as compiled.
-  // The key's sites follow the chains: where every chain of the function
-  // relaxes, an x86-64 decode of a wide word the image keeps reads the
-  // image's own key word, as does an ARM64 key's load where the image is
-  // wide, and the rest are dead. A relaxed import's read goes with its sites,
-  // its ARM64 adrp giving the page of its $tpoff words.
-  SmallDenseMap<uint32_t, Symbol *, 4> released;
-  {
-    // Each import's chain: whether it relaxes, and whether an access of it
-    // adds its word to the thread pointer and whether one does not; where
-    // every one does, the chain's other sites are dead.
-    struct Chain {
-      bool ok = true, tp = false, notTp = false;
-    };
-    SmallDenseMap<uint32_t, Chain, 4> chains;
-    SmallVector<std::pair<Part *, size_t>, 4> keys;
-    bool own = false;
-    for (Part &p : scans) {
-      ArrayRef<coff_relocation> rels = p.sc.getRelocs();
-      for (size_t i = 0, n = rels.size(); p.sc.file->tlsModel && i != n; ++i) {
-        Symbol *t = p.sc.getRelocTarget(rels[i]);
-        bool index = rels[i].Type == IMAGE_REL_LLVM_FUSED_INDEX;
-        if (getUse(p.sc, rels[i].Type) == FusedUse::None || !t)
-          continue;
-        // The key's index at an ARM64 decode is its chain's site, which the
-        // chain's own index of the instruction writes.
-        if (isKeyImport(t) && !index)
-          keys.push_back({&p, i});
-        else if (isKeyImport(t) && !p.out.empty())
-          p.out[i].expr = R_NONE;
-        if (isKeyImport(t) || !isTlsRecordPointerName(t->getName()))
-          continue;
-        auto *li = dyn_cast<DefinedLocalImport>(t);
-        RelExpr e = p.out.empty() ? R_TYPE : p.out[i].expr;
-        // A chain's own codes are below the record's words at 8 and 12.
-        int64_t at = getRecordWord(p.sc, i);
-        bool word = at == 8 || at == 12;
-        Chain &c = chains[rels[i].SymbolTableIndex];
-        own |= li && e != R_TYPE;
-        c.ok &= e != R_TYPE || (li && word);
-        if (word && index && isa<DefinedImportData>(t))
-          (e == R_TLS_TP ? c.tp : c.notTp) = true;
-        if (e == R_TLS && isa<DefinedLocalImport>(p.out[i].sym) && !li)
-          released.try_emplace(rels[i].SymbolTableIndex, p.out[i].sym);
+  // Where every one of an import's accesses adds its word to the thread
+  // pointer, the chain's other sites are dead. The key's sites follow the
+  // chains: where every chain of the function relaxes, an x86-64 decode of a
+  // wide word the image keeps reads the image's own key word, as does an
+  // ARM64 key's load where the image is wide, and the rest are dead. A
+  // relaxed import's read goes with its sites, its ARM64 adrp giving the page
+  // of its $tpoff words.
+  SmallVector<std::pair<Part *, uint32_t>, 4> keys;
+  bool own = false, chains = false, keyFree = true;
+  for (auto &[index, ptr] : pointers) {
+    bool key = isKeyImport(ptr.target);
+    if (!scans[0].sc.file->tlsModel ||
+        (!key && !isTlsRecordPointerName(ptr.target->getName())))
+      continue;
+    auto *li = dyn_cast<DefinedLocalImport>(ptr.target);
+    bool ok = true, tp = false, notTp = false, chain = false;
+    for (auto [p, i] : ptr.refs) {
+      bool index = p->sc.getRelocs()[i].Type == IMAGE_REL_LLVM_FUSED_INDEX;
+      if (!marker(*p, i))
+        continue;
+      // The key's index at an ARM64 decode is its chain's site, which the
+      // chain's own index of the instruction writes.
+      if (key) {
+        if (!index)
+          keys.push_back({p, i});
+        else if (!p->out.empty())
+          p->out[i].expr = R_NONE;
+        continue;
       }
+      RelExpr e = p->out.empty() ? R_TYPE : p->out[i].expr;
+      // A chain's own codes are below the record's words at 8 and 12.
+      int64_t at = getRecordWord(p->sc, i);
+      bool word = at == 8 || at == 12;
+      chain = true;
+      own |= li && e != R_TYPE;
+      ok &= e != R_TYPE || (li && word);
+      if (word && index && !li)
+        (e == R_TLS_TP ? tp : notTp) = true;
+      if (e == R_TLS && isa<DefinedLocalImport>(p->out[i].sym) && !li &&
+          !ptr.released)
+        ptr.released = p->out[i].sym;
     }
-    for (Part &p : scans)
-      for (size_t j = 0, n = p.out.size(); j != n; ++j) {
-        auto it = chains.find(p.sc.getRelocs()[j].SymbolTableIndex);
-        if (it != chains.end() && !it->second.ok &&
-            getUse(p.sc, p.out[j].type) != FusedUse::None)
-          reset(p, j);
-        else if (it != chains.end() && it->second.ok && it->second.tp &&
-                 !it->second.notTp && p.out[j].expr != R_NONE &&
-                 p.out[j].type == IMAGE_REL_LLVM_FUSED_INDEX &&
-                 unsigned(getRecordWord(p.sc, j)) <= SiteFactIndexForm)
-          p.out[j].expr = R_DEAD;
-      }
-    bool keyFree = !chains.empty();
-    for (auto [index, c] : chains)
-      if (!c.ok)
-        keyFree = false, released.erase(index), kept.insert(index);
-    for (auto [p, i] : keyFree ? ArrayRef(keys) : ArrayRef(keys).take_front(0)) {
-      ArrayRef<coff_relocation> rels = p->sc.getRelocs();
-      Relocation &r = p->out[i];
-      bool x64 = isX64(p->sc), decode = false;
-      TlsForm form = getTlsForm(p->sc);
-      bool stays = own && (form == TlsForm::Wide || form == TlsForm::ExeWide);
-      // An x86-64 decode of the key in memory stays where its own marker
-      // beside the key's says so; a load of the key alone, which chains
-      // share, stays where an own chain's decode does.
-      for (size_t j : {i - 1, i + 1})
-        if (x64 && j < rels.size() && rels[j].VirtualAddress == r.offset &&
-            rels[j].Type == IMAGE_REL_LLVM_FUSED_INDEX)
-          decode = true, stays = p->out[j].expr == R_NONE;
-      r.expr = stays    ? (x64 ? R_LOCAL_ACCESS : R_TLS)
-               : decode ? R_NONE
-                        : R_DEAD;
-      r.sym = stays ? p->sc.file->symtab.keySym : r.sym;
-      kept.erase(rels[i].SymbolTableIndex);
-      released.try_emplace(rels[i].SymbolTableIndex, r.sym);
-    }
+    if (!chain)
+      continue;
+    chains = true;
+    for (auto [p, i] : ptr.refs)
+      if (p->out.empty())
+        continue;
+      else if (!ok && marker(*p, i))
+        reset(*p, i);
+      else if (ok && tp && !notTp && p->out[i].expr != R_NONE &&
+               p->out[i].type == IMAGE_REL_LLVM_FUSED_INDEX &&
+               unsigned(getRecordWord(p->sc, i)) <= SiteFactIndexForm)
+        p->out[i].expr = R_DEAD;
+    if (!ok)
+      keyFree = false, ptr.released = nullptr, ptr.kept = true;
+  }
+  for (auto [p, i] : chains && keyFree ? ArrayRef(keys) : ArrayRef(keys).take_front(0)) {
+    ArrayRef<coff_relocation> rels = p->sc.getRelocs();
+    Relocation &r = p->out[i];
+    bool x64 = isX64(p->sc), decode = false;
+    TlsForm form = getTlsForm(p->sc);
+    bool stays = own && (form == TlsForm::Wide || form == TlsForm::ExeWide);
+    // An x86-64 decode of the key in memory stays where its own marker
+    // beside the key's says so; a load of the key alone, which chains
+    // share, stays where an own chain's decode does.
+    for (size_t j : {i - 1, i + 1})
+      if (x64 && j < rels.size() && rels[j].VirtualAddress == r.offset &&
+          rels[j].Type == IMAGE_REL_LLVM_FUSED_INDEX)
+        decode = true, stays = p->out[j].expr == R_NONE;
+    r.expr = stays    ? (x64 ? R_LOCAL_ACCESS : R_TLS)
+             : decode ? R_NONE
+                      : R_DEAD;
+    r.sym = stays ? p->sc.file->symtab.keySym : r.sym;
+    Pointer &ptr = pointers.find(rels[i].SymbolTableIndex)->second;
+    ptr.kept = false;
+    if (!ptr.released)
+      ptr.released = r.sym;
   }
 
-  // An ARM64 site reads the page only where every reference to its pointer
-  // in the function is a fused read, the adrp only that reads, or a site,
-  // and no site still reads the pointer.
-  SmallDenseSet<uint32_t, 4> loaded;
-  for (Part &p : paged.empty() ? MutableArrayRef<Part>() : MutableArrayRef(scans))
-    for (size_t i : p.reads)
-      loaded.insert(p.sc.getRelocs()[i].SymbolTableIndex);
-  for (Part &p : paged.empty() ? MutableArrayRef<Part>() : MutableArrayRef(scans)) {
-    ArrayRef<coff_relocation> rels = p.sc.getRelocs();
-    for (size_t i = 0, e = rels.size(); i != e && !paged.empty(); ++i) {
-      uint32_t index = rels[i].SymbolTableIndex;
-      if (relocationNamesNoSymbol(ARM64, rels[i].Type) ||
-          !paged.contains(index) ||
-          (loaded.contains(index) && !kept.contains(index) &&
-           (getUse(p.sc, rels[i].Type) != FusedUse::None ||
-            (rels[i].Type == IMAGE_REL_LLVM_FUSED_READ && i &&
-             isAddressPair(p.sc, rels[i - 1], rels[i])) ||
-            (i + 1 != e && rels[i + 1].Type == IMAGE_REL_LLVM_FUSED_READ &&
-             isAddressPair(p.sc, rels[i], rels[i + 1])))))
+  for (auto &[index, ptr] : pointers) {
+    auto *li = dyn_cast<DefinedLocalImport>(ptr.target);
+    auto *imp = dyn_cast<DefinedImportData>(ptr.target);
+    // An ARM64 site reads the page only where every reference to its
+    // pointer is a fused read, the adrp only that reads, or a site, and no
+    // site still reads the pointer; else an access of a pointer no fused
+    // read loads waits on none.
+    if (ptr.paged &&
+        !(ptr.loaded && !ptr.kept &&
+          llvm::all_of(ptr.refs, [&](std::pair<Part *, uint32_t> ref) {
+            const SectionChunk &sc = ref.first->sc;
+            ArrayRef<coff_relocation> rels = sc.getRelocs();
+            auto read = [&](size_t j) {
+              return rels[j].Type == IMAGE_REL_LLVM_FUSED_READ &&
+                     isAddressPair(sc, rels[j - 1], rels[j]);
+            };
+            size_t i = ref.second;
+            return marker(*ref.first, i) || (i && read(i)) ||
+                   (i + 1 != rels.size() && read(i + 1));
+          }))) {
+      ptr.paged = false;
+      ptr.kept = true;
+      for (auto [p, i] : ptr.refs)
+        if (!p->out.empty() && p->out[i].expr == R_PAGEOFF)
+          !ptr.loaded && p->out[i].type == IMAGE_REL_LLVM_FUSED_ACCESS
+              ? void(p->out[i].expr = R_LITERAL_ACCESS)
+              : reset(*p, i);
+    }
+    for (auto [p, i] : ptr.refs) {
+      SectionChunk &sc = p->sc;
+      ArrayRef<coff_relocation> rels = sc.getRelocs();
+      const coff_relocation &rel = rels[i];
+      bool x64 = isX64(sc);
+      if (p->out.empty())
         continue;
-      paged.erase(index);
-      kept.insert(index);
-      // An access of a pointer no fused read loads waits on none.
-      for (Part &q : scans)
-        for (size_t j = 0, n = q.out.size(); j != n; ++j)
-          if (q.out[j].expr == R_PAGEOFF &&
-              q.sc.getRelocs()[j].SymbolTableIndex == index)
-            !loaded.contains(index) &&
-                    q.out[j].type == IMAGE_REL_LLVM_FUSED_ACCESS
-                ? void(q.out[j].expr = R_LITERAL_ACCESS)
-                : reset(q, j);
+      // An x86-64 load of a record's word is dead where every index of the
+      // word takes it for itself; where a site of the pointer stays, it
+      // gives its register the word.
+      if (x64 && ptr.kept && p->out[i].expr == R_DEAD &&
+          rel.Type == IMAGE_REL_LLVM_FUSED_ACCESS)
+        p->out[i].expr = R_TLS;
+      // A fused read of a pointer the link binds, a local import's or a
+      // delay-loaded import's, is dead exactly where every fused site of the
+      // pointer in its function stops reading its register. The adrp only a
+      // dead ARM64 read reads goes with it, or gives the page of the target
+      // to the sites that take an offset in it.
+      if (!isRead(rel.Type) || ptr.kept || !bindsFusedSites(sc) ||
+          !(li || (imp && (imp->file->delayLoaded || ptr.released))) ||
+          (x64 && li ? p->out[i].expr == R_TYPE : !checkSite(sc, rel)))
+        continue;
+      p->out[i].expr = R_DEAD;
+      if (x64)
+        checkOrder(*p, rel);
+      else if (i && isAddressPair(sc, rels[i - 1], rel))
+        ptr.paged ? reset(*p, i - 1, li->getTarget())
+        : imp && isa_and_nonnull<DefinedSynthetic, DefinedLocalImport>(
+                     ptr.released)
+            ? reset(*p, i - 1, ptr.released)
+            : void(p->out[i - 1].expr = R_DEAD);
     }
   }
 
@@ -1682,7 +1724,6 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
   for (Part &p : scans) {
     SectionChunk &sc = p.sc;
     ObjFile *file = sc.file;
-    bool x64 = isX64(sc);
     ArrayRef<coff_relocation> rels = sc.getRelocs();
     SmallVector<Relocation, 0> &out = p.out;
     // A reference to the key that stays reads its import, which an image
@@ -1698,41 +1739,6 @@ static void scanFunction(ArrayRef<SectionChunk *> parts, LocalImportUses &uses,
     if (out.empty()) {
       readKey();
       continue;
-    }
-    // An x86-64 load of a record's word is dead where every index of the
-    // word takes it for itself; where a site of the pointer stays, it gives
-    // its register the word.
-    for (size_t i = 0, e = x64 ? out.size() : 0; i != e; ++i)
-      if (out[i].expr == R_DEAD &&
-          rels[i].Type == IMAGE_REL_LLVM_FUSED_ACCESS &&
-          kept.contains(rels[i].SymbolTableIndex))
-        out[i].expr = R_TLS;
-    // A fused read of a pointer the link binds, a local import's or a
-    // delay-loaded import's, is dead exactly where every fused site of the
-    // pointer in its function stops reading its register. The adrp only a
-    // dead ARM64 read reads goes with it, or gives the page of the target to
-    // the sites that take an offset in it.
-    for (size_t i : p.reads) {
-      const coff_relocation &rel = rels[i];
-      Symbol *sym = sc.getRelocTarget(rel);
-      auto *li = dyn_cast_or_null<DefinedLocalImport>(sym);
-      auto *imp = dyn_cast_or_null<DefinedImportData>(sym);
-      auto free = released.find(rel.SymbolTableIndex);
-      if (!bindsFusedSites(sc) ||
-          !(li ||
-            (imp && (imp->file->delayLoaded || free != released.end()))) ||
-          (x64 && li ? out[i].expr == R_TYPE : !checkSite(sc, rel)) ||
-          kept.contains(rel.SymbolTableIndex))
-        continue;
-      out[i].expr = R_DEAD;
-      if (x64)
-        checkOrder(p, rel);
-      else if (i && isAddressPair(sc, rels[i - 1], rel))
-        paged.contains(rel.SymbolTableIndex) ? reset(p, i - 1, li->getTarget())
-        : imp && free != released.end() &&
-                isa<DefinedSynthetic, DefinedLocalImport>(free->second)
-            ? reset(p, i - 1, free->second)
-            : void(out[i - 1].expr = R_DEAD);
     }
     readKey();
     // What still refers to a thread-local variable's record, or to its
