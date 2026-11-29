@@ -87,10 +87,6 @@ bool Symbol::isLive() const {
     return imp->file->live;
   if (auto *imp = dyn_cast<DefinedImportThunk>(this))
     return imp->getChunk()->live;
-  if (auto *imp = dyn_cast<DefinedLocalImport>(this))
-    return imp->getChunk()->isLive();
-  if (FunctionOverrideThunk *t = FunctionOverrideThunk::get(this))
-    return t->live;
   // Assume any other kind of symbol is live.
   return true;
 }
@@ -130,7 +126,7 @@ Symbol *Undefined::getWeakAlias() {
   DenseSet<Symbol *> weakChain;
   for (Symbol *a = weakAlias; a; a = cast<Undefined>(a)->weakAlias) {
     // Anti-dependency symbols can't be chained.
-    if (a->isAntiDep())
+    if (a->isAntiDep)
       break;
     if (!isa<Undefined>(a))
       return a;
@@ -151,9 +147,7 @@ bool Undefined::resolveWeakAlias() {
   // Symbols. For that reason we need to check which type of symbol we
   // are dealing with and copy the correct number of bytes.
   StringRef name = getName();
-  unsigned kind = weakKind;
-  // Whether the name's address is an import is the name's own.
-  bool imported = addressImported;
+  bool wasAntiDep = isAntiDep;
   if (isa<DefinedRegular>(d))
     memcpy(this, d, sizeof(DefinedRegular));
   else if (isa<DefinedAbsolute>(d))
@@ -163,8 +157,7 @@ bool Undefined::resolveWeakAlias() {
 
   nameData = name.data();
   nameSize = name.size();
-  weakKind = kind;
-  addressImported = imported;
+  isAntiDep = wasAntiDep;
   return true;
 }
 
@@ -175,11 +168,6 @@ MemoryBufferRef LazyArchive::getMemberBuffer() {
   return CHECK(c.getMemoryBufferRef(),
                "could not get the buffer for the member defining symbol " +
                    toCOFFString(file->symtab.ctx, sym));
-}
-
-bool LazyArchive::isImport() {
-  return identify_magic(getMemberBuffer().getBuffer()) ==
-         file_magic::coff_import_library;
 }
 } // namespace coff
 } // namespace lld

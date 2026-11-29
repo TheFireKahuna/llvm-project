@@ -9,8 +9,6 @@
 #ifndef LLD_COFF_CONFIG_H
 #define LLD_COFF_CONFIG_H
 
-#include "lld/Common/Bsymbolic.h"
-#include "lld/Common/CallGraphSort.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
@@ -37,7 +35,6 @@ class DefinedAbsolute;
 class StringChunk;
 class Symbol;
 class InputFile;
-class ImportFile;
 class SectionChunk;
 
 // Short aliases.
@@ -69,8 +66,6 @@ struct Export {
   bool noname = false;
   bool data = false;
   bool isPrivate = false;
-  // link.exe's THREAD_DATA: name is a thread-local, exported by its offset.
-  bool threadData = false;
   bool constant = false;
 
   // If an export is a form of /export:foo=dllname.bar, that means
@@ -78,11 +73,6 @@ struct Export {
   // forwardTo is set to "dllname.bar" part. Usually empty.
   StringRef forwardTo;
   StringChunk *forwardChunk = nullptr;
-  // The export's name in the export name table.
-  StringChunk *nameChunk = nullptr;
-  // The import that an offer of a vague entity forwards to: an image that
-  // reads the import library imports from that import's DLL.
-  ImportFile *owner = nullptr;
 
   ExportSource source = ExportSource::Unset;
   StringRef symbolName;
@@ -145,9 +135,6 @@ struct Configuration {
   bool forceMultiple = false;
   bool forceMultipleRes = false;
   bool forceUnresolved = false;
-  // Whether a DLL imports what nothing in the link defines from the
-  // executable that loads it, as ELF's -shared does.
-  bool unresolvedHostImports = false;
   bool debug = false;
   bool includeDwarfChunks = false;
   bool debugGHashes = false;
@@ -163,8 +150,6 @@ struct Configuration {
   llvm::cl::LibraryOptionsContext libraryOptions;
   std::vector<std::string> natvisFiles;
   llvm::StringMap<std::string> namedStreams;
-  // The input sections /coffsecttopdbstrm moves into PDB streams.
-  llvm::StringMap<StringRef> sectionStreams;
   llvm::SmallString<128> pdbAltPath;
   int pdbPageSize = 4096;
   llvm::SmallString<128> pdbPath;
@@ -181,34 +166,7 @@ struct Configuration {
   bool dll = false;
   StringRef implib;
   bool noimplib = false;
-  // -offers-baseline and -offers-epoch.
-  StringRef offersBaseline;
-  bool offersEpoch = false;
   llvm::StringSet<> delayLoads;
-  // The delay-loaded DLLs of /delay:nocanonical, whose functions' addresses
-  // stay their thunks'.
-  llvm::StringSet<> delayNoCanonical;
-  // The DLLs, in lower case, whose offers of vague entities the image does
-  // not take.
-  llvm::StringSet<> ignoredOffers;
-  // The vague entities, and the DLLs after '@' in lower case, whose copies in
-  // more than one image the link accepts.
-  std::vector<StringRef> allowedDuplicates;
-  // The objects and archives, by their file names in lower case, whose
-  // references to a function all take the address it has in the image
-  // alone; an empty name stands for every input.
-  llvm::StringSet<> ignoredAddressEquality;
-  // Which of its own vague entities a DLL binds for good.
-  BsymbolicKind bsymbolic = BsymbolicKind::None;
-  bool delayUnload = false;
-  bool didatOwnSection = false;
-  // A bare /wholearchive in a directive.
-  bool wholeArchive = false;
-  // The input sections /icfsection lets ICF fold and /includecoffsection
-  // keeps, and the output sections whose functions /nofunctionpadsection
-  // leaves unpadded.
-  llvm::StringSet<> icfSections, includeCoffSections, noFunctionPadSections;
-  bool noOptDidat = false;
   std::map<std::string, int> dllOrder;
   Symbol *arm64ECIcallHelper = nullptr;
 
@@ -216,9 +174,6 @@ struct Configuration {
 
   // /guard:cf
   int guardCF = GuardCFLevel::Off;
-  bool guardExportSuppress = false;
-  // Functions /guardsym lists, which the guard table lists as suppressed.
-  std::vector<Symbol *> guardSuppressed;
 
   // Used for SafeSEH.
   bool safeSEH = false;
@@ -333,15 +288,6 @@ struct Configuration {
   // Used for /lto-pgo-warn-mismatch:
   bool ltoPGOWarnMismatch = true;
 
-  // Used for /lto-whole-program-visibility:
-  bool ltoWholeProgramVisibility = false;
-
-  // Used for /lto-validate-all-vtables-have-type-infos:
-  bool ltoValidateAllVtablesHaveTypeInfos = false;
-
-  // The result of the check /lto-validate-all-vtables-have-type-infos asks for.
-  bool ltoAllVtablesHaveTypeInfos = false;
-
   // Used for /lto-sample-profile:
   llvm::StringRef ltoSampleProfileName;
 
@@ -349,7 +295,7 @@ struct Configuration {
   llvm::MapVector<std::pair<const SectionChunk *, const SectionChunk *>,
                   uint64_t>
       callGraphProfile;
-  CGProfileSortKind callGraphProfileSort = CGProfileSortKind::None;
+  bool callGraphProfileSort = false;
 
   // Used for /print-symbol-order:
   StringRef printSymbolOrder;
@@ -382,9 +328,6 @@ struct Configuration {
   bool cetCompatStrict = false;
   bool cetCompatIpValidationRelaxed = false;
   bool cetCompatDynamicApisInProcOnly = false;
-  bool functionOverride = false;
-  // The functions of /funcoverridedisablefunc.
-  llvm::StringSet<> disabledFunctionOverrides;
   bool hotpatchCompat = false;
   bool nxCompat = true;
   bool allowIsolation = true;
@@ -415,6 +358,7 @@ struct Configuration {
   bool writeCheckSum = false;
   bool prefetchInputs = false;
   EmitKind emit = EmitKind::Obj;
+  bool allowDuplicateWeak = false;
   BuildIDHash buildIDHash = BuildIDHash::None;
   llvm::StringRef optRemarksFilename;
   llvm::StringRef optRemarksPasses;

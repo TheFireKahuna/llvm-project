@@ -43,9 +43,6 @@ def color_diagnostics_eq: Joined<["--"], "color-diagnostics=">,
     HelpText<"Use colors in diagnostics (default: auto)">,
     MetaVarName<"[auto,always,never]">;
 def defaultlib : P<"defaultlib", "Add the library to the list of input files">;
-def delay : P<"delay",
-    "Delay-load option: unload (write unload tables), nobind, or "
-    "nocanonical:<dll> (its functions' addresses stay their thunks')">;
 def delayload : P<"delayload", "Delay loaded DLL name">;
 def diasdkdir : P<"diasdkdir", "Set the location of the DIA SDK">;
 def discard_section : P<"discard-section", "Discard input sections by name">;
@@ -60,26 +57,16 @@ def export  : P<"export", "Export a function">;
 // No help text because /failifmismatch is not intended to be used by the user.
 def failifmismatch : P<"failifmismatch", "">;
 def filealign : P<"filealign", "Section alignment in the output file">;
-def coffsecttopdbstrm : P<"coffsecttopdbstrm",
-    "Move the named section into a named PDB stream">,
-    MetaVarName<"<section>=<stream>">;
 def functionpadmin : F<"functionpadmin">;
 def functionpadmin_opt : P<"functionpadmin",
     "Prepares an image for hotpatching">;
-def nofunctionpadsection : P<"nofunctionpadsection",
-    "Do not pad the functions of the named output section">;
 def dependentloadflag : F<"dependentloadflag">;
 def dependentloadflag_opt : P<"dependentloadflag",
     "Sets the default load flags used to resolve the statically linked imports of a module">;
 def guard   : P<"guard", "Control flow guard">;
-def guardsym : P<"guardsym", "Suppress a function in the guard function table">;
 def heap    : P<"heap", "Size of the heap">;
-def icfsection : P<"icfsection",
-    "Let /opt:icf fold the read-only data of the named section">;
 def ignore : P<"ignore", "Specify warning codes to ignore">;
 def implib  : P<"implib", "Import library name">;
-def includecoffsection : P<"includecoffsection",
-    "Keep the named section under /opt:ref">;
 def noimplib : F<"noimplib">,
     HelpText<"Don't output an import lib">;
 def lib : F<"lib">,
@@ -170,17 +157,8 @@ def defarm64native
 def debug : F<"debug">, HelpText<"Embed a symbol table in the image">;
 def debug_opt : P<"debug", "Embed a symbol table in the image with option">;
 def debugtype : P<"debugtype", "Debug Info Options">;
-def didatownsection : F<"didatownsection">,
-    HelpText<"Protect the delay-load IAT in its own .didat section">;
 def dll : F<"dll">, HelpText<"Create a DLL">;
 def driver : F<"driver">, HelpText<"Generate a Windows NT Kernel Mode Driver">;
-def funcoverride : F<"funcoverride">,
-    HelpText<"Let Windows select function bodies as it maps the image">;
-def funcoverridedisablefunc : P<"funcoverridedisablefunc",
-    "Keep the default body of each function named, with no record">;
-// Every call site the link can prove is listed for Windows to rewrite.
-defm funcoverrideoncallsites : B_priv<"funcoverrideoncallsites">;
-def funcoverrideemitcand : P_priv<"funcoverrideemitcand">;
 def driver_wdm : F<"driver:wdm">,
     HelpText<"Set IMAGE_FILE_UP_SYSTEM_ONLY bit in PE header">;
 def driver_uponly : F<"driver:uponly">,
@@ -191,8 +169,6 @@ def nodefaultlib_all : F<"nodefaultlib">,
     HelpText<"Remove all default libraries">;
 def noentry : F<"noentry">,
     HelpText<"Don't add reference to DllMainCRTStartup; only valid with /dll">;
-def nooptdidat : F<"nooptdidat">,
-    HelpText<"Leave the delay-load IAT unprotected in .data">;
 def profile : F<"profile">;
 def repro : F<"Brepro">,
     HelpText<"Use a hash of the executable as the PE header timestamp">;
@@ -273,42 +249,11 @@ def help : F<"help">;
 def help_q : Flag<["/??", "-??", "/?", "-?"], "">, Alias<help>;
 
 // LLD extensions
-def Bno_symbolic : F<"Bno-symbolic">,
-    HelpText<"Let another image's vague entities stand for a DLL's own (default)">;
-def Bsymbolic : F<"Bsymbolic">,
-    HelpText<"Bind a DLL's vague entities to its own definitions">;
-def Bsymbolic_functions : F<"Bsymbolic-functions">,
-    HelpText<"Bind a DLL's vague functions to its own definitions">;
-def Bsymbolic_non_weak : F<"Bsymbolic-non-weak">,
-    HelpText<"Accepted as for ELF: a vague entity is weak, so none is bound">;
-def Bsymbolic_non_weak_functions : F<"Bsymbolic-non-weak-functions">,
-    HelpText<"Accepted as for ELF: a vague entity is weak, so none is bound">;
 defm auto_import : B_priv<"auto-import">;
 defm runtime_pseudo_reloc : B_priv<"runtime-pseudo-reloc">;
 def end_lib : F<"end-lib">,
   HelpText<"End group of objects treated as if they were in a library">;
 def exclude_all_symbols : F<"exclude-all-symbols">;
-def exclude_libs : P<"exclude-libs",
-    "Keep the exports that the members of static libraries state out of the image">,
-    MetaVarName<"<lib[,lib,...]|ALL>">;
-def : Separate<["--", "-"], "exclude-libs">, Alias<exclude_libs>;
-def : Joined<["--", "-"], "exclude-libs=">, Alias<exclude_libs>;
-def allow_vague_duplicate : P<"allow-vague-duplicate",
-    "Accept that images keep their own copies of a vague entity, or every one an image keeps">,
-    MetaVarName<"<entity|@dll>">;
-def offers_baseline : P<"offers-baseline",
-    "Mark the vague entities that the import library of a release the DLL replaces does not export">,
-    MetaVarName<"<lib>">;
-def offers_epoch : F<"offers-epoch">,
-    HelpText<"Export an epoch of what the DLL keeps, which a newer release that keeps more renames">;
-def ignore_offers : P<"ignore-offers",
-    "Keep the image's own copies of the vague entities that a DLL offers">,
-    MetaVarName<"<dll>">;
-def ignore_address_equality : F<"ignore-function-address-equality">,
-    HelpText<"Let the objects of other producers keep the image's own address of each function">;
-def ignore_address_equality_file : P<"ignore-function-address-equality",
-    "Let that object or archive keep the image's own address of each function">,
-    MetaVarName<"<file>">;
 def export_all_symbols : F<"export-all-symbols">;
 defm demangle : B<"demangle",
     "Demangle symbols in output (default)",
@@ -326,23 +271,9 @@ def pdb_source_path : P<"pdbsourcepath",
     "Base path used to make relative source file path absolute in PDB">;
 def rsp_quoting : Joined<["--"], "rsp-quoting=">,
   HelpText<"Quoting style for response files, 'windows' (default) or 'posix'">;
-def rpath : Separate<["--", "-"], "rpath">, MetaVarName<"<dir>">,
-  HelpText<"Ignored: a PE image has no run-time library search path">;
-def : Joined<["--", "-"], "rpath=">, Alias<rpath>;
 def start_lib : F<"start-lib">,
   HelpText<"Start group of objects treated as if they were in a library">;
 defm stdcall_fixup : B_priv<"stdcall-fixup">;
-def unresolved_host_imports : F<"unresolved-host-imports">,
-    HelpText<"Import what nothing in a DLL's link defines from the executable "
-             "that loads the DLL">;
-def no_undefined : Flag<["--", "-"], "no-undefined">,
-    HelpText<"Report what nothing in the link defines (default)">;
-def z : Separate<["-"], "z">, MetaVarName<"<option>">,
-    HelpText<"defs: as --no-undefined">;
-def version_script : P<"version-script",
-    "Narrow the exports that objects state with a GNU version script">;
-def : Separate<["--", "-"], "version-script">, Alias<version_script>;
-def : Joined<["--", "-"], "version-script=">, Alias<version_script>;
 def thinlto_emit_imports_files :
     F<"thinlto-emit-imports-files">,
     HelpText<"Emit .imports files with -thinlto-index-only">;
@@ -386,16 +317,6 @@ defm lto_pgo_warn_mismatch: B<
      "lto-pgo-warn-mismatch",
      "turn on warnings about profile cfg mismatch (default)>",
      "turn off warnings about profile cfg mismatch">;
-defm lto_whole_program_visibility: B<"lto-whole-program-visibility",
-    "Asserts that the LTO link has whole program visibility",
-    "Asserts that the LTO link does not have whole program visibility (default)">;
-defm lto_validate_all_vtables_have_type_infos: B<
-    "lto-validate-all-vtables-have-type-infos",
-    "Validate that all vtables have type infos for LTO link",
-    "Do not validate that all vtables have type infos for LTO link (default)">;
-def lto_known_safe_vtables : P<"lto-known-safe-vtables",
-    "When -lto-validate-all-vtables-have-type-infos is enabled, skip validation "
-    "on these vtables (_ZTV symbols)">;
 def dash_dash_version : Flag<["--"], "version">,
   HelpText<"Display the version number and exit">;
 def threads
@@ -404,12 +325,10 @@ def threads
 def call_graph_ordering_file: P<
     "call-graph-ordering-file",
     "Layout sections to optimize the given callgraph">;
-def call_graph_profile_sort: P<
+defm call_graph_profile_sort: B<
     "call-graph-profile-sort",
-    "Reorder sections with call graph profile using the specified algorithm: "
-    "cdsort (default), hfsort or none">;
-def : F<"call-graph-profile-sort">, Alias<call_graph_profile_sort>,
-    AliasArgs<["cdsort"]>;
+    "Reorder sections with call graph profile (default)",
+    "Do not reorder sections with call graph profile">;
 def print_symbol_order: P<
     "print-symbol-order",
     "Print a symbol order specified by /call-graph-ordering-file and "
@@ -484,6 +403,7 @@ def nocoffgrpinfo: F<"nocoffgrpinfo">;
 def noexp : F<"noexp">;
 def novcfeature: F<"novcfeature">;
 
+def delay : P_priv<"delay">;
 def errorreport : P_priv<"errorreport">;
 def idlout : P_priv<"idlout">;
 def ilk : P_priv<"ilk">;
@@ -494,3 +414,4 @@ def maxilksize : P_priv<"maxilksize">;
 def tlbid : P_priv<"tlbid">;
 def tlbout : P_priv<"tlbout">;
 def verbose_all : P_priv<"verbose">;
+def guardsym : P_priv<"guardsym">;

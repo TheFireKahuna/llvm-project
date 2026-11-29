@@ -20,12 +20,8 @@
 #include "ICF.h"
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
-#include "InputFiles.h"
-#include "Relocations.h"
-#include "SymbolTable.h"
 #include "Symbols.h"
 #include "lld/Common/Timer.h"
-#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
@@ -39,16 +35,10 @@ namespace lld::coff {
 
 class ICF {
 public:
-  ICF(COFFLinkerContext &c, bool unwind) : unwind(unwind), ctx(c) {}
-  UnwindFolds run();
+  ICF(COFFLinkerContext &c) : ctx(c) {}
+  void run();
 
 private:
-  bool addUnwindRecord(SectionChunk *c);
-
-  ArrayRef<uint8_t> getContents(const SectionChunk *c) const {
-    return unwind ? ArrayRef(records.find(c)->second) : c->getContents();
-  }
-
   template <bool constant> void segregate(size_t begin, size_t end);
 
   bool assocEquals(const SectionChunk *a, const SectionChunk *b);
@@ -66,16 +56,6 @@ private:
   void forEachClass(std::function<void(size_t, size_t)> fn);
 
   std::vector<SectionChunk *> chunks;
-  // Whether this pass folds the unwind records of resized code, after
-  // relaxation, and each such record with its spans' values in its bytes. Two
-  // functions' records name each its own function's labels, so they are equal
-  // only in what their spans measure.
-  bool unwind;
-  llvm::DenseMap<const SectionChunk *, SmallVector<uint8_t, 0>> records;
-  // The unwind info of each associative code section, a part of the function
-  // it is associative to: the function's .pdata sections that name it.
-  llvm::DenseMap<const SectionChunk *, SmallVector<const SectionChunk *, 1>>
-      partUnwind;
   int cnt = 0;
   std::atomic<bool> repeat = {false};
 
@@ -94,22 +74,15 @@ private:
 // section is insignificant to the user program and the behaviour matches that
 // of the Visual C++ linker.
 bool ICF::isEligible(SectionChunk *c) {
-  // Non-comdat chunks, dead chunks, writable chunks and chunks kept distinct
-  // are not eligible.
+  // Non-comdat chunks, dead chunks, and writable chunks are not eligible.
   bool writable =
       c->getOutputCharacteristics() & llvm::COFF::IMAGE_SCN_MEM_WRITE;
-  if (!c->isCOMDAT() || !c->live || writable || c->keepDistinct)
+  if (!c->isCOMDAT() || !c->live || writable)
     return false;
 
-  // Under regular (not safe) ICF, all code sections are eligible, but in a
-  // link for Windows Itanium or NT-POSIX, where a function whose address is
-  // significant keeps its own.
-  if (ctx.config.doICF == ICFLevel::All && !ctx.hasForkObject &&
+  // Under regular (not safe) ICF, all code sections are eligible.
+  if ((ctx.config.doICF == ICFLevel::All) &&
       c->getOutputCharacteristics() & llvm::COFF::IMAGE_SCN_MEM_EXECUTE)
-    return true;
-
-  // So is a read-only section an /icfsection names, as in link.exe.
-  if (ctx.config.icfSections.contains(c->getSectionName()))
     return true;
 
   // .pdata and .xdata unwind info sections are eligible.
@@ -153,19 +126,8 @@ template <bool constant> void ICF::segregate(size_t begin, size_t end) {
 }
 
 // Returns true if two sections' associative children, i.e. exception handling
-// metadata such as .pdata and .xdata, are equal. A part of a function in an
-// associative section has no children, and its unwind info, which its code
-// does not show where it has no prologue of its own, is among the function's:
-// two parts are equal only where that is.
+// metadata such as .pdata and .xdata, are equal.
 bool ICF::assocEquals(const SectionChunk *a, const SectionChunk *b) {
-  auto eqClasses = [&](const SectionChunk *ia, const SectionChunk *ib) {
-    return ia->eqClass[cnt % 2] == ib->eqClass[cnt % 2];
-  };
-  auto pa = partUnwind.find(a), pb = partUnwind.find(b);
-  if ((pa == partUnwind.end()) != (pb == partUnwind.end()) ||
-      (pa != partUnwind.end() &&
-       !llvm::equal(pa->second, pb->second, eqClasses)))
-    return false;
   // Ignore associated metadata sections that don't participate in ICF, such as
   // debug info and CFGuard metadata.
   auto considerForICF = [](const SectionChunk &assoc) {
@@ -187,9 +149,8 @@ bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
   auto eqSym = [&](Symbol *b1, Symbol *b2) {
     if (b1 == b2)
       return true;
-    // Only one is null where only one PAIR is a fork object's.
-    auto *d1 = dyn_cast_or_null<DefinedRegular>(b1);
-    auto *d2 = dyn_cast_or_null<DefinedRegular>(b2);
+    auto *d1 = dyn_cast<DefinedRegular>(b1);
+    auto *d2 = dyn_cast<DefinedRegular>(b2);
     if (!d1 || !d2)
       return false;
     if constexpr (constant)
@@ -199,63 +160,21 @@ bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
   };
 
   auto eqReloc = [&](const coff_relocation &r1, const coff_relocation &r2) {
-    // Fused sites bind only where the assembler checked them.
     if constexpr (constant)
-      if (r1.Type != r2.Type || r1.VirtualAddress != r2.VirtualAddress ||
-          (r1.Type == COFF::IMAGE_REL_LLVM_ALIGN &&
-           r1.SymbolTableIndex != r2.SymbolTableIndex) ||
-          (COFF::hasRelocFlag(a->getMachine(), r1.Type,
-                               COFF::RelocFlag::Fused) &&
-           a->file->fusedChecked != b->file->fusedChecked))
+      if (r1.Type != r2.Type || r1.VirtualAddress != r2.VirtualAddress)
         return false;
-    return eqSym(a->getRelocTarget(r1), b->getRelocTarget(r2));
+    return eqSym(a->file->getSymbol(r1.SymbolTableIndex),
+                 b->file->getSymbol(r2.SymbolTableIndex));
   };
-  // The facts of a section's sites say how the link rewrites them.
-  if constexpr (constant)
-    if (a->file->getSiteFacts(a) != b->file->getSiteFacts(b))
-      return false;
-  // An unwind record's spans are in its bytes, as their values.
-  auto relocs = [&](const SectionChunk *c) {
-    return make_filter_range(c->getRelocs(), [=](const coff_relocation &r) {
-      return !unwind || !(c->isPair(r.Type) || c->getPair(r));
-    });
-  };
-  auto ra = relocs(a), rb = relocs(b);
-  if (!std::equal(ra.begin(), ra.end(), rb.begin(), rb.end(), eqReloc))
-    return false;
-
-  auto eqSwitch = [&](const SwitchTable &s1, const SwitchTable &s2) {
-    if constexpr (constant)
-      if (s1.count != s2.count || s1.type != s2.type || s1.flags != s2.flags)
-        return false;
-    return eqSym(s1.branch, s2.branch) && eqSym(s1.table, s2.table) &&
-           eqSym(s1.base, s2.base) && eqSym(s1.load, s2.load);
-  };
-  if (!llvm::equal(a->file->getSwitchTables(a), b->file->getSwitchTables(b),
-                   eqSwitch))
-    return false;
-
-  // Spans are equal where they state the same of code that folds, or of the
-  // two sections themselves. An unwind record's are in its bytes.
-  auto eqSpans = [&](const SpanList &l1, const SpanList &l2) {
-    if constexpr (constant)
-      if (l1.spans != l2.spans)
-        return false;
-    return (l1.target == a && l2.target == b) ||
-           l1.target->eqClass[cnt % 2] == l2.target->eqClass[cnt % 2];
-  };
-  if (!unwind &&
-      !llvm::equal(a->file->getSpans(a), b->file->getSpans(b), eqSpans))
+  if (!llvm::equal(a->getRelocs(), b->getRelocs(), eqReloc))
     return false;
 
   if constexpr (constant) {
     return a->getOutputCharacteristics() == b->getOutputCharacteristics() &&
            a->getSectionName() == b->getSectionName() &&
            a->header->SizeOfRawData == b->header->SizeOfRawData &&
-           (unwind || a->checksum == b->checksum) &&
-           getContents(a) == getContents(b) &&
-           a->getMachine() == b->getMachine() && a->resizable == b->resizable &&
-           a->guardSuppressed == b->guardSuppressed && assocEquals(a, b);
+           a->checksum == b->checksum && a->getContents() == b->getContents() &&
+           a->getMachine() == b->getMachine() && assocEquals(a, b);
   } else {
     Symbol *e1 = a->getEntryThunk();
     Symbol *e2 = b->getEntryThunk();
@@ -315,69 +234,21 @@ void ICF::forEachClass(std::function<void(size_t, size_t)> fn) {
   ++cnt;
 }
 
-// Keeps the bytes of c with its spans' values, where c is an unwind record
-// each of whose spans has a value that fits its field.
-bool ICF::addUnwindRecord(SectionChunk *c) {
-  ArrayRef<coff_relocation> rels = c->getRelocs();
-  ArrayRef<uint8_t> contents = c->getContents();
-  if (!c->file->forkObject || !isEligible(c) ||
-      c->getSectionName().split('$').first != ".xdata")
-    return false;
-  // A field is read as a word wherever it ends.
-  SmallVector<uint8_t, 0> record(contents.size() + 4);
-  memcpy(record.data(), contents.data(), contents.size());
-  ScannedSection *s = c->getScanned();
-  for (size_t i = 0, e = rels.size(); i != e; ++i) {
-    if (!c->getPair(rels[i]))
-      continue;
-    auto *a = dyn_cast_or_null<DefinedRegular>(c->getTarget(i, s));
-    auto *b = dyn_cast_or_null<DefinedRegular>(c->getTarget(i + 1, s));
-    uint32_t offset = rels[i].VirtualAddress;
-    bool aligned;
-    if (!a || !b || !a->getChunk()->live || !b->getChunk()->live ||
-        offset >= contents.size())
-      return false;
-    int64_t v = int64_t(a->getRVA()) - b->getRVA();
-    COFF::RelocField field =
-        COFF::getRelocRow(c->getMachine(), rels[i].Type)->Field;
-    if (!COFF::relocFieldFits(field, v, contents.drop_front(offset), aligned) ||
-        !aligned)
-      return false;
-    COFF::writeRelocField(field, {&record[offset], contents.size() - offset},
-                          v);
-  }
-  writeSpans(*c, record.data());
-  records[c] = std::move(record);
-  return true;
-}
-
 // Merge identical COMDAT sections.
 // Two sections are considered the same if their section headers,
 // contents and relocations are all the same.
-UnwindFolds ICF::run() {
+void ICF::run() {
   llvm::TimeTraceScope timeScope("ICF");
   ScopedTimer t(ctx.icfTimer);
 
   // Collect only mergeable sections and group by hash value.
   uint32_t nextId = 1;
-  std::vector<SectionChunk *> followers;
   for (Chunk *c : ctx.driver.getChunks()) {
     if (auto *sc = dyn_cast<SectionChunk>(c)) {
-      if (!unwind && sc->live && sc->getSectionName() == ".pdata")
-        for (const coff_relocation &r : sc->getRelocs())
-          if (auto *d = dyn_cast_or_null<DefinedRegular>(sc->getRelocTarget(r)))
-            if (SectionChunk *part = d->getChunk();
-                part->selection == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE &&
-                (part->getOutputCharacteristics() & COFF::IMAGE_SCN_MEM_EXECUTE))
-              if (auto &records = partUnwind[part];
-                  records.empty() || records.back() != sc)
-                records.push_back(sc);
-      if (unwind ? addUnwindRecord(sc) : isEligible(sc))
+      if (isEligible(sc))
         chunks.push_back(sc);
       else
         sc->eqClass[0] = nextId++;
-      if (unwind && sc->repl != sc)
-        followers.push_back(sc);
     }
   }
 
@@ -390,7 +261,7 @@ UnwindFolds ICF::run() {
 
   // Initially, we use hash values to partition sections.
   parallelForEach(chunks, [&](SectionChunk *sc) {
-    sc->eqClass[0] = xxh3_64bits(getContents(sc));
+    sc->eqClass[0] = xxh3_64bits(sc->getContents());
   });
 
   // Combine the hashes of the sections referenced by each section into its
@@ -398,11 +269,9 @@ UnwindFolds ICF::run() {
   for (unsigned cnt = 0; cnt != 2; ++cnt) {
     parallelForEach(chunks, [&](SectionChunk *sc) {
       uint32_t hash = sc->eqClass[cnt % 2];
-      // A record's spans name labels of its own function.
-      if (!unwind)
-        for (Symbol *b : sc->symbols())
-          if (auto *sym = dyn_cast_or_null<DefinedRegular>(b))
-            hash += sym->getChunk()->eqClass[cnt % 2];
+      for (Symbol *b : sc->symbols())
+        if (auto *sym = dyn_cast_or_null<DefinedRegular>(b))
+          hash += sym->getChunk()->eqClass[cnt % 2];
       // Set MSB to 1 to avoid collisions with non-hash classes.
       sc->eqClass[(cnt + 1) % 2] = hash | (1U << 31);
     });
@@ -444,26 +313,9 @@ UnwindFolds ICF::run() {
       chunks[begin]->replace(chunks[i]);
     }
   });
-
-  // A record folded now may be the one an earlier pass folded others into:
-  // they follow it, so that every symbol in them reaches a live record.
-  UnwindFolds folds;
-  if (unwind) {
-    for (SectionChunk *c : chunks)
-      if (!c->live)
-        folds.push_back({c, c});
-    for (SectionChunk *c : followers)
-      if (!c->repl->live)
-        folds.push_back({c, std::exchange(c->repl, c->repl->repl)});
-  }
-  return folds;
 }
 
 // Entry point to ICF.
-void doICF(COFFLinkerContext &ctx) { ICF(ctx, /*unwind=*/false).run(); }
+void doICF(COFFLinkerContext &ctx) { ICF(ctx).run(); }
 
-UnwindFolds mergeUnwindRecords(COFFLinkerContext &ctx) {
-  return ctx.config.doICF == ICFLevel::None ? UnwindFolds()
-                                            : ICF(ctx, /*unwind=*/true).run();
-}
 } // namespace lld::coff

@@ -13,7 +13,6 @@
 #include "SymbolTable.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/IR/RuntimeLibcalls.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
@@ -215,96 +214,43 @@ static StringRef mangle(Twine sym, MachineTypes machine) {
 // This function instantiates wrapper symbols. At this point, they seem
 // like they are not being used at all, so we explicitly set some flags so
 // that LTO won't eliminate them.
-// Binds to X the names of the real X that something refers to now: __real_X,
-// and __imp___real_X, from which code that may import X reads its address. As
-// with GNU ld, a strong reference loads X if an archive or an import library
-// offers it, and a weak one, which loads no archive member elsewhere, does not.
-static bool addWrappedReal(SymbolTable &symtab, WrappedSymbol &w) {
-  StringRef name = mangle("__real_" + w.name, symtab.machine);
-  bool bound = false;
-  auto bind = [&](Symbol *&real, const Twine &realName) {
-    if (real || !(real = symtab.find(realName.str())))
-      return;
-    bound = true;
-    real->deferUndefined = true;
-    real->canInline = false;
-    real->isUsedInRegularObj = true;
-    auto *u = dyn_cast<Undefined>(real);
-    if (w.sym->isLazy() && !(u && u->weakAlias))
-      symtab.addUndefined(w.sym->getName());
-  };
-  bind(w.real, name);
-  bind(w.realImp, "__imp_" + name);
-  return bound;
-}
-
-bool lld::coff::addWrappedSymbols(SymbolTable &symtab,
+void lld::coff::addWrappedSymbols(SymbolTable &symtab,
                                   opt::InputArgList &args) {
-  size_t numWrapped = symtab.wrapped.size();
-  bool bound = false;
-  for (WrappedSymbol &w : symtab.wrapped)
-    bound |= addWrappedReal(symtab, w);
-  for (auto *arg : args.filtered(OPT_wrap))
-    addWrappedSymbol(symtab, arg->getValue());
-  for (StringRef name : symtab.directiveWraps)
-    addWrappedSymbol(symtab, name, /*fromDirective=*/true);
-  symtab.wrapsAdded = true;
-  return bound || symtab.wrapped.size() != numWrapped;
-}
+  std::vector<WrappedSymbol> v;
+  DenseSet<StringRef> seen;
 
-void lld::coff::addWrappedSymbol(SymbolTable &symtab, StringRef name,
-                                 bool fromDirective) {
-  // A wrap of X renames the references to its entry that is passed its
-  // thread pointer too, whose __wrap_X$tp follows __wrap_X.
-  if (symtab.ctx.hasForkObject && !name.ends_with("$tp"))
-    addWrappedSymbol(symtab, saver().save(name + "$tp"), fromDirective);
-  Symbol *sym = symtab.findUnderscore(name);
-  if (llvm::any_of(symtab.wrapped,
-                   [&](const WrappedSymbol &w) { return w.sym == sym; }))
-    return;
-  // The program's own X stands, and its wrapper is not loaded.
-  if (fromDirective && isa_and_nonnull<DefinedCOFF>(sym))
-    return;
+  for (auto *arg : args.filtered(OPT_wrap)) {
+    StringRef name = arg->getValue();
+    if (!seen.insert(name).second)
+      continue;
 
-  // As with GNU ld, a wrap renames references and loads nothing else, so it
-  // waits while nothing refers to X or __real_X, or to the import pointer of
-  // either, which names no X. The LTO code generator may call a runtime
-  // library function that no bitcode symbol names, so with bitcode such a
-  // function counts as referenced.
-  auto isReferenced = [&](const Twine &name) {
-    Symbol *s = symtab.find(name.str());
-    return s && !s->isLazy();
-  };
-  StringRef x = sym ? sym->getName() : mangle(name, symtab.machine);
-  StringRef real = mangle("__real_" + name, symtab.machine);
-  if (isReferenced(real) || isReferenced("__imp_" + x) ||
-      isReferenced("__imp_" + real)) {
+    Symbol *sym = symtab.findUnderscore(name);
     if (!sym)
-      sym = symtab.addUndefined(x);
-  } else if (!sym || (sym->isLazy() &&
-                      (symtab.bitcodeFileInstances.empty() ||
-                       RTLIB::RuntimeLibcallsInfo::lookupLibcallImplName(name)
-                           .empty()))) {
-    return;
+      continue;
+
+    Symbol *real =
+        symtab.addUndefined(mangle("__real_" + name, symtab.machine));
+    Symbol *wrap =
+        symtab.addUndefined(mangle("__wrap_" + name, symtab.machine));
+    v.push_back({sym, real, wrap});
+
+    // These symbols may seem undefined initially, but don't bail out
+    // at symtab.reportUnresolvable() due to them, but let wrapSymbols
+    // below sort things out before checking finally with
+    // symtab.resolveRemainingUndefines().
+    sym->deferUndefined = true;
+    real->deferUndefined = true;
+    // We want to tell LTO not to inline symbols to be overwritten
+    // because LTO doesn't know the final symbol contents after renaming.
+    real->canInline = false;
+    sym->canInline = false;
+
+    // Tell LTO not to eliminate these symbols.
+    sym->isUsedInRegularObj = true;
+    if (!isa<Undefined>(wrap))
+      wrap->isUsedInRegularObj = true;
   }
-
-  Symbol *wrap = symtab.addUndefined(mangle("__wrap_" + name, symtab.machine));
-  symtab.wrapped.push_back({sym, nullptr, nullptr, wrap, name, fromDirective});
-  addWrappedReal(symtab, symtab.wrapped.back());
-
-  // These symbols may seem undefined initially, but don't bail out
-  // at symtab.reportUnresolvable() due to them, but let wrapSymbols
-  // below sort things out before checking finally with
-  // symtab.resolveRemainingUndefines().
-  sym->deferUndefined = true;
-  // We want to tell LTO not to inline symbols to be overwritten
-  // because LTO doesn't know the final symbol contents after renaming.
-  sym->canInline = false;
-
-  // Tell LTO not to eliminate these symbols.
-  sym->isUsedInRegularObj = true;
-  if (!isa<Undefined>(wrap))
-    wrap->isUsedInRegularObj = true;
+  symtab.wrapped = std::move(v);
 }
 
 // Do renaming for -wrap by updating pointers to symbols.
@@ -315,26 +261,10 @@ void lld::coff::addWrappedSymbol(SymbolTable &symtab, StringRef name,
 void lld::coff::wrapSymbols(SymbolTable &symtab) {
   DenseMap<Symbol *, Symbol *> map;
   for (const WrappedSymbol &w : symtab.wrapped) {
-    // The pointer to the real X is X's own, which resolves as any other
-    // reference to it does: to X's import, or to a local pointer that binds to
-    // X. The code LTO generated may name it where the bitcode named __real_X.
-    Symbol *imp = symtab.find(("__imp_" + w.sym->getName()).str());
-    Symbol *realImp = symtab.find(
-        ("__imp_" + mangle("__real_" + w.name, symtab.machine)).str());
-    // A weak __real_X keeps its default while nothing loaded X.
-    if (!w.sym->isLazy()) {
-      if (w.real)
-        map[w.real] = w.sym;
-      if (realImp)
-        map[realImp] =
-            symtab.addUndefined(saver().save("__imp_" + w.sym->getName()),
-                                nullptr, /*overrideLazy=*/true);
-    }
-    // A definition of X loaded since the wrap was added stands too.
-    if (w.fromDirective && isa<DefinedCOFF>(w.sym))
-      continue;
     map[w.sym] = w.wrap;
+    map[w.real] = w.sym;
     if (Defined *d = dyn_cast<Defined>(w.wrap)) {
+      Symbol *imp = symtab.find(("__imp_" + w.sym->getName()).str());
       // Create a new defined local import for the wrap symbol. If
       // no imp prefixed symbol existed, there's no need for it.
       // (We can't easily distinguish whether any object file actually
@@ -360,40 +290,4 @@ void lld::coff::wrapSymbols(SymbolTable &symtab) {
       if (Symbol *s = map.lookup(sym))
         sym = s;
   });
-
-  // Without garbage collection every loaded import stays in the image. Leave
-  // out, as the collector would, the imports that the wrap left unreachable:
-  // X's, which a reference read before the wrap loaded, and an imported
-  // wrapper of a runtime library function the generated code never called,
-  // whose X is still lazy. Nothing must refer to the thunk or its __imp_.
-  COFFLinkerContext &ctx = symtab.ctx;
-  if (ctx.config.doGC || ctx.hybridSymtab)
-    return;
-  SmallVector<DefinedImportThunk *, 0> thunks;
-  for (const WrappedSymbol &w : symtab.wrapped) {
-    auto *t = dyn_cast<DefinedImportThunk>(w.sym);
-    if (t && !w.real)
-      thunks.push_back(t);
-    t = dyn_cast<DefinedImportThunk>(w.wrap);
-    if (t && w.sym->isLazy())
-      thunks.push_back(t);
-  }
-  if (thunks.empty())
-    return;
-  DenseSet<Symbol *> unused;
-  for (DefinedImportThunk *t : thunks) {
-    unused.insert(t);
-    unused.insert(t->wrappedSym);
-  }
-  for (Symbol *s : ctx.config.gcroot)
-    unused.erase(s);
-  for (ObjFile *file : ctx.objFileInstances)
-    for (Symbol *s : file->getSymbols())
-      unused.erase(s);
-  for (DefinedImportThunk *t : thunks) {
-    if (unused.contains(t) && unused.contains(t->wrappedSym)) {
-      t->wrappedSym->file->live = false;
-      t->getChunk()->live = false;
-    }
-  }
 }

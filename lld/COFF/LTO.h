@@ -36,7 +36,6 @@ namespace lld::coff {
 
 class BitcodeFile;
 class InputFile;
-class Symbol;
 class COFFLinkerContext;
 
 class BitcodeCompiler {
@@ -56,14 +55,6 @@ private:
   std::vector<std::string> file_names;
   std::unique_ptr<llvm::raw_fd_ostream> indexFile;
   llvm::DenseSet<StringRef> thinIndices;
-  std::vector<Symbol *> prevailingSyms;
-  // The symbols the image exports, under /lto-whole-program-visibility.
-  llvm::DenseSet<Symbol *> exportedSyms;
-  // The initialization functions that a DLL offers with its records.
-  llvm::DenseSet<Symbol *> offeredInits;
-  // The variables that a DLL keeps preemptible, and their guards, which its
-  // code reaches through cells.
-  llvm::DenseSet<Symbol *> cells;
 
   std::string getThinLTOOutputFile(StringRef path);
   llvm::lto::Config createConfig();

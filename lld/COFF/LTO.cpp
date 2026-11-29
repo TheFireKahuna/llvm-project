@@ -8,10 +8,8 @@
 
 #include "LTO.h"
 #include "COFFLinkerContext.h"
-#include "Chunks.h"
 #include "Config.h"
 #include "InputFiles.h"
-#include "SymbolTable.h"
 #include "Symbols.h"
 #include "lld/Common/Args.h"
 #include "lld/Common/CommonLinkerContext.h"
@@ -96,10 +94,6 @@ lto::Config BitcodeCompiler::createConfig() {
   c.CSIRProfile = std::string(ctx.config.ltoCSProfileFile);
   c.RunCSIRInstr = ctx.config.ltoCSProfileGenerate;
   c.PGOWarnMismatch = ctx.config.ltoPGOWarnMismatch;
-  c.HasWholeProgramVisibility = ctx.config.ltoWholeProgramVisibility;
-  c.ValidateAllVtablesHaveTypeInfos =
-      ctx.config.ltoValidateAllVtablesHaveTypeInfos;
-  c.AllVtablesHaveTypeInfos = ctx.config.ltoAllVtablesHaveTypeInfos;
   c.SampleProfile = ctx.config.ltoSampleProfileName;
   c.TimeTraceEnabled = ctx.config.timeTraceEnabled;
   c.TimeTraceGranularity = ctx.config.timeTraceGranularity;
@@ -174,52 +168,7 @@ void BitcodeCompiler::waitForLTOCleanup() {
     ltoObj->waitForCleanup();
 }
 
-// The object that LTO generates refers to the symbol anew where it still
-// does, so the bitcode's references ask the link for nothing more.
-static void undefine(Symbol *s) {
-  replaceSymbol<Undefined>(s, s->getName());
-  s->forkReferenced = false;
-}
-
-// A PE image has no symbol preemption, so a reference is final when it
-// resolves to a definition in the image, other than an import, an absolute
-// symbol or one -wrap redirects after LTO. An undefined __imp_X without a weak
-// alias is a dllimport reference that a local import of X resolves, so it is
-// final where X is; a defined __imp_X is a pointer whatever X is.
-static bool isFinalInImage(SymbolTable &symtab, Symbol *sym,
-                           const DenseSet<Symbol *> &cells) {
-  // ARM64EC binds symbols through anti-dependencies and thunks, some of which
-  // are created only after LTO.
-  if (symtab.isEC())
-    return false;
-  StringRef name = sym->getName();
-  if (name.consume_front("__imp_")) {
-    auto *u = dyn_cast<Undefined>(sym);
-    if (!u || u->getWeakAlias())
-      return false;
-    sym = symtab.find(name);
-  }
-  Defined *d = sym ? sym->getDefined() : nullptr;
-  // A constant that a DLL offers is the DLL's once LTO has compiled it, and
-  // so is a thread-local variable, which the DLL offers by its record. Code
-  // that loads a record's pointer is made direct where the record is the
-  // image's, which code that takes the record's address is not.
-  if (d && d->addressImported && !symtab.vagueEntities.find(d)->second.function)
-    return false;
-  // A DLL's replacement of an overridable default yields to the program's.
-  if (auto it = symtab.vagueEntities.find(d);
-      symtab.ctx.config.dll && it != symtab.vagueEntities.end() &&
-      it->second.overridable)
-    return false;
-  if (TlsRecordChunk::get(d) || cells.contains(d))
-    return false;
-  if (TlsRecordChunk *record =
-          symtab.tlsRecords.empty() ? nullptr : symtab.tlsRecords.lookup(d);
-      record && symtab.takesOffer(record->sym, /*function=*/false))
-    return false;
-  return d && sym->canInline &&
-         !isa<DefinedAbsolute, DefinedImportData, DefinedImportThunk>(d);
-}
+static void undefine(Symbol *s) { replaceSymbol<Undefined>(s, s->getName()); }
 
 void BitcodeCompiler::add(BitcodeFile &f) {
   lto::InputFile &obj = *f.obj;
@@ -229,35 +178,6 @@ void BitcodeCompiler::add(BitcodeFile &f) {
 
   if (ctx.config.thinLTOIndexOnly)
     thinIndices.insert(obj.getName());
-
-  // Another image may reference what this one exports, so whole-program
-  // visibility leaves the vtables it exports public.
-  if (ctx.config.ltoWholeProgramVisibility && exportedSyms.empty())
-    for (const Export &e : f.symtab.exports)
-      if (e.sym)
-        exportedSyms.insert(e.sym);
-
-  // A DLL offers the vague entities it keeps to images that no input shows,
-  // so their symbols are not LTO's to internalize.
-  const auto &entities = f.symtab.vagueEntities;
-  bool offers = ctx.config.dll && !entities.empty();
-  // So are the initialization functions that it offers as its own.
-  if (offers && offeredInits.empty())
-    for (auto &[sym, entity] : entities)
-      if (Symbol *init = f.symtab.findOfferedInit(sym, entity);
-          init && !f.symtab.takesOffer(sym, /*function=*/false))
-        offeredInits.insert(init);
-  // So are the variables that it keeps preemptible, and their guards.
-  if (offers && cells.empty())
-    for (auto &[sym, entity] : entities)
-      if (!entity.function && !TlsRecordChunk::get(sym) &&
-          f.symtab.isPreemptible(sym, /*function=*/false)) {
-        cells.insert(sym);
-        if (std::optional<std::string> g =
-                getGuardName(sym->getName(), entity.init))
-          if (Symbol *guard = f.symtab.find(*g))
-            cells.insert(guard);
-      }
 
   // Provide a resolution to the LTO API for each symbol.
   for (const lto::InputFile::Symbol &objSym : obj.symbols()) {
@@ -271,35 +191,9 @@ void BitcodeCompiler::add(BitcodeFile &f) {
     // Once IRObjectFile is fixed to report only one symbol this hack can
     // be removed.
     r.Prevailing = !objSym.isUndefined() && sym->getFile() == &f;
-    // A thread-local variable is its record's to name where something may
-    // reach the record.
-    TlsRecordChunk *record =
-        f.symtab.tlsRecords.empty() ? nullptr : f.symtab.tlsRecords.lookup(sym);
-    // What takes the address of a function that a DLL offers binds the
-    // DLL's by the function's name, in the code that LTO generates too. The
-    // override table names a definition that replaces an overridable
-    // default.
-    auto entity = entities.find(record ? record->sym : sym);
-    r.VisibleToRegularObj =
-        sym->isUsedInRegularObj || sym->addressImported ||
-        (entity != entities.end() && entity->second.overridable) ||
-        f.symtab.findOverrideSlot(sym->getName()) >= 0 ||
-        (offers && sym->visibility != COFF::LinkFactHidden &&
-         (entity != entities.end() || offeredInits.contains(sym))) ||
-        (record && record->isNamed(/*beforeLTO=*/true));
-    // What references the plain entry of X$tp keeps X$tp.
-    StringRef x = sym->getName();
-    if (r.Prevailing && f.forkObject && x.consume_back("$tp"))
-      if (Symbol *plain = f.symtab.find(x); plain && plain->getFile() == &f) {
-        r.VisibleToRegularObj |= plain->isUsedInRegularObj;
-        prevailingSyms.push_back(plain);
-      }
-    r.ExportDynamic = exportedSyms.contains(sym);
-    r.FinalDefinitionInLinkageUnit = isFinalInImage(f.symtab, sym, cells);
-    // The object LTO generates defines the symbol again. It is undefined only
-    // once every file is added, so that later files still see the definition.
+    r.VisibleToRegularObj = sym->isUsedInRegularObj;
     if (r.Prevailing)
-      prevailingSyms.push_back(sym);
+      undefine(sym);
 
     // We tell LTO to not apply interprocedural optimization for wrapped
     // (with -wrap) symbols because otherwise LTO would inline them while
@@ -313,9 +207,6 @@ void BitcodeCompiler::add(BitcodeFile &f) {
 // and return the resulting objects.
 std::vector<InputFile *> BitcodeCompiler::compile() {
   llvm::TimeTraceScope timeScope("Bitcode compile");
-  for (Symbol *sym : prevailingSyms)
-    undefine(sym);
-
   unsigned maxTasks = ltoObj->getMaxTasks();
   buf.resize(maxTasks);
   files.resize(maxTasks);
@@ -398,7 +289,7 @@ std::vector<InputFile *> BitcodeCompiler::compile() {
       ltoObjName = saver().save(path.str());
     }
     if (llvm::is_contained(ctx.config.saveTempsArgs, "prelink") || emitASM)
-      saveBuffer(objBuf, ltoObjName);
+      saveBuffer(buf[i].second, ltoObjName);
     if (!emitASM)
       ret.push_back(ObjFile::create(ctx, MemoryBufferRef(objBuf, ltoObjName)));
   }

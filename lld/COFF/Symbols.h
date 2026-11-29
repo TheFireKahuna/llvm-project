@@ -107,11 +107,9 @@ protected:
   explicit Symbol(Kind k, StringRef n = "")
       : symbolKind(k), isExternal(true), isCOMDAT(false),
         writtenToSymtab(false), isUsedInRegularObj(false),
-        forkReferenced(false), strongImport(false), pendingArchiveLoad(false),
-        isGCRoot(false), isRuntimePseudoReloc(false), deferUndefined(false),
-        canInline(true), isWeak(false), weakKind(Alias), typePrefix(0),
-        visibility(0), addressImported(false), nameSize(n.size()),
-        nameData(n.empty() ? nullptr : n.data()) {
+        pendingArchiveLoad(false), isGCRoot(false), isRuntimePseudoReloc(false),
+        deferUndefined(false), canInline(true), isWeak(false), isAntiDep(false),
+        nameSize(n.size()), nameData(n.empty() ? nullptr : n.data()) {
     assert((!n.empty() || k <= LastDefinedCOFFKind) &&
            "If the name is empty, the Symbol must be a DefinedCOFF.");
   }
@@ -129,14 +127,6 @@ public:
 
   // True if this symbol was referenced by a regular (non-bitcode) object.
   unsigned isUsedInRegularObj : 1;
-
-  // True if an object LLVM made for Windows Itanium or NT-POSIX refers to this
-  // symbol, which resolves the reference as such an object needs.
-  unsigned forkReferenced : 1;
-
-  // True if this is __imp_X and an object that keeps no weak reference to X
-  // refers to it, which is a strong reference to X.
-  unsigned strongImport : 1;
 
   // True if we've seen both a lazy and an undefined symbol with this symbol
   // name, which means that we have enqueued an archive member load and should
@@ -163,31 +153,8 @@ public:
   // managing weak symbol overrides.
   unsigned isWeak : 1;
 
-  // How a weak alias binds. A strong reference to the symbol drops a
-  // NoLibrary or Library alias, and only a Library alias lets an archive
-  // member that defines the symbol be loaded. A WeakDefinition, GNU as's form
-  // of an ELF weak definition, binds as an Alias does. The kind outlives the
-  // alias's resolution, so that no alias chains through an anti-dependency.
-  enum WeakKind { Alias, NoLibrary, Library, WeakDefinition, AntiDependency };
-  unsigned weakKind : 3;
-  bool isAntiDep() const { return weakKind == AntiDependency; }
-
-  // The type prefix that a link fact gives the function: 0 for none, or 1
-  // and the set of llvm::COFF::LinkFactPrefixWord that the prefix holds.
-  unsigned typePrefix : 3;
-
-  // The greatest llvm::COFF::LinkFactVisibilityState that a link fact states
-  // for the symbol, so one from Protected on is of a symbol that no other
-  // image defines. Below that it says something of a vague entity only, which
-  // is unique where every copy of it is.
-  unsigned visibility : 2;
-
-  // True if this is a vague entity that the image defines and a DLL the
-  // image imports from offers, whose symbol stays the definition: a function,
-  // whose address is the DLL's function's, which the entity's owner imports,
-  // so that only calls and jumps reach the image's own copy; or a constant in
-  // bitcode, until LTO has compiled it.
-  unsigned addressImported : 1;
+  // True if the symbol is an anti-dependency.
+  unsigned isAntiDep : 1;
 
 protected:
   // Symbol name length. Assume symbol lengths fit in a 32-bit integer.
@@ -219,7 +186,6 @@ public:
 // as a decomposed StringRef.
 class DefinedCOFF : public Defined {
   friend Symbol;
-  friend ObjFile;
 
 public:
   DefinedCOFF(Kind k, InputFile *f, StringRef n, const coff_symbol_generic *s)
@@ -312,12 +278,6 @@ private:
   const COFFLinkerContext &ctx;
 };
 
-// Whether s is absolute zero, as a weak external nothing defines resolves.
-inline bool isAbsoluteZero(const Symbol *s) {
-  auto *d = dyn_cast<DefinedAbsolute>(s);
-  return d && d->getVA() == 0;
-}
-
 // This symbol is used for linker-synthesized symbols like __ImageBase and
 // __safe_se_handler_table.
 class DefinedSynthetic : public Defined {
@@ -332,7 +292,7 @@ public:
   // A null chunk indicates that this is __ImageBase. Otherwise, this is some
   // other synthesized chunk, like SEHTableChunk.
   uint32_t getRVA() { return c ? c->getRVA() + offset : 0; }
-  Chunk *getChunk() const { return c; }
+  Chunk *getChunk() { return c; }
 
 private:
   Chunk *c;
@@ -352,8 +312,6 @@ public:
   static bool classof(const Symbol *s) { return s->kind() == LazyArchiveKind; }
 
   MemoryBufferRef getMemberBuffer();
-  // Whether the member is an import object, which defines another image's.
-  bool isImport();
 
   ArchiveFile *file;
   const Archive::Symbol sym;
@@ -400,13 +358,13 @@ public:
     return dyn_cast_or_null<Defined>(getWeakAlias());
   }
 
-  void setWeakAlias(Symbol *sym, WeakKind kind = Alias) {
+  void setWeakAlias(Symbol *sym, bool antiDep = false) {
     weakAlias = sym;
-    weakKind = kind;
+    isAntiDep = antiDep;
   }
 
   bool isECAlias(MachineTypes machine) const {
-    return weakAlias && isAntiDep() && isArm64EC(machine);
+    return weakAlias && isAntiDep && isArm64EC(machine);
   }
 
   // If this symbol is external weak, replace this object with aliased symbol.
@@ -428,20 +386,13 @@ public:
     return s->kind() == DefinedImportDataKind;
   }
 
-  uint64_t getRVA() { return getChunk()->getRVA() + file->offset; }
+  uint64_t getRVA() { return getChunk()->getRVA(); }
   Chunk *getChunk() { return location; }
   void setLocation(Chunk *addressTable) { location = addressTable; }
 
   StringRef getDLLName() { return file->dllName; }
   StringRef getExternalName() { return file->externalName; }
   uint16_t getOrdinal() { return file->hdr->OrdinalHint; }
-
-  // The entry that names the import in a lookup table, which a word that the
-  // loader binds in place holds too. It is never zero.
-  uint64_t getLookupEntry() {
-    return file->hintName ? file->hintName->getRVA()
-                          : (1ULL << 63) | getOrdinal();
-  }
 
   ImportFile *file;
   Chunk *&location;
@@ -492,13 +443,8 @@ public:
     return s->kind() == DefinedLocalImportKind;
   }
 
-  uint64_t getRVA() { return getStorage()->getRVA(); }
-  LocalImportChunk *getChunk() const { return data; }
-  // The chunk that holds the pointer.
-  Chunk *getStorage() {
-    return data->cell ? static_cast<Chunk *>(data->cell->repl) : data;
-  }
-  Defined *getTarget() { return data->getTarget(); }
+  uint64_t getRVA() { return data->getRVA(); }
+  Chunk *getChunk() { return data; }
 
 private:
   LocalImportChunk *data;
@@ -542,7 +488,7 @@ inline Chunk *Defined::getChunk() {
   case DefinedImportThunkKind:
     return cast<DefinedImportThunk>(this)->getChunk();
   case DefinedLocalImportKind:
-    return cast<DefinedLocalImport>(this)->getStorage();
+    return cast<DefinedLocalImport>(this)->getChunk();
   case DefinedCommonKind:
     return cast<DefinedCommon>(this)->getChunk();
   case LazyArchiveKind:
@@ -582,15 +528,9 @@ void replaceSymbol(Symbol *s, ArgT &&... arg) {
          "Not a Symbol");
   bool canInline = s->canInline;
   bool isUsedInRegularObj = s->isUsedInRegularObj;
-  bool forkReferenced = s->forkReferenced;
-  bool strongImport = s->strongImport;
-  unsigned visibility = s->visibility;
   new (s) T(std::forward<ArgT>(arg)...);
   s->canInline = canInline;
   s->isUsedInRegularObj = isUsedInRegularObj;
-  s->forkReferenced = forkReferenced;
-  s->strongImport = strongImport;
-  s->visibility = visibility;
 }
 } // namespace coff
 

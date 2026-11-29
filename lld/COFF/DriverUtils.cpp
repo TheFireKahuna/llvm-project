@@ -30,7 +30,6 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
-#include "llvm/Support/Regex.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/WindowsManifest/WindowsManifestMerger.h"
 #include <memory>
@@ -107,56 +106,12 @@ void LinkerDriver::parseGuard(StringRef fullArg) {
       ctx.config.guardCF &= ~GuardCFLevel::LongJmp;
     else if (arg.equals_insensitive("noehcont"))
       ctx.config.guardCF &= ~GuardCFLevel::EHCont;
-    else if (arg.equals_insensitive("nocf"))
-      ctx.config.guardCF &= ~(GuardCFLevel::CF | GuardCFLevel::LongJmp);
     else if (arg.equals_insensitive("cf") || arg.equals_insensitive("longjmp"))
       ctx.config.guardCF |= GuardCFLevel::CF | GuardCFLevel::LongJmp;
     else if (arg.equals_insensitive("ehcont"))
       ctx.config.guardCF |= GuardCFLevel::CF | GuardCFLevel::EHCont;
-    else if (arg.equals_insensitive("exportsuppress"))
-      ctx.config.guardExportSuppress = true;
-    else if (arg.equals_insensitive("noexportsuppress"))
-      ctx.config.guardExportSuppress = false;
     else
       Fatal(ctx) << "invalid argument to /guard: " << arg;
-  }
-}
-
-// Parses /guardsym:<symbol>,S, where S, suppressed, is the only flag.
-void LinkerDriver::parseGuardSym(StringRef arg, InputFile *file) {
-  auto [name, flag] = arg.split(',');
-  if (flag.equals_insensitive("s"))
-    guardSyms.emplace_back(name, file);
-  else
-    Warn(ctx) << "ignoring /guardsym:" << arg << ": its only flag is S";
-}
-
-// A /guardsym names a global symbol of each symbol table, and a directive's
-// one of its object's, which may be local to the object.
-void LinkerDriver::resolveGuardSyms() {
-  // The symbols of each object that a directive names a local of, by name.
-  DenseMap<ObjFile *, DenseMap<StringRef, Symbol *>> objSymbols;
-  for (const std::pair<StringRef, InputFile *> &guardSym : guardSyms) {
-    StringRef name = guardSym.first;
-    InputFile *file = guardSym.second;
-    ctx.forEachSymtab([&](SymbolTable &symtab) {
-      if (file && &symtab != &file->symtab)
-        return;
-      Symbol *sym = symtab.find(name);
-      if (auto *obj = dyn_cast_or_null<ObjFile>(file); obj && !sym) {
-        auto [it, inserted] = objSymbols.try_emplace(obj);
-        if (inserted)
-          for (Symbol *s : obj->getSymbols())
-            if (s)
-              it->second[s->getName()] = s;
-        sym = it->second.lookup(name);
-      }
-      if (sym)
-        ctx.config.guardSuppressed.push_back(sym);
-      if (auto *d = dyn_cast_or_null<Defined>(sym))
-        if (auto *sc = dyn_cast_or_null<SectionChunk>(d->getChunk()))
-          sc->guardSuppressed = true;
-    });
   }
 }
 
@@ -194,9 +149,10 @@ void LinkerDriver::parseMerge(StringRef s) {
   auto [from, to] = s.split('=');
   if (from.empty() || to.empty())
     Fatal(ctx) << "/merge: invalid argument: " << s;
-  for (StringRef name : {".didat", ".idata", ".reloc", ".rsrc"})
-    if (from == name || to == name)
-      Fatal(ctx) << "/merge: cannot merge '" << name << "' with any section";
+  if (from == ".rsrc" || to == ".rsrc")
+    Fatal(ctx) << "/merge: cannot merge '.rsrc' with any section";
+  if (from == ".reloc" || to == ".reloc")
+    Fatal(ctx) << "/merge: cannot merge '.reloc' with any section";
   auto pair = ctx.config.merge.insert(std::make_pair(from, to));
   bool inserted = pair.second;
   if (!inserted) {
@@ -258,15 +214,6 @@ void LinkerDriver::parseSection(StringRef s) {
   if (name.empty() || attrs.empty())
     Fatal(ctx) << "/section: invalid argument: " << s;
   ctx.config.section[name] = parseSectionAttributes(ctx, attrs);
-}
-
-// Parses /coffsecttopdbstrm option argument, "<section>=<stream>".
-void LinkerDriver::parseSectionStream(StringRef s) {
-  auto [section, stream] = s.split('=');
-  if (section.empty() || stream.empty())
-    Err(ctx) << "/coffsecttopdbstrm: invalid argument: " << s;
-  else
-    ctx.config.sectionStreams.try_emplace(section, stream);
 }
 
 // Parses /sectionlayout: option argument.
@@ -533,11 +480,6 @@ LinkerDriver::createManifestXmlWithInternalMt(StringRef defaultXml) {
       Fatal(ctx) << "internal manifest tool failed on file " << filename << ": "
                  << toString(std::move(e));
   }
-  for (MemoryBufferRef manifest : resourceManifests)
-    if (auto e = merger.merge(manifest))
-      Fatal(ctx) << "internal manifest tool failed on "
-                 << manifest.getBufferIdentifier() << ": "
-                 << toString(std::move(e));
 
   return std::string(merger.getMergedManifest()->getBuffer());
 }
@@ -569,13 +511,6 @@ LinkerDriver::createManifestXmlWithExternalMt(StringRef defaultXml) {
       if (auto mbOrErr = MemoryBuffer::getFile(filename))
         takeBuffer(std::move(*mbOrErr));
   }
-  std::vector<TemporaryFile> resourceFiles;
-  for (MemoryBufferRef manifest : resourceManifests) {
-    resourceFiles.emplace_back(ctx, "resource", "manifest",
-                               manifest.getBuffer());
-    e.add("/manifest");
-    e.add(resourceFiles.back().path);
-  }
   e.add("/nologo");
   e.add("/out:" + StringRef(user.path));
   e.run();
@@ -588,7 +523,7 @@ LinkerDriver::createManifestXmlWithExternalMt(StringRef defaultXml) {
 
 std::string LinkerDriver::createManifestXml() {
   std::string defaultXml = createDefaultXml();
-  if (ctx.config.manifestInput.empty() && resourceManifests.empty())
+  if (ctx.config.manifestInput.empty())
     return defaultXml;
 
   if (windows_manifest::isAvailable())
@@ -641,61 +576,9 @@ static void writeResEntryHeader(char *&buf, size_t manifestSize,
   buf += sizeof(object::WinResHeaderSuffix);
 }
 
-// Takes out of the .res inputs the manifests under the ID of the one the
-// linker embeds, to merge into it, keeping their other resources.
-void LinkerDriver::takeManifestResources() {
-  for (MemoryBufferRef &mb : resources) {
-    auto rf = check(object::WindowsResource::createWindowsResource(mb));
-    // A .res with no entry has none to take; converting the resources reports
-    // one that is not valid.
-    Expected<object::ResourceEntryRef> head = rf->getHeadEntry();
-    if (!head) {
-      consumeError(head.takeError());
-      continue;
-    }
-    const char *start = mb.getBufferStart();
-    // Each entry runs to the alignment after its data.
-    size_t entryStart =
-        object::WIN_RES_MAGIC_SIZE + object::WIN_RES_NULL_ENTRY_SIZE;
-    std::string kept(start, entryStart);
-    size_t taken = resourceManifests.size();
-    object::ResourceEntryRef entry = *head;
-    for (bool end = false; !end;) {
-      ArrayRef<uint8_t> data = entry.getData();
-      size_t entryEnd =
-          alignTo(reinterpret_cast<const char *>(data.end()) - start,
-                  object::WIN_RES_DATA_ALIGNMENT);
-      if (!entry.checkTypeString() && entry.getTypeID() == RT_MANIFEST &&
-          !entry.checkNameString() &&
-          entry.getNameID() == ctx.config.manifestID)
-        resourceManifests.emplace_back(toStringRef(data),
-                                       mb.getBufferIdentifier());
-      else
-        kept.append(start + entryStart, entryEnd - entryStart);
-      entryStart = entryEnd;
-      if (Error e = entry.moveNext(end))
-        Fatal(ctx) << mb.getBufferIdentifier() << ": "
-                   << toString(std::move(e));
-    }
-    if (resourceManifests.size() != taken)
-      mb = MemoryBufferRef(saver().save(kept), mb.getBufferIdentifier());
-  }
-}
-
 // Create a resource file containing a manifest XML.
 std::unique_ptr<MemoryBuffer> LinkerDriver::createManifestRes() {
   std::string manifest = createManifestXml();
-
-  // A Windows Itanium executable whose manifest a .res input gives runs on
-  // the segment heap still, which wincrt's start-up requires.
-  if (!resourceManifests.empty() && ctx.tlsRuntime() == "wincrt" &&
-      !Regex("<([[:alnum:]_]+:)?heapType[^>]*>[[:space:]]*SegmentHeap"
-             "[[:space:]]*<")
-           .match(manifest))
-    Err(ctx) << resourceManifests[0].getBufferIdentifier()
-             << ": the manifest of a Windows Itanium executable selects the "
-                "segment heap; pass /manifestinput: with wincrt's "
-                "segment_heap.manifest";
 
   std::unique_ptr<WritableMemoryBuffer> res =
       createMemoryBufferForManifestRes(manifest.size());
@@ -721,7 +604,7 @@ void LinkerDriver::createSideBySideManifest() {
 }
 
 // Parse a string in the form of
-// "<name>[=<internalname>][,@ordinal[,NONAME]][,DATA][,THREAD_DATA][,PRIVATE]"
+// "<name>[=<internalname>][,@ordinal[,NONAME]][,DATA][,PRIVATE]"
 // or "<name>=<dllname>.<name>".
 // Used for parsing /export arguments.
 Export LinkerDriver::parseExport(StringRef arg) {
@@ -763,10 +646,6 @@ Export LinkerDriver::parseExport(StringRef arg) {
       e.data = true;
       continue;
     }
-    if (tok.equals_insensitive("thread_data")) {
-      e.threadData = true;
-      continue;
-    }
     if (tok.equals_insensitive("constant")) {
       e.constant = true;
       continue;
@@ -800,34 +679,22 @@ err:
   llvm_unreachable("");
 }
 
-// Parses a string in the form of "key=value[,key=value...]" and checks that
-// each value matches previous values for the same key. As in link.exe, the
-// first value wins and every mismatch is reported.
+// Parses a string in the form of "key=value" and check
+// if value matches previous values for the same key.
 void LinkerDriver::checkFailIfMismatch(StringRef arg, InputFile *source) {
-  for (StringRef pair : llvm::split(arg, ',')) {
-    auto [k, v] = pair.split('=');
-    if (k.empty() || v.empty())
-      Fatal(ctx) << "/failifmismatch: invalid argument: " << arg;
+  auto [k, v] = arg.split('=');
+  if (k.empty() || v.empty())
+    Fatal(ctx) << "/failifmismatch: invalid argument: " << arg;
+  std::pair<StringRef, InputFile *> existing = ctx.config.mustMatch[k];
+  if (!existing.first.empty() && v != existing.first) {
     std::string sourceStr = source ? toString(source) : "cmd-line";
-    // The key states the owned thread-local model, its runtime and the
-    // revision of its constants, which LLD holds as 1.
-    if (k == "_TLS_MODEL") {
-      if (source)
-        source->tlsModel = true;
-      if (v.split('.').second != "1")
-        Err(ctx) << sourceStr << ": unknown revision of the "
-                 << v.split('.').first << " thread-local model: " << v;
-    }
-    auto [it, inserted] = ctx.config.mustMatch.try_emplace(k, v, source);
-    auto [existing, existingSource] = it->second;
-    if (!inserted && v != existing) {
-      std::string existingStr =
-          existingSource ? toString(existingSource) : "cmd-line";
-      Err(ctx) << "/failifmismatch: mismatch detected for '" << k << "':\n>>> "
-               << existingStr << " has value " << existing << "\n>>> "
+    std::string existingStr =
+        existing.second ? toString(existing.second) : "cmd-line";
+    Fatal(ctx) << "/failifmismatch: mismatch detected for '" << k << "':\n>>> "
+               << existingStr << " has value " << existing.first << "\n>>> "
                << sourceStr << " has value " << v;
-    }
   }
+  ctx.config.mustMatch[k] = {v, source};
 }
 
 // Convert Windows resource files (.res files) to a .obj file.
@@ -997,9 +864,8 @@ ParsedDirectives ArgParser::parseDirectives(StringRef s) {
   ParsedDirectives result;
   SmallVector<const char *, 16> rest;
 
-  // Handle /EXPORT, /INCLUDE and /GUARDSYM in a fast path. These directives
-  // can appear for potentially every symbol in the object, so they must be
-  // handled quickly.
+  // Handle /EXPORT and /INCLUDE in a fast path. These directives can appear for
+  // potentially every symbol in the object, so they must be handled quickly.
   SmallVector<StringRef, 16> tokens;
   cl::TokenizeWindowsCommandLineNoCopy(s, saver(), tokens);
   for (StringRef tok : tokens) {
@@ -1012,9 +878,6 @@ ParsedDirectives ArgParser::parseDirectives(StringRef s) {
     else if (tok.starts_with_insensitive("/exclude-symbols:") ||
              tok.starts_with_insensitive("-exclude-symbols:"))
       result.excludes.push_back(tok.substr(strlen("/exclude-symbols:")));
-    else if (tok.starts_with_insensitive("/guardsym:") ||
-             tok.starts_with_insensitive("-guardsym:"))
-      result.guardSyms.push_back(tok.substr(strlen("/guardsym:")));
     else {
       // Copy substrings that are not valid C strings. The tokenizer may have
       // already copied quoted arguments for us, so those do not need to be
