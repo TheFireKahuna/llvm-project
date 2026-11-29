@@ -2665,8 +2665,10 @@ void COFFDumper::printCOFFLinkRecords() {
                     Offset += Head >> 4;
                     int64_t Operand =
                         SpanKind == COFF::SpanAddend32 ? Data.getSLEB128(C)
-                        : SpanKind >= COFF::SpanData   ? Data.getULEB128(C)
-                                                       : 0;
+                        : SpanKind >= COFF::SpanData ||
+                                SpanKind == COFF::SpanJump32
+                            ? Data.getULEB128(C)
+                            : 0;
                     if (!C)
                       break;
                     raw_ostream &OS = W.startLine();
@@ -2679,7 +2681,7 @@ void COFFDumper::printCOFFLinkRecords() {
                                 COFF::SpanTypes[SpanKind - COFF::SpanData])
                          << format(" 0x%" PRIX64 "\n", Operand);
                     else if (SpanKind == COFF::SpanJump32)
-                      OS << " JUMP32\n";
+                      OS << " JUMP32 " << Operand << "\n";
                     else if (SpanKind > COFF::SpanRel32)
                       OS << " REL32_" << SpanKind - COFF::SpanRel32 << "\n";
                     else

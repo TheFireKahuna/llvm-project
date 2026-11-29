@@ -9,6 +9,7 @@
 #ifndef LLVM_MC_MCWINCOFFOBJECTWRITER_H
 #define LLVM_MC_MCWINCOFFOBJECTWRITER_H
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -27,16 +28,23 @@ class raw_pwrite_stream;
 /// The fixup kind that states COFF relocation type \p Type, as .reloc does.
 /// A machine's own types take the first literal kinds. The types from 0x8000
 /// up take the last 256, which no ELF type of x86-64 or AArch64 reaches, so
-/// that code shared with ELF never takes one of its kinds for one of them.
+/// that code shared with ELF never takes one of its kinds for one of them:
+/// a type below 0x8080 one of the first 128 and a family, by its first
+/// number, one of the rest. A fixup of a family's kind states which of the
+/// family's numbers it is in its value's constant.
 constexpr MCFixupKind getCOFFRelocFixupKind(unsigned Type) {
-  return (Type >> 15 ? FK_NONE - 0x100 : FirstLiteralRelocationKind) +
-         (Type & 0xFF);
+  if (!(Type >> 15))
+    return FirstLiteralRelocationKind + (Type & 0xFF);
+  int Family = COFF::getRelocFamilyIndex(Type);
+  return FK_NONE - 0x100 + (Family < 0 ? Type & 0x7F : 0x80 + Family);
 }
 
-/// The COFF relocation type a literal fixup kind states.
+/// The COFF relocation type a literal fixup kind states, a family's first.
 constexpr unsigned getCOFFRelocType(MCFixupKind Kind) {
-  return Kind >= FK_NONE - 0x100 ? 0x8000 | (Kind - (FK_NONE - 0x100))
-                                 : Kind - FirstLiteralRelocationKind;
+  if (Kind < FK_NONE - 0x100)
+    return Kind - FirstLiteralRelocationKind;
+  unsigned Slot = Kind - (FK_NONE - 0x100);
+  return Slot < 0x80 ? 0x8000 | Slot : COFF::RelocFamilies[Slot - 0x80].Base;
 }
 
 /// The fixup kind of the fork type that .reloc names as \p Name in an object
@@ -105,6 +113,10 @@ public:
   /// The labels of the fused markers, in order: markers at one offset are the
   /// fused relocations there in that order, each stating its own facts.
   std::vector<const MCSymbol *> FusedMarkers;
+  /// The fields, each by its fragment and its offset there, of the ARM64
+  /// adds whose relocation types state that the instruction after them
+  /// alone reads them (COFF::getFoldType).
+  DenseSet<std::pair<const MCFragment *, uint32_t>> FoldedParts;
 
   /// A dispatch through a jump table that the Sections group of the object's
   /// link records states: its branch, table, base and load, and the count and

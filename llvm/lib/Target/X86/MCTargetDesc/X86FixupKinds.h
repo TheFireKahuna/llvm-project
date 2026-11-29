@@ -41,38 +41,72 @@ enum Fixups {
   reloc_riprel_4byte_imm4,                   // on COFF
   // On Windows Itanium and NT-POSIX, whose relocation types state the form of
   // the instruction:
-  reloc_riprel_4byte_call, // call *sym(%rip), after any prefixes
-  // jmp *sym(%rip), and one that may be deleted, each after up to three
-  // prefix bytes that a direct jump may drop: the kind plus their count.
-  reloc_riprel_4byte_jump,
-  reloc_riprel_4byte_jump_last = reloc_riprel_4byte_jump + 3,
-  reloc_riprel_4byte_tail,
-  reloc_riprel_4byte_tail_last = reloc_riprel_4byte_tail + 3,
-  reloc_riprel_4byte_lea, // lea sym+k(%rip), r64
-  // The same behind REX2.
-  reloc_riprel_4byte_lea_rex2,
+  reloc_riprel_4byte_call,   // call *sym(%rip), after any prefixes
   reloc_riprel_4byte_narrow, // lea sym+k(%rip), r16 or r32
   reloc_riprel_4byte_test,   // cmpq $0, sym@FUSED(%rip)
-  reloc_jump_4byte_pcrel,    // jmp or jcc the assembler relaxed to 32 bits
-  reloc_jump_1byte_pcrel,    // jmp or jcc the assembler left at 8 bits
   reloc_tail_4byte_pcrel,    // 32-bit jmp that no unwind frame covers
-  // Any other field relative to rip: this kind plus the bytes of the
-  // instruction before the field times 16 and those of its immediate after.
-  reloc_riprel_4byte_insn,
   // Marker
   LastTargetFixupKind,
-  NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind
+  NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind,
+
+  // The kinds from here on are each a run: the kind plus what the number of
+  // the relocation type it becomes states of the instruction.
+  // jmp *sym(%rip), and one that may be deleted, each after up to three
+  // prefix bytes that a direct jump may drop: the kind plus their count.
+  reloc_riprel_4byte_jump = LastTargetFixupKind,
+  reloc_riprel_4byte_tail = reloc_riprel_4byte_jump + 4,
+  // lea sym+k(%rip), r64, mov sym(%rip), r64 and mov sym+k(%rip), r64: the
+  // kind plus the register's encoding, 32 behind REX2 and, for the two that
+  // hold an offset, 64 where the instruction after overwrites every flag.
+  reloc_riprel_4byte_lea = reloc_riprel_4byte_tail + 4,
+  reloc_riprel_4byte_load = reloc_riprel_4byte_lea + 128,
+  reloc_riprel_4byte_load_off = reloc_riprel_4byte_load + 64,
+  // add sym(%rip), r64 behind REX, with nothing before it: the kind plus the
+  // register's encoding.
+  reloc_riprel_4byte_add = reloc_riprel_4byte_load_off + 128,
+  // call, jmp or jcc with a 32-bit field, the jmp or jcc that the assembler
+  // relaxed to 32 bits and the one it left at 8: the kind plus 0 for jmp, 1
+  // plus the condition for jcc and 17 for call.
+  reloc_branch_4byte_op = reloc_riprel_4byte_add + 16,
+  reloc_jump_4byte_pcrel = reloc_branch_4byte_op + 32,
+  reloc_jump_1byte_pcrel = reloc_jump_4byte_pcrel + 32,
+  // Any other field relative to rip: this kind plus the number of its
+  // IMAGE_REL_LLVM_REL32_INSN less the first.
+  reloc_riprel_4byte_insn = reloc_jump_1byte_pcrel + 32,
+  LastSiteFixupKind = reloc_riprel_4byte_insn + 2048
 };
+inline bool isSiteFixupKind(MCFixupKind Kind) {
+  return Kind >= LastTargetFixupKind && Kind < LastSiteFixupKind;
+}
 inline bool isRipRelInsn(MCFixupKind Kind) {
-  return Kind >= reloc_riprel_4byte_insn && Kind < reloc_riprel_4byte_insn + 256;
+  return Kind >= reloc_riprel_4byte_insn && Kind < LastSiteFixupKind;
 }
 inline bool isRipRelJump(MCFixupKind Kind) {
-  return Kind >= reloc_riprel_4byte_jump &&
-         Kind <= reloc_riprel_4byte_tail_last;
+  return Kind >= reloc_riprel_4byte_jump && Kind < reloc_riprel_4byte_lea;
 }
 inline bool isRipRelTail(MCFixupKind Kind) {
-  return Kind >= reloc_riprel_4byte_tail &&
-         Kind <= reloc_riprel_4byte_tail_last;
+  return Kind >= reloc_riprel_4byte_tail && Kind < reloc_riprel_4byte_lea;
+}
+inline bool isRipRelLea(MCFixupKind Kind) {
+  return Kind >= reloc_riprel_4byte_lea && Kind < reloc_riprel_4byte_load;
+}
+inline bool isRipRelLoad(MCFixupKind Kind) {
+  return Kind >= reloc_riprel_4byte_load && Kind < reloc_riprel_4byte_load_off;
+}
+inline bool isRipRelLoadOff(MCFixupKind Kind) {
+  return Kind >= reloc_riprel_4byte_load_off && Kind < reloc_riprel_4byte_add;
+}
+inline bool isRipRelAdd(MCFixupKind Kind) {
+  return Kind >= reloc_riprel_4byte_add && Kind < reloc_branch_4byte_op;
+}
+inline bool isBranchOp(MCFixupKind Kind) {
+  return Kind >= reloc_branch_4byte_op && Kind < reloc_jump_4byte_pcrel;
+}
+inline bool isJump4Byte(MCFixupKind Kind) {
+  return Kind >= reloc_jump_4byte_pcrel && Kind < reloc_jump_1byte_pcrel;
+}
+inline bool isJump1Byte(MCFixupKind Kind) {
+  return Kind >= reloc_jump_1byte_pcrel && Kind < reloc_riprel_4byte_insn;
 }
 }
 }

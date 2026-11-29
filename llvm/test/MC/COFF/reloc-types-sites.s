@@ -14,9 +14,11 @@
 // assembler chose its width, a call, jump or load through memory, or an lea.
 // The types of branches are pinned in reloc-types-tail-jump.s.
 // The form is stated for a reference to a symbol through RIP with no segment
-// register, and for a call, jump or load only where it has no offset. A
+// register, and for a call or jump only where it has no offset. A
 // call's prefixes are not part of its form. A load or an lea of 64 bits is
-// MEM_LOAD or LEA, _P1 behind REX2, the lea's field holding its offset, and
+// MEM_LOAD or LEA, whose number states its register and whether its prefix
+// is REX2 (reloc-types-registers.s), the lea's field holding its offset, a
+// load of a symbol plus an offset MEM_LOAD_OFF, and
 // an lea of 16 or 32 bits LEA_NARROW, which the bytes before its opcode
 // would not tell the linker. Any other
 // field relative to rip is REL32_INSN, which states where its instruction
@@ -31,11 +33,11 @@
 // CHECK-NEXT:   0xF IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1 __imp_g
 // CHECK-NEXT:   0x16 IMAGE_REL_LLVM_MEM_LOAD __imp_g
 // CHECK-NEXT:   0x1D IMAGE_REL_LLVM_MEM_LOAD __imp_g
-// CHECK-NEXT:   0x25 IMAGE_REL_LLVM_MEM_LOAD_P1 __imp_g
+// CHECK-NEXT:   0x25 IMAGE_REL_LLVM_MEM_LOAD __imp_g
 // CHECK-NEXT:   0x2C IMAGE_REL_LLVM_LEA g
-// CHECK-NEXT:   0x34 IMAGE_REL_LLVM_LEA_P1 g
+// CHECK-NEXT:   0x34 IMAGE_REL_LLVM_LEA g
 // CHECK-NEXT:   0x3B IMAGE_REL_LLVM_LEA g
-// CHECK-NEXT:   0x43 IMAGE_REL_LLVM_LEA_P1 g
+// CHECK-NEXT:   0x43 IMAGE_REL_LLVM_LEA g
 // CHECK-NEXT:   0x49 IMAGE_REL_LLVM_LEA_NARROW g
 // CHECK-NEXT:   0x50 IMAGE_REL_LLVM_LEA_NARROW g
 // CHECK-NEXT:   0x56 IMAGE_REL_LLVM_LEA_NARROW g
@@ -43,7 +45,7 @@
 // CHECK-NEXT:   0x64 IMAGE_REL_LLVM_MEM_CALL __imp_g
 // CHECK-NEXT:   0x6B IMAGE_REL_LLVM_REL32_INSN __imp_g
 // CHECK-NEXT:   0x72 IMAGE_REL_LLVM_REL32_INSN __imp_g
-// CHECK-NEXT:   0x7A IMAGE_REL_LLVM_REL32_INSN __imp_g
+// CHECK-NEXT:   0x7A IMAGE_REL_LLVM_MEM_LOAD_OFF __imp_g
 // CHECK-NEXT:   0x82 IMAGE_REL_LLVM_MEM_JUMP_TAIL_P2 __imp_g
 // CHECK-NEXT:   0x8A IMAGE_REL_LLVM_REL32_INSN __imp_g
 // CHECK-NEXT:   0x91 IMAGE_REL_LLVM_REL32_INSN __imp_g

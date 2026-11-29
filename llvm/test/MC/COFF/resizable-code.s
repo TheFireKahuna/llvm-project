@@ -162,12 +162,12 @@
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$k ({{[0-9]+}})
 // CHECK-NEXT:       Target: .text$k ({{[0-9]+}})
-// CHECK-NEXT:       0x11 JUMP32
+// CHECK-NEXT:       0x11 JUMP32 0
 // CHECK-NEXT:     }
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$t ({{[0-9]+}})
 // CHECK-NEXT:       Target: .text$t ({{[0-9]+}})
-// CHECK-NEXT:       0x9 JUMP32
+// CHECK-NEXT:       0x9 JUMP32 0
 // CHECK-NEXT:     }
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .rdata$t ({{[0-9]+}})

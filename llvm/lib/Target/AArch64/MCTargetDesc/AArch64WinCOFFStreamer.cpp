@@ -21,6 +21,7 @@
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCWin64EH.h"
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/MC/MCWinCOFFStreamer.h"
@@ -32,11 +33,38 @@ namespace {
 
 class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
   Win64EH::ARM64UnwindEmitter EHStreamer;
-  // The fragment, the word and the relocation type of an adrp, or of the add
-  // of a thread-local's high part or of a low part that has none, that its
+  // An adrp, or the add of a part of a thread-local's offset, that its
   // section's last instruction is, which the linker may fold or delete with
-  // the next.
-  std::tuple<MCFragment *, uint32_t, uint16_t> First;
+  // the next: its fragment, word and relocation type, where its field is in
+  // the fragment and where the next instruction begins, the symbol and
+  // offset the add names, and whether assembly states that the next
+  // instruction alone reads what the add writes.
+  struct {
+    MCFragment *Frag = nullptr;
+    uint32_t Word = 0;
+    uint16_t Type = 0;
+    uint32_t Field = 0;
+    const MCFragment *NextFrag = nullptr;
+    size_t NextOffset = 0;
+    const MCExpr *Part = nullptr;
+    bool OnlyNextReads = false;
+  } First;
+  // The fused read that the last instruction is: where the next instruction
+  // begins, the pointer it loads and the register it writes.
+  struct {
+    const MCFragment *Frag = nullptr;
+    size_t Offset = 0;
+    const MCSymbol *Pointer = nullptr;
+    MCRegister Reg;
+  } LastRead;
+
+  FusedSiteForm getFusedSiteForm(const MCInst &Inst, const PendingMarker &Site,
+                                 unsigned RegOp) override;
+  // On ARM64 one instruction rotates a wide word and decodes it with the
+  // key.
+  bool isSecondChainStep(const MCInst &Inst, unsigned Code) const override {
+    return Code == COFF::SiteFactIndexWide || Code == COFF::SiteFactIndexKey;
+  }
 
 public:
   AArch64WinCOFFStreamer(MCContext &C, std::unique_ptr<MCAsmBackend> AB,
@@ -61,6 +89,11 @@ public:
     }
   }
 
+  void reset() override {
+    First = {};
+    LastRead = {};
+    MCWinCOFFStreamer::reset();
+  }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
   void emitValueImpl(const MCExpr *Value, unsigned Size, SMLoc Loc) override;
   void emitWinEHHandlerData(SMLoc Loc) override;
@@ -68,6 +101,178 @@ public:
   void emitWindowsUnwindTables(WinEH::FrameInfo *Frame) override;
   void finishImpl() override;
 };
+
+// Whether \p Next, the instruction directly after the add \p Add of a part
+// of a thread-local's offset whose relocation type is \p Type, reads the
+// register the add writes as its base and alone reads what the add wrote,
+// so that a linker may delete the add of a part that is zero: an add or a
+// load into that register, or with \p OnlyNextReads any add or access that
+// neither stores the register nor indexes by it. After a high part it is an
+// add, or a load or store at an unsigned offset; after a low part a load or
+// store at an unsigned or a register offset, or, where the offset has no
+// high part, an add.
+static bool readsPartAlone(uint16_t Type, uint32_t Add, uint32_t Next,
+                           bool OnlyNextReads) {
+  bool High = Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A ||
+              Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A;
+  bool Lone = Type == COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A ||
+              Type == COFF::IMAGE_REL_LLVM_TPOFF_LOW12A;
+  uint32_t Reg = Add & 31;
+  if ((Add & 0xffc00000) != (High ? 0x91400000u : 0x91000000u) || Reg == 31)
+    return false;
+  bool IsAdd = (Next & 0xffc003e0) == (0x91000000 | Reg << 5);
+  bool IsAccess = (Next & 0x3b0003e0) == (0x39000000 | Reg << 5);
+  bool IsIndexed = (Next & 0x3b200fe0) == (0x38200800 | Reg << 5);
+  if (High ? !IsAdd && !IsAccess
+           : !IsAccess && !IsIndexed && !(Lone && IsAdd))
+    return false;
+  // A load or store of an integer register, which a zero in bits 22 and 23
+  // makes a store; a prefetch loads nothing.
+  uint32_t Opc = Next >> 22 & 3;
+  bool Integer = !IsAdd && !(Next & 0x04000000);
+  bool Load = Integer && Opc && !(Next >> 30 == 3 && Opc == 2);
+  if ((Integer && !Opc && (Next & 31) == Reg) ||
+      (IsIndexed && (Next >> 16 & 31) == Reg))
+    return false;
+  return ((IsAdd || Load) && (Next & 31) == Reg) || OnlyNextReads;
+}
+
+// The marker of an access states how the instruction holds its offset, of a
+// record's word which word it loads, of a test whether it is cbz or cbnz, and
+// of an index the instruction's form. An access or an add directly after the
+// fused read of its pointer into the register it reads states so.
+MCWinCOFFStreamer::FusedSiteForm
+AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
+                                         const PendingMarker &Site,
+                                         unsigned RegOp) {
+  FusedSiteForm Form{Site.Type};
+  unsigned Opcode = Inst.getOpcode();
+  bool Own = Site.Pointer && LastRead.Pointer == Site.Pointer &&
+             LastRead.Frag == getCurrentFragment() &&
+             LastRead.Offset == getCurFragSize() &&
+             LastRead.Reg == Inst.getOperand(RegOp).getReg();
+  switch (Site.Use) {
+  case COFF::FusedUse::Test:
+    Form.Type = Opcode == AArch64::CBNZX ? COFF::IMAGE_REL_LLVM_FUSED_TEST_NZ
+                                         : COFF::IMAGE_REL_LLVM_FUSED_TEST;
+    break;
+  case COFF::FusedUse::Add:
+    Form.Type = Own ? COFF::IMAGE_REL_LLVM_FUSED_ADD_OWN
+                    : COFF::IMAGE_REL_LLVM_FUSED_ADD;
+    break;
+  case COFF::FusedUse::Access: {
+    // The offset of a load of a word is a number of words.
+    int64_t Offset = (Opcode == AArch64::LDRXui || Opcode == AArch64::LDRWui) &&
+                             Inst.getOperand(2).isImm()
+                         ? Inst.getOperand(2).getImm() *
+                               (Opcode == AArch64::LDRXui ? 8 : 4)
+                         : -1;
+    if (Site.Pointer && COFF::isTlsRecordPointerName(Site.Pointer->getName()) &&
+        COFF::getTlsRecordWordSize(Offset) ==
+            (Opcode == AArch64::LDRXui ? 8u : 4u)) {
+      Form.Type = COFF::makeFusedWord(COFF::IMAGE_FILE_MACHINE_ARM64, Offset,
+                                      Site.IndexedRead);
+      break;
+    }
+    COFF::Arm64AccessKind Kind = COFF::Arm64AccessKind::Scaled;
+    switch (Opcode) {
+    case AArch64::LDRWui:
+      Kind = COFF::Arm64AccessKind::LoadW;
+      break;
+    case AArch64::LDRXui:
+      Kind = COFF::Arm64AccessKind::LoadX;
+      break;
+    case AArch64::LDRSWui:
+      Kind = COFF::Arm64AccessKind::LoadSW;
+      break;
+    case AArch64::LDPWi:
+    case AArch64::LDPXi:
+    case AArch64::LDPSWi:
+    case AArch64::LDPSi:
+    case AArch64::LDPDi:
+    case AArch64::LDPQi:
+    case AArch64::STPWi:
+    case AArch64::STPXi:
+    case AArch64::STPSi:
+    case AArch64::STPDi:
+    case AArch64::STPQi:
+      Kind = COFF::Arm64AccessKind::Pair;
+      break;
+    }
+    Form.Type = COFF::IMAGE_REL_LLVM_FUSED_ACCESS +
+                (unsigned(Kind) | (Own ? unsigned(COFF::Arm64OwnSite) : 0));
+    break;
+  }
+  case COFF::FusedUse::Index: {
+    COFF::Arm64IndexKind Kind = COFF::Arm64IndexKind::Register;
+    switch (Opcode) {
+    case AArch64::ADDXrr:
+      Kind = COFF::Arm64IndexKind::Add;
+      break;
+    case AArch64::ADDXrs:
+      if (!Inst.getOperand(3).getImm())
+        Kind = COFF::Arm64IndexKind::Add;
+      break;
+    case AArch64::LDRXui:
+      Kind = COFF::Arm64IndexKind::Load;
+      break;
+    case AArch64::LDPXi:
+      Kind = COFF::Arm64IndexKind::LoadPair;
+      break;
+    case AArch64::LDRBBroX:
+    case AArch64::LDRSBWroX:
+    case AArch64::LDRSBXroX:
+    case AArch64::LDRBroX:
+    case AArch64::STRBBroX:
+    case AArch64::STRBroX:
+      Kind = COFF::Arm64IndexKind::Mem1;
+      break;
+    case AArch64::LDRHHroX:
+    case AArch64::LDRSHWroX:
+    case AArch64::LDRSHXroX:
+    case AArch64::LDRHroX:
+    case AArch64::STRHHroX:
+    case AArch64::STRHroX:
+      Kind = COFF::Arm64IndexKind::Mem2;
+      break;
+    case AArch64::LDRWroX:
+    case AArch64::LDRSWroX:
+    case AArch64::LDRSroX:
+    case AArch64::STRWroX:
+    case AArch64::STRSroX:
+      Kind = COFF::Arm64IndexKind::Mem4;
+      break;
+    case AArch64::LDRXroX:
+    case AArch64::LDRDroX:
+    case AArch64::STRXroX:
+    case AArch64::STRDroX:
+      Kind = COFF::Arm64IndexKind::Mem8;
+      break;
+    case AArch64::LDRQroX:
+    case AArch64::STRQroX:
+      Kind = COFF::Arm64IndexKind::Mem16;
+      break;
+    // A select states which of its arms' registers it writes, if either.
+    case AArch64::CSELXr:
+      if (Inst.getOperand(0).getReg() == Inst.getOperand(1).getReg())
+        Form.IndexBits = COFF::SiteFactIndexFirstArm;
+      else if (Inst.getOperand(0).getReg() == Inst.getOperand(2).getReg())
+        Form.IndexBits = COFF::SiteFactIndexSecondArm;
+      break;
+    }
+    // A load or store at an extended or shifted register stays as it is.
+    if (Kind >= COFF::Arm64IndexKind::Mem1 &&
+        Kind <= COFF::Arm64IndexKind::Mem16 &&
+        (Inst.getOperand(3).getImm() || Inst.getOperand(4).getImm()))
+      Kind = COFF::Arm64IndexKind::MemExtended;
+    Form.Type = COFF::IMAGE_REL_LLVM_FUSED_INDEX + unsigned(Kind);
+    break;
+  }
+  default:
+    break;
+  }
+  return Form;
+}
 
 void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                                              const MCSubtargetInfo &STI) {
@@ -78,6 +283,10 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // a pair, which the list states by its two words; a fused jump that
   // the linker may delete has no relocation of the emitter's.
   bool Tail = false;
+  // What assembly stated of this instruction, and the pointer it loads as a
+  // fused read.
+  bool OnlyNext = std::exchange(OnlyNextReads, false);
+  const MCSymbol *ReadOf = nullptr;
   scope_exit Emitted([&] {
     if (!MCII)
       return;
@@ -85,28 +294,80 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     ArrayRef<char> Code = F->getContents();
     uint32_t Word =
         Code.size() < 4 ? 0 : support::endian::read32le(Code.end() - 4);
-    auto [FirstF, FirstWord, Type] = First;
-    bool After = FirstF && FirstF->getParent() == F->getParent();
-    bool Fold = After && COFF::relocationMayResizeCode(
-                             COFF::IMAGE_FILE_MACHINE_ARM64, Type, {},
-                             FirstWord | uint64_t(Word) << 32);
-    finishInstruction(Tail || Fold, Fold ? FirstF : nullptr);
-    if (After)
-      First = {};
-    auto *Part =
-        Inst.getOpcode() == AArch64::ADDXri && Inst.getOperand(2).isExpr()
-            ? dyn_cast<MCSpecifierExpr>(Inst.getOperand(2).getExpr())
-            : nullptr;
+    // The part of an offset that the instruction holds: its specifier and
+    // the symbol and offset it names.
+    const MCSpecifierExpr *Part = nullptr;
+    for (const MCOperand &MO : Inst)
+      if (MO.isExpr() && !Part)
+        Part = dyn_cast<MCSpecifierExpr>(MO.getExpr());
+    // The instruction directly after an adrp or such an add, with nothing
+    // between them.
+    bool After = First.Frag && First.NextFrag == F && Code.size() >= 4 &&
+                 First.NextOffset == Code.size() - 4;
+    bool Fold = false;
+    if (After && First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21) {
+      Fold = COFF::relocationMayResizeCode(
+          COFF::IMAGE_FILE_MACHINE_ARM64, First.Type, {},
+          First.Word | uint64_t(Word) << 32);
+    } else if (After && readsPartAlone(First.Type, First.Word, Word,
+                                       First.OnlyNextReads)) {
+      // After a high part the instruction holds the low part of the same
+      // offset.
+      unsigned Low = First.Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A
+                         ? unsigned(AArch64::S_SECREL_LO12)
+                     : First.Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A
+                         ? unsigned(AArch64::S_TPREL_LO12_NC)
+                         : 0;
+      MCValue A, B;
+      Fold = !Low || (Part && Part->getSpecifier() == Low &&
+                      First.Part->evaluateAsRelocatable(A, nullptr) &&
+                      Part->getSubExpr()->evaluateAsRelocatable(B, nullptr) &&
+                      A.getAddSym() == B.getAddSym() && !A.getSubSym() &&
+                      !B.getSubSym() && A.getConstant() == B.getConstant());
+      if (Fold)
+        getWriter().FoldedParts.insert({First.Frag, First.Field});
+    }
+    finishInstruction(Tail || Fold, Fold ? First.Frag : nullptr);
+    First = {};
+    LastRead = {};
+    if (ReadOf)
+      LastRead = {getCurrentFragment(), getCurFragSize(), ReadOf,
+                  Inst.getOperand(0).getReg()};
+    uint16_t Type = 0;
     if (Inst.getOpcode() == AArch64::ADRP)
-      First = {F, Word, COFF::IMAGE_REL_ARM64_PAGEBASE_REL21};
-    else if (Part && Part->getSpecifier() == AArch64::S_SECREL_HI12)
-      First = {F, Word, COFF::IMAGE_REL_ARM64_SECREL_HIGH12A};
-    else if (Part && Part->getSpecifier() == AArch64::S_TPREL_HI12)
-      First = {F, Word, COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A};
-    else if (Part && Part->getSpecifier() == AArch64::S_DTPREL_LO12)
-      First = {F, Word, COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A};
-    else if (Part && Part->getSpecifier() == AArch64::S_TPREL_LO12)
-      First = {F, Word, COFF::IMAGE_REL_LLVM_TPOFF_LOW12A};
+      Type = COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
+    else if (Inst.getOpcode() == AArch64::ADDXri && Part)
+      switch (Part->getSpecifier()) {
+      case AArch64::S_SECREL_HI12:
+        Type = COFF::IMAGE_REL_ARM64_SECREL_HIGH12A;
+        break;
+      case AArch64::S_SECREL_LO12:
+        Type = COFF::IMAGE_REL_ARM64_SECREL_LOW12A;
+        break;
+      case AArch64::S_TPREL_HI12:
+        Type = COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A;
+        break;
+      case AArch64::S_TPREL_LO12_NC:
+        Type = COFF::IMAGE_REL_LLVM_TPOFF_LOW12A_NC;
+        break;
+      case AArch64::S_DTPREL_LO12:
+        Type = COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A;
+        break;
+      case AArch64::S_TPREL_LO12:
+        Type = COFF::IMAGE_REL_LLVM_TPOFF_LOW12A;
+        break;
+      default:
+        break;
+      }
+    if (Type && !F->getFixups().empty())
+      First = {F,
+               Word,
+               Type,
+               F->getFixups().back().getOffset(),
+               getCurrentFragment(),
+               getCurFragSize(),
+               Part ? Part->getSubExpr() : nullptr,
+               OnlyNext};
   });
   if (MCII) {
     // A 64-bit ldr of a pointer loads it, and is a fused read where its
@@ -134,6 +395,8 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     Tail = FusedSite.Offset && FusedSite.Use == COFF::FusedUse::Jump &&
            Use == FusedSite.Use && !getCurrentWinFrameInfo();
     checkFused(Inst, Use, RegOp, Load, Read, Tail);
+    if (Read)
+      ReadOf = Load;
   }
 
   // On Windows Itanium and NT-POSIX the relocation type of a b states whether

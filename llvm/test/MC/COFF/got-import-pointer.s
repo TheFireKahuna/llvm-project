@@ -26,7 +26,7 @@
 // X64-NEXT: jmpq *(%rip)
 // X64-NEXT:   IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_f
 // X64-NEXT: movq (%rip), %r20
-// X64-NEXT:   IMAGE_REL_LLVM_MEM_LOAD_P1 __imp_v
+// X64-NEXT:   IMAGE_REL_LLVM_MEM_LOAD __imp_v
 
 // A64:      adrp x8, 0x0
 // A64-NEXT:   IMAGE_REL_ARM64_PAGEBASE_REL21 __imp_v

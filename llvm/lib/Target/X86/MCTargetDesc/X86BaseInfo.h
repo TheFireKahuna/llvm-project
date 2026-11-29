@@ -75,6 +75,11 @@ enum IPREFIXES {
   IP_PREFIX_BYTES_SHIFT = 16,
   IP_PREFIX_BYTES = 15U << IP_PREFIX_BYTES_SHIFT,
   IP_AFTER_UNKNOWN = 1U << 20,
+  // Not prefixes: the je or jne that reads a fused test, and that one of the
+  // prefix-only instructions before the instruction is a prefix a direct
+  // jump may not drop.
+  IP_TEST_JUMP = 1U << 21,
+  IP_PREFIX_KEPT = 1U << 22,
 };
 
 enum OperandType : unsigned {

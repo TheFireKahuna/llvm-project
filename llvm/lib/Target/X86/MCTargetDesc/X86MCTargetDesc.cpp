@@ -41,6 +41,9 @@ using namespace llvm;
 
 #define GET_INSTRINFO_MC_DESC
 #define GET_INSTRINFO_MC_HELPERS
+#define GET_INSTRINFO_OPERAND_TYPES_ENUM
+#define GET_INSTRINFO_OPERAND_TYPE
+#define GET_INSTRINFO_MEM_OPERAND_SIZE
 #define ENABLE_INSTR_PREDICATE_VERIFIER
 #include "X86GenInstrInfo.inc"
 
@@ -101,6 +104,10 @@ bool X86_MC::is16BitMemOperand(const MCInst &MI, unsigned Op,
       Index.isReg() && !Index.getReg())
     return true;
   return isMemOperand(MI, Op, X86::GR16RegClassID);
+}
+
+unsigned X86_MC::getMemOperandBytes(unsigned Opcode, unsigned Op) {
+  return X86::getMemOperandSize(X86::getOperandType(Opcode, Op)) / 8;
 }
 
 bool X86_MC::is32BitMemOperand(const MCInst &MI, unsigned Op) {

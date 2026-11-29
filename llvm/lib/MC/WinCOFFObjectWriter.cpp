@@ -689,18 +689,22 @@ uint32_t WinCOFFWriter::writeSectionContents(const MCSection &MCSec) {
   // A thread-local base site, which the linker rewrites trusting its type,
   // has the form the type states.
   ArrayRef<uint8_t> Bytes(reinterpret_cast<uint8_t *>(Buf.data()), Buf.size());
-  if (const COFFSection *Sec = SectionMap.lookup(&MCSec))
-    for (const COFFRelocation &R : Sec->Relocations) {
+  if (COFFSection *Sec = SectionMap.lookup(&MCSec))
+    for (COFFRelocation &R : Sec->Relocations) {
       uint32_t At = R.Data.VirtualAddress;
-      if (R.Data.Type == COFF::IMAGE_REL_LLVM_TLS_BASE &&
-          !COFF::isTlsBaseSite(
-              Header.Machine, Bytes.drop_front(std::min<size_t>(At, Buf.size())),
-              [&](uint32_t Off, uint16_t Type) {
-                return any_of(Sec->Relocations, [&](const COFFRelocation &S) {
-                  return S.Data.VirtualAddress == At + Off &&
-                         S.Data.Type == Type;
-                });
-              }))
+      if (R.Data.Type != COFF::IMAGE_REL_LLVM_TLS_BASE)
+        continue;
+      // The relocation's index states the site's registers.
+      std::optional<uint32_t> Index = COFF::getTlsBaseIndex(
+          Header.Machine, Bytes.drop_front(std::min<size_t>(At, Buf.size())),
+          [&](uint32_t Off, uint16_t Type) {
+            return any_of(Sec->Relocations, [&](const COFFRelocation &S) {
+              return S.Data.VirtualAddress == At + Off && S.Data.Type == Type;
+            });
+          });
+      if (Index)
+        R.Data.SymbolTableIndex = *Index;
+      else
         getContext().reportError(
             SMLoc(), "the thread-local base site at " + MCSec.getName() +
                          "+0x" + Twine::utohexstr(At) +
@@ -1012,6 +1016,10 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   // no symbol holds a number in its index.
   bool IsLiteral = mc::isRelocRelocation(Fixup.getKind());
   uint16_t Literal = getCOFFRelocType(Fixup.getKind());
+  // A marker of a family states which of the family's numbers it is where a
+  // field would hold an addend.
+  if (IsLiteral && COFF::getRelocFamilyIndex(Literal) >= 0)
+    Literal += Target.getConstant();
   if (IsLiteral && COFF::relocationNamesNoSymbol(Header.Machine, Literal)) {
     COFFRelocation Reloc;
     Reloc.Data.VirtualAddress = Asm->getFragmentOffset(F) + Fixup.getOffset();
@@ -1165,6 +1173,7 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     Reloc.Symb = getOrCreateSecRelSymbol(A, Asm->getSymbolOffset(A));
   } else if (UseSectionSymbol && COFF::isAnyArm64(Header.Machine) &&
              is_contained<uint16_t>({COFF::IMAGE_REL_ARM64_BRANCH26,
+                                     COFF::IMAGE_REL_LLVM_JUMP26,
                                      COFF::IMAGE_REL_LLVM_BRANCH_TAIL,
                                      COFF::IMAGE_REL_ARM64_BRANCH19,
                                      COFF::IMAGE_REL_ARM64_BRANCH14},
@@ -1209,9 +1218,8 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   if (const COFF::RelocRow *Row =
           COFF::getRelocRow(Header.Machine, Reloc.Data.Type);
       Row && Row->Expr == COFF::RelocExpr::PCEnd)
-    FixedValue +=
-        COFF::getRelocFieldSize(Row->Field) +
-        (COFF::isRel32Insn(Reloc.Data.Type) ? Reloc.Data.Type & 15 : Row->K);
+    FixedValue += COFF::getRelocFieldSize(Row->Field) +
+                  COFF::getRelocK(*Row, Reloc.Data.Type);
 
   // The fixed value never makes sense for section indices, ignore it.
   if (Fixup.getKind() == FK_SecRel_2)
@@ -1220,6 +1228,9 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   if (ByOffset && !IsAbsolute)
     OWriter.addSpan(F, Fixup, A.getSection(), COFF::SpanAddend32,
                     FixedValue - Asm->getSymbolOffset(A));
+
+  if (OWriter.FoldedParts.contains({&F, Fixup.getOffset()}))
+    Reloc.Data.Type = COFF::getFoldType(Reloc.Data.Type);
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
     Sec->Relocations.push_back(Reloc);
@@ -1487,7 +1498,8 @@ uint64_t WinCOFFWriter::writeObject() {
       // fused reads.
       SmallPtrSet<const COFFSymbol *, 8> FusedRead;
       for (const COFFRelocation &R : Section->Relocations)
-        if (R.Data.Type == COFF::IMAGE_REL_LLVM_FUSED_READ)
+        if (COFF::getRelocFamily(R.Data.Type) ==
+            COFF::IMAGE_REL_LLVM_FUSED_READ)
           FusedRead.insert(R.Symb);
       for (const COFFRelocation &R : Section->Relocations) {
         if (!COFF::isGuardCFAddressTakingRelocation(Header.Machine,
@@ -1627,7 +1639,7 @@ uint64_t WinCOFFWriter::writeObject() {
         Last = S.Offset;
         if (S.Kind == COFF::SpanAddend32)
           encodeSLEB128(S.Operand, PayloadOS);
-        else if (S.Kind >= COFF::SpanData)
+        else if (S.Kind >= COFF::SpanData || S.Kind == COFF::SpanJump32)
           encodeULEB128(S.Operand, PayloadOS);
       }
     }
@@ -1791,6 +1803,7 @@ void WinCOFFObjectWriter::reset() {
   LinkFacts.clear();
   SiteFacts.clear();
   FusedMarkers.clear();
+  FoldedParts.clear();
   FixedSizeSections.clear();
   SwitchTables.clear();
   Spans.clear();

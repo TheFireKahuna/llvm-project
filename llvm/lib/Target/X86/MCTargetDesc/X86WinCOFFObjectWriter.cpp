@@ -85,13 +85,18 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     // form of the instruction, or that a data field's target is only called.
     bool HasSiteTypes =
         Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
-    // A fused read is the load of a pointer that MEM_LOAD or MEM_LOAD_REX2
-    // would state, and a fused test its 64-bit compare with an 8-bit zero.
+    // A 64-bit mov, lea or add states the register it writes, and with 32
+    // that its prefix is REX2, in the number of its type.
+    bool IsLoad = X86::isRipRelLoad(FixupKind);
+    bool IsLoadOff = X86::isRipRelLoadOff(FixupKind);
+    unsigned Member = IsLoad      ? FixupKind - X86::reloc_riprel_4byte_load
+                      : IsLoadOff ? FixupKind - X86::reloc_riprel_4byte_load_off
+                                  : 0;
+    // A fused read is the load of a pointer that MEM_LOAD would state, and a
+    // fused test its 64-bit compare with an 8-bit zero.
     if (Spec == X86::S_COFF_FUSED) {
-      if (FixupKind == X86::reloc_riprel_4byte_movq_load)
-        return COFF::IMAGE_REL_LLVM_FUSED_READ;
-      if (FixupKind == X86::reloc_riprel_4byte_movq_load_rex2)
-        return COFF::IMAGE_REL_LLVM_FUSED_READ_P1;
+      if (IsLoad)
+        return COFF::IMAGE_REL_LLVM_FUSED_READ + Member;
       if (FixupKind == X86::reloc_riprel_4byte_test)
         return COFF::IMAGE_REL_LLVM_FUSED_COMPARE;
       Ctx.reportError(Fixup.getLoc(),
@@ -100,10 +105,10 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_ABSOLUTE;
     }
     // The load of a pointer directly before the call through its register is
-    // one that MEM_LOAD would state.
+    // one that MEM_LOAD would state, into one of the first sixteen registers.
     if (Spec == X86::S_COFF_LOAD_CALL) {
-      if (FixupKind == X86::reloc_riprel_4byte_movq_load)
-        return COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL;
+      if (IsLoad && Member < 16)
+        return COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL + Member;
       Ctx.reportError(Fixup.getLoc(),
                       "@LOAD_CALL is not on a 64-bit mov of a pointer into "
                       "one of the first sixteen registers");
@@ -119,19 +124,23 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       Ctx.reportError(Fixup.getLoc(), "@TPOFF is not a 32-bit absolute field");
       return COFF::IMAGE_REL_AMD64_ABSOLUTE;
     }
-    // The word that holds it, which the linker makes, is relative to rip.
+    // The word that holds it, which the linker makes, is relative to rip. A
+    // linker that knows the offset writes it as the immediate of the mov or
+    // add that read the word, into one of the first sixteen registers.
     if (Spec == X86::S_GOTTPOFF) {
-      if (FixupKind == X86::reloc_riprel_4byte_movq_load ||
-          (X86::isRipRelInsn(FixupKind) &&
-           !((FixupKind - X86::reloc_riprel_4byte_insn) & 15)))
-        return COFF::IMAGE_REL_LLVM_GOTTPOFF32;
+      if ((IsLoad || IsLoadOff) && (Member & 63) < 16)
+        return COFF::IMAGE_REL_LLVM_GOTTPOFF32 + (Member & 15);
+      if (X86::isRipRelAdd(FixupKind))
+        return COFF::IMAGE_REL_LLVM_GOTTPOFF32 +
+               (COFF::GotTpoffAdd | (FixupKind - X86::reloc_riprel_4byte_add));
       Ctx.reportError(Fixup.getLoc(),
-                      "@GOTTPOFF is not a field relative to rip at the end of "
-                      "its instruction");
+                      "@GOTTPOFF is on neither a 64-bit mov nor a 64-bit add "
+                      "of a field relative to rip into one of the first "
+                      "sixteen registers");
       return COFF::IMAGE_REL_AMD64_ABSOLUTE;
     }
     if (X86::isRipRelInsn(FixupKind))
-      return COFF::IMAGE_REL_LLVM_REL32_INSN |
+      return COFF::IMAGE_REL_LLVM_REL32_INSN +
              (FixupKind - X86::reloc_riprel_4byte_insn);
     // A jump through a pointer states the prefix bytes before it.
     if (X86::isRipRelTail(FixupKind))
@@ -140,6 +149,30 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     if (X86::isRipRelJump(FixupKind))
       return COFF::IMAGE_REL_LLVM_MEM_JUMP +
              (FixupKind - X86::reloc_riprel_4byte_jump);
+    // The field of a lea, and of a load of a symbol plus an offset, holds
+    // the offset.
+    if (X86::isRipRelLea(FixupKind))
+      return COFF::IMAGE_REL_LLVM_LEA +
+             (FixupKind - X86::reloc_riprel_4byte_lea);
+    if (IsLoad)
+      return COFF::IMAGE_REL_LLVM_MEM_LOAD + Member;
+    if (IsLoadOff)
+      return COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF + Member;
+    // An add of anything but that word is an instruction of three bytes
+    // before its field that reads eight.
+    if (X86::isRipRelAdd(FixupKind))
+      return COFF::makeRel32Insn(3, 0, COFF::getRel32ReadCode(8), false);
+    // A direct branch states whether it is a call, a jmp or a jcc and of
+    // which condition, and a jump the width the assembler gave it.
+    if (X86::isBranchOp(FixupKind))
+      return COFF::IMAGE_REL_LLVM_BRANCH32 +
+             (FixupKind - X86::reloc_branch_4byte_op);
+    if (X86::isJump4Byte(FixupKind))
+      return COFF::IMAGE_REL_LLVM_JUMP32 +
+             (FixupKind - X86::reloc_jump_4byte_pcrel);
+    if (X86::isJump1Byte(FixupKind))
+      return COFF::IMAGE_REL_LLVM_JUMP8 +
+             (FixupKind - X86::reloc_jump_1byte_pcrel);
     switch (FixupKind) {
     case X86::reloc_riprel_4byte_imm1:
       return COFF::IMAGE_REL_AMD64_REL32_1;
@@ -149,31 +182,13 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_REL32_4;
     case X86::reloc_riprel_4byte_call:
       return COFF::IMAGE_REL_LLVM_MEM_CALL;
-    // The field of a lea holds its offset.
-    case X86::reloc_riprel_4byte_lea:
-      return COFF::IMAGE_REL_LLVM_LEA;
-    case X86::reloc_riprel_4byte_lea_rex2:
-      return COFF::IMAGE_REL_LLVM_LEA_P1;
     case X86::reloc_riprel_4byte_narrow:
       return COFF::IMAGE_REL_LLVM_LEA_NARROW;
-    case X86::reloc_jump_4byte_pcrel:
-      return COFF::IMAGE_REL_LLVM_JUMP32;
-    case X86::reloc_jump_1byte_pcrel:
-      return COFF::IMAGE_REL_LLVM_JUMP8;
     case X86::reloc_tail_4byte_pcrel:
       return COFF::IMAGE_REL_LLVM_BRANCH_TAIL;
     case X86::reloc_riprel_4byte_movq_load:
-      if (HasSiteTypes)
-        return COFF::IMAGE_REL_LLVM_MEM_LOAD;
-      return COFF::IMAGE_REL_AMD64_REL32;
     case X86::reloc_riprel_4byte_movq_load_rex2:
-      if (HasSiteTypes)
-        return COFF::IMAGE_REL_LLVM_MEM_LOAD_P1;
-      return COFF::IMAGE_REL_AMD64_REL32;
     case X86::reloc_branch_4byte_pcrel:
-      if (HasSiteTypes)
-        return COFF::IMAGE_REL_LLVM_BRANCH32;
-      return COFF::IMAGE_REL_AMD64_REL32;
     case X86::reloc_riprel_4byte:
     case X86::reloc_riprel_4byte_relax:
     case X86::reloc_riprel_4byte_relax_rex:

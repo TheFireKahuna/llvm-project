@@ -1,7 +1,10 @@
 ## The relocation types of Windows Itanium and NT-POSIX objects take one number
 ## from 0x8000 up on both machines, and a type one machine alone has is not
 ## named on the other. ABSOLUTE, ALIGN, TLS_BASE and AMD64's FUSED_ADD name no
-## symbol: no tool resolves their index, and yaml keeps it.
+## symbol: no tool resolves their index, and yaml keeps it. A family of types
+## is many numbers under one name, each of which states operands of its
+## instruction: tools print the family's name, and yaml writes a number that
+## is not the family's first as the number.
 
 # RUN: yaml2obj --docnum=1 -DM=AMD64 %s -o %t.x1
 # RUN: yaml2obj --docnum=2 %s -o %t.x2
@@ -19,7 +22,7 @@
 # RUN: not yaml2obj --docnum=2 -DM=ARM64 %s 2>&1 | FileCheck %s --check-prefix=OTHER
 # RUN: not yaml2obj --docnum=3 -DM=AMD64 %s 2>&1 | FileCheck %s --check-prefix=OTHER64
 
-# OTHER: error: unknown enumerated scalar
+# OTHER: error: invalid hex16 number
 # OTHER64: error: invalid hex16 number
 
 # OBJDUMP: 0000000000000000 IMAGE_REL_LLVM_ALIGN {{$}}
@@ -39,9 +42,9 @@
 # CHECK:      Type: IMAGE_REL_LLVM_SSPAN_SLEB (32789)
 # CHECK:      Type: IMAGE_REL_LLVM_USPAN8 (32791)
 # CHECK:      Type: IMAGE_REL_LLVM_USPAN16 (32792)
-# CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (32840)
+# CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (33472)
 # CHECK:      Type: IMAGE_REL_LLVM_FUSED_TEST (32839)
-# CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (32837)
+# CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40960)
 # CHECK:      Type: IMAGE_REL_LLVM_TLS_BASE (32852)
 # CHECK-NEXT: Symbol: -
 # CHECK-NEXT: SymbolIndex: 7
@@ -50,25 +53,29 @@
 # X64-NEXT:   Symbol: -
 # X64-NEXT:   SymbolIndex: 9
 # X64:        Type: IMAGE_REL_LLVM_SSPAN_EPILOGV2 (32772)
-# X64:        Type: IMAGE_REL_LLVM_BRANCH32 (32800)
-# X64:        Type: IMAGE_REL_LLVM_JUMP32 (32801)
-# X64:        Type: IMAGE_REL_LLVM_JUMP8 (32802)
+# X64:        Type: IMAGE_REL_LLVM_BRANCH32 (33809)
+# X64:        Type: IMAGE_REL_LLVM_JUMP32 (33829)
+# X64:        Type: IMAGE_REL_LLVM_JUMP8 (33856)
 # X64:        Type: IMAGE_REL_LLVM_MEM_CALL (32803)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP (32804)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_P1 (32805)
-# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (32812)
-# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_P1 (32813)
-# X64:        Type: IMAGE_REL_LLVM_LEA (32816)
+# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33408)
+# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33457)
+# X64:        Type: IMAGE_REL_LLVM_LEA (33280)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL (32808)
 # X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (32820)
-# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_CALL (32821)
-# X64:        Type: IMAGE_REL_LLVM_LEA_P1 (32817)
-# X64:        Type: IMAGE_REL_LLVM_FUSED_READ_P1 (32841)
-# X64:        Type: IMAGE_REL_LLVM_FUSED_INDEX (32838)
+# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_CALL (33545)
+# X64:        Type: IMAGE_REL_LLVM_LEA (33393)
+# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33664)
+# X64:        Type: IMAGE_REL_LLVM_GOTTPOFF32 (33585)
+# X64:        Type: IMAGE_REL_LLVM_REL32_INSN (35204)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_WORD (37125)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_INDEX (49152)
 # X64:        Type: IMAGE_REL_LLVM_FUSED_ADD (32836)
 # X64-NEXT:   Symbol: -
 # X64-NEXT:   SymbolIndex: 516
 # X64:        Type: IMAGE_REL_LLVM_FUSED_COMPARE (32829)
+# X64:        Type: IMAGE_REL_LLVM_FUSED_TEST_P1 (32830)
 # X64:        Type: IMAGE_REL_LLVM_TPOFF32 (32848)
 
 # A64:        Type: IMAGE_REL_LLVM_SSPAN32 (32786)
@@ -91,6 +98,14 @@
 # A64:        Type: IMAGE_REL_LLVM_TPOFF_LOW12L (32857)
 # A64:        Type: IMAGE_REL_LLVM_DTPOFF_LOW12A (32858)
 # A64:        Type: IMAGE_REL_LLVM_DTPOFF_LOW12L (32859)
+# A64:        Type: IMAGE_REL_LLVM_JUMP26 (32860)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_TEST_NZ (32861)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_ADD_OWN (32862)
+# A64:        Type: IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD (32864)
+# A64:        Type: IMAGE_REL_LLVM_TPOFF_LOW12A_FOLD (32869)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_WORD (36869)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_ACCESS (40972)
+# A64:        Type: IMAGE_REL_LLVM_FUSED_INDEX (49161)
 
 --- !COFF
 header: { Machine: IMAGE_FILE_MACHINE_[[M=AMD64]], Characteristics: [] }
@@ -125,23 +140,27 @@ sections:
     Relocations:
       - { VirtualAddress: 0, SymbolTableIndex: 9, Type: IMAGE_REL_AMD64_ABSOLUTE }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_SSPAN_EPILOGV2 }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_BRANCH32 }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_JUMP32 }
+      - { VirtualAddress: 0, Type: 0x8411 }
+      - { VirtualAddress: 0, Type: 0x8425 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_JUMP8 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_CALL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP_P1 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD_P1 }
+      - { VirtualAddress: 0, Type: 0x82B1 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA_NARROW }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD_CALL }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA_P1 }
-      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_READ_P1 }
+      - { VirtualAddress: 0, Type: 0x8309 }
+      - { VirtualAddress: 0, Type: 0x8271 }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD_OFF }
+      - { VirtualAddress: 0, Type: 0x8331 }
+      - { VirtualAddress: 0, Type: 0x8984 }
+      - { VirtualAddress: 0, Type: 0x9105 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_INDEX }
       - { VirtualAddress: 0, SymbolTableIndex: 516, Type: IMAGE_REL_LLVM_FUSED_ADD }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_COMPARE }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_TEST_P1 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_TPOFF32 }
 symbols: [ { Name: .text, Value: 0, SectionNumber: 1, SimpleType: IMAGE_SYM_TYPE_NULL, ComplexType: IMAGE_SYM_DTYPE_NULL, StorageClass: IMAGE_SYM_CLASS_STATIC } ]
 
@@ -171,4 +190,12 @@ sections:
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_TPOFF_LOW12L }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_DTPOFF_LOW12A }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_DTPOFF_LOW12L }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_JUMP26 }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_TEST_NZ }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_FUSED_ADD_OWN }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD }
+      - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_TPOFF_LOW12A_FOLD }
+      - { VirtualAddress: 0, Type: 0x9005 }
+      - { VirtualAddress: 0, Type: 0xA00C }
+      - { VirtualAddress: 0, Type: 0xC009 }
 symbols: [ { Name: .text, Value: 0, SectionNumber: 1, SimpleType: IMAGE_SYM_TYPE_NULL, ComplexType: IMAGE_SYM_DTYPE_NULL, StorageClass: IMAGE_SYM_CLASS_STATIC } ]

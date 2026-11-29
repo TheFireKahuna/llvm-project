@@ -622,22 +622,38 @@ void X86MCCodeEmitter::emitMemModRMByte(
         if (MI.getOperand(Op + X86::AddrSegmentReg).getReg())
           return X86::reloc_riprel_4byte_insn;
         bool HasOffset = !isa<MCSymbolRefExpr>(Disp.getExpr());
+        unsigned Run = (MI.getFlags() & X86::IP_PREFIX_BYTES) >>
+                       X86::IP_PREFIX_BYTES_SHIFT;
+        bool AfterUnknown = MI.getFlags() & X86::IP_AFTER_UNKNOWN;
         unsigned NumPrefixes =
-            CB.size() - StartByte - 2 +
-            ((MI.getFlags() & X86::IP_PREFIX_BYTES) >>
-             X86::IP_PREFIX_BYTES_SHIFT) +
-            (MI.getFlags() & X86::IP_AFTER_UNKNOWN ? 2 : 0);
+            CB.size() - StartByte - 2 + Run + (AfterUnknown ? 2 : 0);
+        // A 64-bit lea, load or add states the register it writes and
+        // whether its prefix is REX2, where it is that prefix, a one-byte
+        // opcode and this ModRM byte and nothing may prefix it.
+        bool Bare = CB.size() - StartByte == (Kind == REX2 ? 4u : 3u) &&
+                    !Run && !AfterUnknown;
+        unsigned Reg = MI.getOperand(0).isReg()
+                           ? Ctx.getRegisterInfo()->getEncodingValue(
+                                 MI.getOperand(0).getReg()) |
+                                 (Kind == REX2 ? unsigned(COFF::SiteRex2) : 0)
+                           : 0;
         switch (Opcode) {
         case X86::LEA16r:
         case X86::LEA64_32r:
           return X86::reloc_riprel_4byte_narrow;
         case X86::LEA64r:
-          return Kind == REX2 ? X86::reloc_riprel_4byte_lea_rex2
-                              : X86::reloc_riprel_4byte_lea;
+          if (Bare)
+            return X86::reloc_riprel_4byte_lea + Reg;
+          break;
         case X86::MOV64rm:
-          if (!HasOffset)
-            return Kind == REX2 ? X86::reloc_riprel_4byte_movq_load_rex2
-                                : X86::reloc_riprel_4byte_movq_load;
+          if (Bare)
+            return (HasOffset ? X86::reloc_riprel_4byte_load_off
+                              : X86::reloc_riprel_4byte_load) +
+                   Reg;
+          break;
+        case X86::ADD64rm:
+          if (Bare && Kind == REX)
+            return X86::reloc_riprel_4byte_add + Reg;
           break;
         case X86::CALL64m:
         case X86::CALL64m_NT:
@@ -647,9 +663,16 @@ void X86MCCodeEmitter::emitMemModRMByte(
         case X86::JMP64m:
         case X86::JMP64m_REX:
         case X86::JMP64m_NT:
-          // Data before it may be prefixes of unknown number.
-          if (!HasOffset && NumPrefixes <= 3 &&
-              !(MI.getFlags() & X86::IP_AFTER_UNKNOWN))
+          // Data before it may be prefixes of unknown number, and a jump
+          // behind a prefix that a direct jump may not drop keeps its form.
+          if (!HasOffset && NumPrefixes <= 3 && !AfterUnknown &&
+              !(MI.getFlags() & X86::IP_PREFIX_KEPT) &&
+              none_of(ArrayRef(CB).slice(StartByte, CB.size() - StartByte - 2),
+                      [](char Prefix) {
+                        return is_contained(
+                            {0x64, 0x65, 0x66, 0x67, 0xF0, 0xF3},
+                            uint8_t(Prefix));
+                      }))
             return (MI.getFlags() & X86::IP_TAIL_JUMP
                         ? X86::reloc_riprel_4byte_tail
                         : X86::reloc_riprel_4byte_jump) +
@@ -730,15 +753,30 @@ void X86MCCodeEmitter::emitMemModRMByte(
                       ? X86II::getSizeOfImm(TSFlags)
                       : 0;
     // The bytes before the field, a standalone prefix's among them, and the
-    // immediate's after it; none where bytes that may be prefixes are
-    // unknown, or where they do not fit.
+    // immediate's after it, with how the instruction reads the memory and
+    // whether it uses the stack pointer; none where bytes that may be
+    // prefixes are unknown, or where they do not fit.
     if (FixupKind == X86::reloc_riprel_4byte_insn) {
       unsigned Before = CB.size() - StartByte +
                         ((MI.getFlags() & X86::IP_PREFIX_BYTES) >>
                          X86::IP_PREFIX_BYTES_SHIFT);
+      const MCInstrDesc &Desc = MCII.get(Opcode);
+      const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
+      bool Reads = Desc.mayLoad() && !Desc.isBranch() && !Desc.isCall();
+      bool Stack = Desc.hasImplicitUseOfPhysReg(X86::RSP) ||
+                   Desc.hasImplicitDefOfPhysReg(X86::RSP, &MRI) ||
+                   any_of(MI, [&](const MCOperand &MO) {
+                     return MO.isReg() && MO.getReg() &&
+                            MRI.isSuperOrSubRegisterEq(X86::RSP, MO.getReg());
+                   });
+      unsigned Read = Reads ? COFF::getRel32ReadCode(
+                                  X86_MC::getMemOperandBytes(Opcode, Op))
+                            : 0;
       FixupKind = MI.getFlags() & X86::IP_AFTER_UNKNOWN || Before > 15
-                      ? X86::reloc_riprel_4byte
-                      : X86::reloc_riprel_4byte_insn + (Before << 4 | ImmSize);
+                      ? unsigned(X86::reloc_riprel_4byte)
+                      : X86::reloc_riprel_4byte_insn +
+                            (COFF::makeRel32Insn(Before, ImmSize, Read, Stack) -
+                             COFF::IMAGE_REL_LLVM_REL32_INSN);
     }
     // COFF states the immediate's size in the relocation type instead.
     if (ImmSize && FixupKind == X86::reloc_riprel_4byte &&
@@ -1663,11 +1701,18 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
       break;
 
     const MCOperand &Op = MI.getOperand(CurOp++);
-    emitImmediate(Op, MI.getLoc(),
-                  MI.getFlags() & X86::IP_TAIL_JUMP
-                      ? X86::reloc_tail_4byte_pcrel
-                      : X86::reloc_branch_4byte_pcrel,
-                  true, StartByte, CB, Fixups);
+    // On Windows Itanium and NT-POSIX the relocation type states whether
+    // the branch is a call, a jmp or a jcc and of which condition.
+    unsigned BranchKind = X86::reloc_branch_4byte_pcrel;
+    if (MI.getFlags() & X86::IP_TAIL_JUMP)
+      BranchKind = X86::reloc_tail_4byte_pcrel;
+    else if (STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      BranchKind = X86::reloc_branch_4byte_op +
+                   (Opcode == X86::CALL64pcrel32 ? unsigned(COFF::BranchOpCall)
+                    : Opcode == X86::JCC_4
+                        ? COFF::BranchOpJcc + MI.getOperand(CurOp).getImm()
+                        : unsigned(COFF::BranchOpJmp));
+    emitImmediate(Op, MI.getLoc(), BranchKind, true, StartByte, CB, Fixups);
     break;
   }
   case X86II::RawFrmMemOffs:

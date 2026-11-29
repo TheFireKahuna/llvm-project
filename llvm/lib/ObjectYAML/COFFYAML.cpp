@@ -162,7 +162,7 @@ void ScalarEnumerationTraits<COFF::RelocationTypeI386>::enumeration(
 void ScalarEnumerationTraits<COFF::RelocationTypeAMD64>::enumeration(
     IO &IO, COFF::RelocationTypeAMD64 &Value) {
   enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_AMD64);
-  // A type of IMAGE_REL_LLVM_REL32_INSN is its number, which states its kind.
+  // A type of a family is its number, which states its instruction.
   IO.enumFallback<Hex16>(Value);
 }
 
@@ -179,6 +179,8 @@ void ScalarEnumerationTraits<COFF::RelocationTypesARM>::enumeration(
 void ScalarEnumerationTraits<COFF::RelocationTypesARM64>::enumeration(
     IO &IO, COFF::RelocationTypesARM64 &Value) {
   enumRelocTypes(IO, Value, COFF::IMAGE_FILE_MACHINE_ARM64);
+  // A type of a family is its number, which states its instruction.
+  IO.enumFallback<Hex16>(Value);
 }
 
 void ScalarEnumerationTraits<COFF::WindowsSubsystem>::enumeration(

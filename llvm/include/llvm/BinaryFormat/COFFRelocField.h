@@ -91,6 +91,11 @@ inline void writeWord(uint8_t *P, unsigned Bytes, uint64_t W) {
 inline unsigned getLdrScale(uint32_t Insn) {
   return (Insn >> 30) + ((Insn & 0x4800000) == 0x4800000 ? 4 : 0);
 }
+// The scale of an ldp or stp's offset: its registers' size, which a vector
+// pair states in its top two bits and an integer pair in its top bit.
+inline unsigned getPairScale(uint32_t Insn) {
+  return 2 + (Insn & 0x04000000 ? Insn >> 30 : Insn >> 31);
+}
 inline unsigned getLEB128Size(ArrayRef<uint8_t> Field) {
   const uint8_t *Last =
       llvm::find_if(Field, [](uint8_t C) { return !(C & 0x80); });
@@ -112,6 +117,11 @@ inline int64_t readRelocField(RelocField F, ArrayRef<uint8_t> Field) {
     uint32_t Insn = support::endian::read32le(Field.data());
     return SignExtend64<12>(((Insn >> 10) & 0xfff)
                             << detail::getLdrScale(Insn));
+  }
+  case RelocField::Pair7: {
+    uint32_t Insn = support::endian::read32le(Field.data());
+    return SignExtend64<7>(Insn >> 15) *
+           (int64_t(1) << detail::getPairScale(Insn));
   }
   default:
     break;
@@ -153,6 +163,12 @@ inline bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
         detail::getLdrScale(support::endian::read32le(Field.data()));
     Aligned = !(V & ((1 << Scale) - 1));
     return isUInt<12>(V);
+  }
+  case RelocField::Pair7: {
+    unsigned Scale =
+        detail::getPairScale(support::endian::read32le(Field.data()));
+    Aligned = !(V & ((1 << Scale) - 1));
+    return isInt<7>(V >> Scale);
   }
   case RelocField::LogImm: {
     uint64_t Imm;
@@ -204,6 +220,13 @@ inline void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
                                       ((V >> Scale) & (0xfff >> Scale)) << 10);
     return;
   }
+  case RelocField::Pair7: {
+    uint32_t Insn = support::endian::read32le(P);
+    unsigned Scale = detail::getPairScale(Insn);
+    support::endian::write32le(P, (Insn & ~(0x7fu << 15)) |
+                                      ((V >> Scale) & 0x7f) << 15);
+    return;
+  }
   case RelocField::LogImm: {
     uint32_t Insn = support::endian::read32le(P);
     uint64_t Imm = 0;
@@ -234,7 +257,8 @@ inline void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
 /// Returns the bytes a field of form \p F spans, or 0 for a LEB128 and a form
 /// with no field.
 inline unsigned getRelocFieldSize(RelocField F) {
-  if (F == RelocField::Imm12Ldr || F == RelocField::LogImm)
+  if (F == RelocField::Imm12Ldr || F == RelocField::LogImm ||
+      F == RelocField::Pair7)
     return 4;
   return detail::FieldsBits[size_t(F)].Bytes;
 }
@@ -295,8 +319,7 @@ inline RelocFit applyReloc(const RelocRow &Row, uint16_t Type,
     V -= P;
     break;
   case RelocExpr::PCEnd:
-    V -= P + getRelocFieldSize(Row.Field) +
-         (isRel32Insn(Type) ? Type & 15 : Row.K);
+    V -= P + getRelocFieldSize(Row.Field) + getRelocK(Row, Type);
     break;
   case RelocExpr::Page:
     V = (V >> 12) - (P >> 12);

@@ -247,16 +247,17 @@ __imp_l:
 // A64:      Section ({{[0-9]+}}) .text {
 // A64-NEXT:   0x0 IMAGE_REL_ARM64_PAGEBASE_REL21 __imp_v
 // A64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ __imp_v
-// A64-NEXT:   0x8 IMAGE_REL_LLVM_FUSED_ADD __imp_v
+// A64-NEXT:   0x8 IMAGE_REL_LLVM_FUSED_ADD_OWN __imp_v
 // A64-NEXT:   0xC IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
 // A64-NEXT:   0x14 IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
-// A64-NEXT:   0x18 IMAGE_REL_LLVM_FUSED_TEST __imp_v
+// A64-NEXT:   0x18 IMAGE_REL_LLVM_FUSED_TEST_NZ __imp_v
 // A64-NEXT: }
 // A64:      Flags: 0x8
 
 // A fused add is the add of an immediate to the register that a load of the
 // pointer wrote, into which the linker may write the page offset of what the
-// pointer names.
+// pointer names. Directly after the fused read of the pointer into the
+// register it reads, its type says so.
   adrp x8, __imp_v
   ldr x8, [x8, :fused_lo12:__imp_v]
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
@@ -270,7 +271,8 @@ __imp_l:
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   stp x1, x2, [x9, #16]
 
-// A fused test is the cbz or cbnz of such a register.
+// A fused test is the cbz or cbnz of such a register, and its type says
+// which.
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   cbnz x8, .
 

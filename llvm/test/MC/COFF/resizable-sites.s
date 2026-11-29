@@ -15,7 +15,9 @@
 // thread-local's high part with an add, or an access, after it based on its
 // register whose scaled field holds the high part's, and the add of a checked
 // low part, which has no high part, with an add or an access based on its
-// register.
+// register, where that instruction alone reads what the add wrote: it writes
+// the add's register, or assembly states so (.site_fact 15). The add's
+// relocation type then says so, with _FOLD.
 
 // X64: Section ({{[0-9]+}}) .text$jump {
 // X64-NEXT:   0x5 IMAGE_REL_AMD64_SREL32 $L
@@ -51,7 +53,7 @@
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$loadrex2 {
-// X64-NEXT:   0x4 IMAGE_REL_LLVM_MEM_LOAD_P1 __imp_f
+// X64-NEXT:   0x4 IMAGE_REL_LLVM_MEM_LOAD __imp_f
 // X64-NEXT:   0xB IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x12 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
@@ -60,7 +62,7 @@
 // X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$readrex2 {
-// X64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ_P1 __imp_f
+// X64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT:   0xB IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$test {
@@ -204,17 +206,17 @@
 // A64-NEXT:   0x4 IMAGE_REL_ARM64_PAGEOFFSET_12L ext
 // A64-NEXT: }
 // A64-NEXT: Section ({{[0-9]+}}) .text$hiadd {
-// A64-NEXT:   0x0 IMAGE_REL_ARM64_SECREL_HIGH12A tv
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD tv
 // A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12A tv
 // A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
 // A64-NEXT: }
 // A64-NEXT: Section ({{[0-9]+}}) .text$histr {
-// A64-NEXT:   0x0 IMAGE_REL_ARM64_SECREL_HIGH12A tv
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD tv
 // A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12L tv
 // A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
 // A64-NEXT: }
 // A64-NEXT: Section ({{[0-9]+}}) .text$hiq {
-// A64-NEXT:   0x0 IMAGE_REL_LLVM_TPOFF_HIGH12A tv
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_TPOFF_HIGH12A_FOLD tv
 // A64-NEXT:   0x4 IMAGE_REL_LLVM_TPOFF_LOW12L_NC tv
 // A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
 // A64-NEXT: }
@@ -223,15 +225,28 @@
 // A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12L tv
 // A64-NEXT: }
 // A64-NEXT: Section ({{[0-9]+}}) .text$loidx {
-// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A tv
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A_FOLD tv
 // A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
 // A64-NEXT: }
 // A64-NEXT: Section ({{[0-9]+}}) .text$loadd {
-// A64-NEXT:   0x0 IMAGE_REL_LLVM_TPOFF_LOW12A tv
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_TPOFF_LOW12A_FOLD tv
 // A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
 // A64-NEXT: }
 // A64-NEXT: Section ({{[0-9]+}}) .text$loreg {
 // A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A tv
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$hiown {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD tv
+// A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12A tv
+// A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$hiother {
+// A64-NEXT:   0x0 IMAGE_REL_ARM64_SECREL_HIGH12A tv
+// A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12A tv
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$hiaddend {
+// A64-NEXT:   0x0 IMAGE_REL_ARM64_SECREL_HIGH12A tv
+// A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12A tv
 // A64-NEXT: }
 // A64:      Kind: Sections
 // A64-NEXT: ResizableSection: .text$add (
@@ -250,6 +265,7 @@
 // A64-NEXT: ResizableSection: .text$hiq (
 // A64-NEXT: ResizableSection: .text$loidx (
 // A64-NEXT: ResizableSection: .text$loadd (
+// A64-NEXT: ResizableSection: .text$hiown (
 // A64-NEXT: }
 
 .ifdef X64
@@ -364,8 +380,18 @@
   pair other, ext, ldr x1, [x0, :lo12:ext]
 
 // The add of a thread-local's high part, or of a low part that has none, and
-// the instruction after it.
+// the instruction after it, which assembly states alone reads what the add
+// wrote.
 .macro high name, hi, low:vararg
+  .section .text$\name,"xr"
+.L\name:
+  .site_fact 15, 0
+  add x0, x9, \hi
+  \low
+  adr x2, .L\name
+.endm
+// The same with nothing stated.
+.macro plain name, hi, low:vararg
   .section .text$\name,"xr"
 .L\name:
   add x0, x9, \hi
@@ -380,5 +406,11 @@
   high loidx, :dtprel_lo12:tv, ldr w1, [x0, x2, lsl #2]
   high loadd, :tprel_lo12:tv, add x1, x0, #4
   high loreg, :dtprel_lo12:tv, ldr w1, [x1, x2, lsl #2]
+// With nothing stated, an add into the first add's register alone reads it;
+// one into another register may leave a reader behind it, and one of another
+// offset is no part of the same address.
+  plain hiown, :secrel_hi12:tv+8, add x0, x0, :secrel_lo12:tv+8
+  plain hiother, :secrel_hi12:tv+8, add x1, x0, :secrel_lo12:tv+8
+  high hiaddend, :secrel_hi12:tv+8, add x0, x0, :secrel_lo12:tv+16
 
 .endif

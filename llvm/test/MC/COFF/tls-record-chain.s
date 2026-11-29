@@ -17,6 +17,11 @@
 // the form and the key a word that an index or an access through the marker's
 // pointer loaded; every reader of a value a reader wrote carries its marker,
 // but an index of the variable's offset or its guard's, which reads the base.
+// The assembler adds the step of the chain to each fact, in bits 5 and 6 of
+// its value: 1 for the second of the two steps that read one value (the wide
+// word's load and not the base's forming, the decoding and not the rotation),
+// 2 for the first marker of a select and 3 for the second marker of one
+// pointer at an instruction.
 
 // X64:      0x1F IMAGE_REL_LLVM_FUSED_ACCESS __imp___tp_key
 // X64-NEXT: 0x1F IMAGE_REL_LLVM_FUSED_INDEX __imp_v$tls
@@ -27,13 +32,13 @@
 // X64-NEXT: Value: 1
 // X64:      Relocation: 7
 // X64-NEXT: Fact: 8
-// X64-NEXT: Value: 19
+// X64-NEXT: Value: 51
 // X64:      Relocation: 9
 // X64-NEXT: Fact: 8
-// X64-NEXT: Value: 19
+// X64-NEXT: Value: 83
 // X64:      Relocation: 10
 // X64-NEXT: Fact: 8
-// X64-NEXT: Value: 2
+// X64-NEXT: Value: 98
 
 // A64:      0x2C IMAGE_REL_LLVM_FUSED_INDEX __imp___tp_key
 // A64-NEXT: 0x2C IMAGE_REL_LLVM_FUSED_INDEX __imp_v$tls
@@ -42,10 +47,10 @@
 // A64-NEXT: Value: 5
 // A64:      Relocation: 11
 // A64-NEXT: Fact: 8
-// A64-NEXT: Value: 20
+// A64-NEXT: Value: 52
 // A64:      Relocation: 12
 // A64-NEXT: Fact: 8
-// A64-NEXT: Value: 3
+// A64-NEXT: Value: 35
 
 .ifdef ERR
 // ERR: error: fused index reads RDX, which no record chain of '__imp_v$tls' derived

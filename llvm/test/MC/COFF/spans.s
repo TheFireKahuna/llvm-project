@@ -63,20 +63,20 @@
 // CHECK-NEXT:       0x11 REL32_1
 // CHECK-NEXT:       0x22 REL8
 // CHECK-NEXT:       0x40 IMAGE_REL_AMD64_SSPAN32 0x3C
-// CHECK-NEXT:       0x53 JUMP32
+// CHECK-NEXT:       0x53 JUMP32 0
 // CHECK-NEXT:     }
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$w (
 // CHECK-NEXT:       Target: .text$w (
-// CHECK-NEXT:       0xA JUMP32
+// CHECK-NEXT:       0xA JUMP32 0
 // CHECK-NEXT:       0x81 REL8
-// CHECK-NEXT:       0xFE JUMP32
+// CHECK-NEXT:       0xFE JUMP32 5
 // CHECK-NEXT:       0x104 REL32
 // CHECK-NEXT:     }
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$t (
 // CHECK-NEXT:       Target: .text$t (
-// CHECK-NEXT:       0x4 JUMP32
+// CHECK-NEXT:       0x4 JUMP32 0
 // CHECK-NEXT:     }
 // Each epilogue of unwind data of version 2 is a distance from the function's
 // end.

@@ -4,7 +4,10 @@
 ## :tprel_lo12: is TPOFF_LOW12A on an add and TPOFF_LOW12L on a load or a
 ## store, checked to fit as ELF's, :tprel_lo12_nc: TPOFF_LOW12A_NC and
 ## TPOFF_LOW12L_NC, and :dtprel_lo12:, the checked offset from the image's
-## base that :secrel_lo12: gives unchecked, DTPOFF_LOW12A and DTPOFF_LOW12L. @GOTTPOFF in a field relative to rip at the end of its instruction
+## base that :secrel_lo12: gives unchecked, DTPOFF_LOW12A and DTPOFF_LOW12L.
+## The add of a part that the instruction after it alone reads states so, as
+## TPOFF_HIGH12A_FOLD here. @GOTTPOFF on a 64-bit mov or add of a field
+## relative to rip
 ## is GOTTPOFF32, its addend in the field, and on AArch64 :gottprel: on an adrp
 ## and :gottprel_lo12: on a 64-bit load are GOTTPOFF_PAGE21 and
 ## GOTTPOFF_LOW12L, each a relocation against the thread-local whose offset the
@@ -49,7 +52,7 @@
 # A64-ASM-NEXT: ldr x11, [x11, :gottprel_lo12:tv]
 # A64-ASM-NEXT: ldr w1, [x28, x11]
 
-# A64:      0x0 IMAGE_REL_LLVM_TPOFF_HIGH12A tv
+# A64:      0x0 IMAGE_REL_LLVM_TPOFF_HIGH12A_FOLD tv
 # A64-NEXT: 0x4 IMAGE_REL_LLVM_TPOFF_LOW12A_NC tv
 # A64-NEXT: 0x8 IMAGE_REL_LLVM_TPOFF_LOW12A tv
 # A64-NEXT: 0xC IMAGE_REL_LLVM_TPOFF_LOW12L tv
@@ -62,7 +65,7 @@
 # A64-NEXT: 0x30 IMAGE_REL_LLVM_GOTTPOFF_LOW12L tv
 
 # ERR-COUNT-2: error: @TPOFF is not a 32-bit absolute field
-# ERR-COUNT-2: error: @GOTTPOFF is not a field relative to rip at the end of its instruction
+# ERR-COUNT-2: error: @GOTTPOFF is on neither a 64-bit mov nor a 64-bit add of a field relative to rip into one of the first sixteen registers
 # A64-ERR:     error: relocation specifier :tprel_g0: unsupported on COFF targets
 # A64-ERR:     error: relocation specifier :dtprel_hi12: unsupported on COFF targets
 # A64-ERR:     error: relocation specifier :gottprel_lo12: unsupported on COFF targets

@@ -131,17 +131,18 @@ constexpr COFF::detail::FieldBits COFF::detail::FieldsBits[] = {
       {48, 8}, {60, 3}, {42, 1}, {32, 4}}},               // ThumbMov32
     {4, 2, 2, false, false, {{0, 26}}},                   // MipsJmp
     {2, 16, 0, false, false, {{0, 16}}},                  // Hi16
+    {0, 0, 0, false, false, {}},                          // Pair7
 };
 // clang-format on
 static_assert(std::size(COFF::detail::FieldsBits) ==
-              size_t(COFF::RelocField::Hi16) + 1);
+              size_t(COFF::RelocField::Pair7) + 1);
 
 using COFF::detail::RelocRows;
 
-#define COFF_RELOC_ROW(Index, Type, Name, Field, Expr, Part, K, Use, Flags)    \
-  COFF_PREFIXED_ROW(Index, Type, Name, 0, Field, Expr, Part, K, Use, Flags)
-#define COFF_PREFIXED_ROW(Index, Type, Name, Prefixes, Field, Expr, Part, K,   \
-                          Use, Flags)                                          \
+// A row of a machine's table T: Members numbers from Type, the first of them
+// Prefixes bytes behind its opcode.
+#define COFF_ROW(Index, Type, Name, Prefixes, Members, Field, Expr, Part, K,   \
+                 Use, Flags, Site, Before, After)                              \
   T.R[Index] = {Type,                                                          \
                 COFF::RelocField::Field,                                       \
                 COFF::RelocExpr::Expr,                                         \
@@ -149,52 +150,55 @@ using COFF::detail::RelocRows;
                 K,                                                             \
                 COFF::FusedUse::Use,                                           \
                 Prefixes,                                                      \
+                COFF::RelocSite::Site,                                         \
+                Before,                                                        \
+                After,                                                         \
+                Members,                                                       \
                 Flags,                                                         \
                 Name};
+// The native types of the machine whose names begin with MachinePrefix; a
+// machine other than AMD64 and ARM64 states no sites.
+#define COFF_NATIVE_SITED(Name, Value, Field, Expr, Part, K, Use, Flags, Site, \
+                          Before, After)                                       \
+  COFF_ROW(Value, Value, MachinePrefix #Name, 0, 1, Field, Expr, Part, K, Use, \
+           Flags, Site, Before, After)
+#define COFF_NATIVE(Name, Value, F, Expr, Part, K, Use, Flags)                 \
+  COFF_ROW(Value, Value, MachinePrefix #Name, 0, 1, F, Expr, Part, K, Use,     \
+           Flags, Field, 0, 0)
 static constexpr RelocRows<64> makeNativeRows(uint16_t Machine) {
   using namespace COFF::RelocFlag;
   RelocRows<64> T;
-#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
-  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
-                 Flags)
   switch (Machine) {
   case COFF::IMAGE_FILE_MACHINE_AMD64: {
+#define COFF_RELOC COFF_NATIVE_SITED
 #define MachinePrefix "IMAGE_REL_AMD64_"
 #include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
 #undef MachinePrefix
     break;
   }
   case COFF::IMAGE_FILE_MACHINE_ARM64: {
-#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
-  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
-                 Flags)
+#define COFF_RELOC COFF_NATIVE_SITED
 #define MachinePrefix "IMAGE_REL_ARM64_"
 #include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
 #undef MachinePrefix
     break;
   }
   case COFF::IMAGE_FILE_MACHINE_I386: {
-#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
-  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
-                 Flags)
+#define COFF_RELOC COFF_NATIVE
 #define MachinePrefix "IMAGE_REL_I386_"
 #include "llvm/BinaryFormat/COFFRelocs/I386.def"
 #undef MachinePrefix
     break;
   }
   case COFF::IMAGE_FILE_MACHINE_ARMNT: {
-#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
-  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
-                 Flags)
+#define COFF_RELOC COFF_NATIVE
 #define MachinePrefix "IMAGE_REL_ARM_"
 #include "llvm/BinaryFormat/COFFRelocs/ARM.def"
 #undef MachinePrefix
     break;
   }
   case COFF::IMAGE_FILE_MACHINE_R4000: {
-#define COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags)              \
-  COFF_RELOC_ROW(Value, Value, MachinePrefix #Name, Field, Expr, Part, K, Use, \
-                 Flags)
+#define COFF_RELOC COFF_NATIVE
 #define MachinePrefix "IMAGE_REL_MIPS_"
 #include "llvm/BinaryFormat/COFFRelocs/MIPS.def"
 #undef MachinePrefix
@@ -203,41 +207,68 @@ static constexpr RelocRows<64> makeNativeRows(uint16_t Machine) {
   }
   return T;
 }
+#undef COFF_NATIVE_SITED
+#undef COFF_NATIVE
 
+#define COFF_LLVM_SINGLE(Name, Field, Expr, Part, K, Use, Flags, Site, Before, \
+                         After)                                                \
+  COFF_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f, COFF::IMAGE_REL_LLVM_##Name,    \
+           "IMAGE_REL_LLVM_" #Name, 0, 1, Field, Expr, Part, K, Use, Flags,    \
+           Site, Before, After)
+#define COFF_LLVM_COUNTED_MEMBER(Name, Suffix, P, Min, Field, Expr, Part, K,   \
+                                 Use, Flags, Site, Before, After)              \
+  COFF_ROW(COFF::IMAGE_REL_LLVM_##Name##Suffix & 0x7f,                         \
+           COFF::IMAGE_REL_LLVM_##Name##Suffix,                                \
+           "IMAGE_REL_LLVM_" #Name #Suffix, Min + P, 1, Field, Expr, Part, K,  \
+           Use, (Flags) | Counted, Site, Before, After)
+#define COFF_LLVM_COUNTED(Name, Min, Field, Expr, Part, K, Use, Flags, Site,   \
+                          Before, After)                                       \
+  COFF_LLVM_COUNTED_MEMBER(Name, , 0, Min, Field, Expr, Part, K, Use, Flags,   \
+                           Site, Before, After)                                \
+  COFF_LLVM_COUNTED_MEMBER(Name, _P1, 1, Min, Field, Expr, Part, K, Use,       \
+                           Flags, Site, Before, After)                         \
+  COFF_LLVM_COUNTED_MEMBER(Name, _P2, 2, Min, Field, Expr, Part, K, Use,       \
+                           Flags, Site, Before, After)                         \
+  COFF_LLVM_COUNTED_MEMBER(Name, _P3, 3, Min, Field, Expr, Part, K, Use,       \
+                           Flags, Site, Before, After)
 static constexpr RelocRows<128> makeLLVMRows(uint16_t Machine) {
   using namespace COFF::RelocFlag;
   RelocRows<128> T;
-#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)                  \
-  COFF_RELOC_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f,                           \
-                 COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, Field,  \
-                 Expr, Part, K, Use, Flags)
-#define COFF_LLVM_COUNTED_MEMBER(Name, Suffix, P, Min, Field, Expr, Part, K,   \
-                                 Use, Flags)                                   \
-  COFF_PREFIXED_ROW(COFF::IMAGE_REL_LLVM_##Name##Suffix & 0x7f,                \
-                    COFF::IMAGE_REL_LLVM_##Name##Suffix,                       \
-                    "IMAGE_REL_LLVM_" #Name #Suffix, Min + P, Field, Expr,     \
-                    Part, K, Use, (Flags) | Counted)
-#define COFF_LLVM_COUNTED_ROW(Name, Min, Field, Expr, Part, K, Use, Flags)     \
-  COFF_LLVM_COUNTED_MEMBER(Name, , 0, Min, Field, Expr, Part, K, Use, Flags)   \
-  COFF_LLVM_COUNTED_MEMBER(Name, _P1, 1, Min, Field, Expr, Part, K, Use,       \
-                           Flags)                                              \
-  COFF_LLVM_COUNTED_MEMBER(Name, _P2, 2, Min, Field, Expr, Part, K, Use,       \
-                           Flags)                                              \
-  COFF_LLVM_COUNTED_MEMBER(Name, _P3, 3, Min, Field, Expr, Part, K, Use, Flags)
   if (Machine == COFF::IMAGE_FILE_MACHINE_AMD64) {
+#define COFF_LLVM_ROW COFF_LLVM_SINGLE
+#define COFF_LLVM_COUNTED_ROW COFF_LLVM_COUNTED
 #include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
   } else {
-#define COFF_LLVM_ROW(Name, Field, Expr, Part, K, Use, Flags)                  \
-  COFF_RELOC_ROW(COFF::IMAGE_REL_LLVM_##Name & 0x7f,                           \
-                 COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, Field,  \
-                 Expr, Part, K, Use, Flags)
+#define COFF_LLVM_ROW COFF_LLVM_SINGLE
+#define COFF_LLVM_COUNTED_ROW COFF_LLVM_COUNTED
 #include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
   }
-#undef COFF_LLVM_COUNTED_MEMBER
   return T;
 }
-#undef COFF_RELOC_ROW
-#undef COFF_PREFIXED_ROW
+#undef COFF_LLVM_SINGLE
+#undef COFF_LLVM_COUNTED_MEMBER
+#undef COFF_LLVM_COUNTED
+
+#define COFF_LLVM_FAMILY(Name, Members, Field, Expr, Part, K, Use, Flags,      \
+                         Site, Before, After)                                  \
+  COFF_ROW(COFF::getRelocFamilyIndex(COFF::IMAGE_REL_LLVM_##Name),             \
+           COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, 0, Members,   \
+           Field, Expr, Part, K, Use, Flags, Site, Before, After)
+static constexpr RelocRows<std::size(COFF::RelocFamilies)>
+makeFamilyRows(uint16_t Machine) {
+  using namespace COFF::RelocFlag;
+  RelocRows<std::size(COFF::RelocFamilies)> T;
+  if (Machine == COFF::IMAGE_FILE_MACHINE_AMD64) {
+#define COFF_LLVM_FAMILY_ROW COFF_LLVM_FAMILY
+#include "llvm/BinaryFormat/COFFRelocs/AMD64.def"
+  } else {
+#define COFF_LLVM_FAMILY_ROW COFF_LLVM_FAMILY
+#include "llvm/BinaryFormat/COFFRelocs/ARM64.def"
+  }
+  return T;
+}
+#undef COFF_LLVM_FAMILY
+#undef COFF_ROW
 
 constexpr RelocRows<64> COFF::detail::AMD64NativeRows =
     makeNativeRows(COFF::IMAGE_FILE_MACHINE_AMD64);
@@ -253,17 +284,12 @@ constexpr RelocRows<128> COFF::detail::AMD64LLVMRows =
     makeLLVMRows(COFF::IMAGE_FILE_MACHINE_AMD64);
 constexpr RelocRows<128> COFF::detail::ARM64LLVMRows =
     makeLLVMRows(COFF::IMAGE_FILE_MACHINE_ARM64);
-
-constexpr COFF::RelocRow COFF::detail::Rel32InsnRow = {
-    COFF::IMAGE_REL_LLVM_REL32_INSN,
-    COFF::RelocField::S32,
-    COFF::RelocExpr::PCEnd,
-    COFF::RelocPart::Whole,
-    0,
-    COFF::FusedUse::None,
-    0,
-    0,
-    "IMAGE_REL_LLVM_REL32_INSN"};
+constexpr RelocRows<std::size(COFF::RelocFamilies)>
+    COFF::detail::AMD64FamilyRows =
+        makeFamilyRows(COFF::IMAGE_FILE_MACHINE_AMD64);
+constexpr RelocRows<std::size(COFF::RelocFamilies)>
+    COFF::detail::ARM64FamilyRows =
+        makeFamilyRows(COFF::IMAGE_FILE_MACHINE_ARM64);
 
 void COFF::forEachRelocRow(uint16_t Machine,
                            function_ref<void(const RelocRow &)> F) {
@@ -273,13 +299,19 @@ void COFF::forEachRelocRow(uint16_t Machine,
   for (size_t I = 0; I != 64; ++I)
     if (Native[I].Name)
       F(Native[I]);
-  const RelocRow *LLVM = Machine == IMAGE_FILE_MACHINE_AMD64
-                             ? detail::AMD64LLVMRows.R
-                         : isAnyArm64(Machine) ? detail::ARM64LLVMRows.R
-                                               : nullptr;
-  for (size_t I = 0; LLVM && I != 128; ++I)
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  if (!AMD64 && !isAnyArm64(Machine))
+    return;
+  const RelocRow *LLVM =
+      AMD64 ? detail::AMD64LLVMRows.R : detail::ARM64LLVMRows.R;
+  for (size_t I = 0; I != 128; ++I)
     if (LLVM[I].Name)
       F(LLVM[I]);
+  const RelocRow *Families =
+      AMD64 ? detail::AMD64FamilyRows.R : detail::ARM64FamilyRows.R;
+  for (size_t I = 0; I != std::size(RelocFamilies); ++I)
+    if (Families[I].Name)
+      F(Families[I]);
 }
 
 bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
@@ -295,26 +327,28 @@ bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
   return !(Type >> 15) || !detail::getNativeRows(Machine);
 }
 
-bool llvm::COFF::isTlsBaseSite(
+std::optional<uint32_t> llvm::COFF::getTlsBaseIndex(
     uint16_t Machine, ArrayRef<uint8_t> B,
     function_ref<bool(uint32_t, uint16_t)> HasRelocation) {
   if (Machine == IMAGE_FILE_MACHINE_AMD64) {
     if (B.size() < 22)
-      return false;
+      return std::nullopt;
     unsigned R = (B[0] & 4) << 1 | (B[2] >> 3 & 7), D = B[9] >> 6 == 1;
     unsigned Base = (B[7] & 1) << 3 | (B[10] & 7);
     unsigned Index = (B[7] & 2) << 2 | (B[10] >> 3 & 7);
     const uint8_t *E = &B[11 + D];
-    return B.size() >= 22u + D && (B[0] & 0xfb) == 0x48 && B[1] == 0x8b &&
-           (B[2] & 0xc7) == 0x05 && (B[7] & 0xfc) == (B[0] & 0xfc) &&
-           B[8] == 0x8b && (B[9] & 0xbf) == (0x04 | (B[2] & 0x38)) &&
-           ((Base & 7) == 5) == D && (Base == R) != (Index == R) &&
-           Index != 4 && (!D || B[11] == 0) && E[0] == (0x48 | R >> 3) &&
-           E[1] == 0xc1 && E[2] == (0xc8 | (R & 7)) && E[3] == TP_ROTATE &&
-           E[4] == B[0] && E[5] == 0x33 && E[6] == B[2];
+    if (B.size() >= 22u + D && (B[0] & 0xfb) == 0x48 && B[1] == 0x8b &&
+        (B[2] & 0xc7) == 0x05 && (B[7] & 0xfc) == (B[0] & 0xfc) &&
+        B[8] == 0x8b && (B[9] & 0xbf) == (0x04 | (B[2] & 0x38)) &&
+        ((Base & 7) == 5) == D && (Base == R) != (Index == R) && Index != 4 &&
+        (!D || B[11] == 0) && E[0] == (0x48 | R >> 3) && E[1] == 0xc1 &&
+        E[2] == (0xc8 | (R & 7)) && E[3] == TP_ROTATE && E[4] == B[0] &&
+        E[5] == 0x33 && E[6] == B[2])
+      return makeTlsBaseIndex(R, Base == R ? Index : Base, D);
+    return std::nullopt;
   }
   if (B.size() < 24)
-    return false;
+    return std::nullopt;
   auto Word = [&](uint32_t At) { return support::endian::read32le(&B[At]); };
   // adrp Xd and ldr Xd, [Xd, #lo12] of one symbol, Xd not register 31.
   auto Pair = [&](uint32_t At) {
@@ -326,9 +360,11 @@ bool llvm::COFF::isTlsBaseSite(
   };
   uint32_t R = Word(0) & 31, Load = Word(8), TP = Load >> 5 & 31;
   uint32_t K = Word(12) & 31;
-  return Pair(0) && Pair(12) && K != R && TP != R && TP != 31 &&
-         Load == (0xf8606800 | R << 16 | TP << 5 | R) &&
-         Word(20) == (0xcac00000 | R << 16 | TP_ROTATE << 10 | K << 5 | R);
+  if (Pair(0) && Pair(12) && K != R && TP != R && TP != 31 &&
+      Load == (0xf8606800 | R << 16 | TP << 5 | R) &&
+      Word(20) == (0xcac00000 | R << 16 | TP_ROTATE << 10 | K << 5 | R))
+    return makeTlsBaseIndex(R, TP, K);
+  return std::nullopt;
 }
 
 llvm::StringRef llvm::COFF::getLLVMRelocName(uint16_t Machine, uint16_t Type) {

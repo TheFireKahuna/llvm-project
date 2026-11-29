@@ -80,6 +80,12 @@ bool is32BitMemOperand(const MCInst &MI, unsigned Op);
 
 /// \param Op operand # of the memory operand.
 ///
+/// \returns the bytes of memory that the instruction of \p Opcode accesses
+/// through the operand, or 0 where the operand states no size.
+unsigned getMemOperandBytes(unsigned Opcode, unsigned Op);
+
+/// \param Op operand # of the memory operand.
+///
 /// \returns true if the specified instruction has a 64-bit memory operand.
 #ifndef NDEBUG
 bool is64BitMemOperand(const MCInst &MI, unsigned Op);

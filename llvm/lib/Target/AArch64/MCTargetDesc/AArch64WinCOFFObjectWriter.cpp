@@ -221,6 +221,11 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
     return COFF::IMAGE_REL_ARM64_BRANCH19;
 
   case AArch64::fixup_aarch64_pcrel_branch26:
+    // On Windows Itanium and NT-POSIX the type of a b states that it is no
+    // bl.
+    if (Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      return COFF::IMAGE_REL_LLVM_JUMP26;
+    [[fallthrough]];
   case AArch64::fixup_aarch64_pcrel_call26:
     return COFF::IMAGE_REL_ARM64_BRANCH26;
 

@@ -42,7 +42,10 @@ public:
     CurSymbol = nullptr;
     RunWrites.clear();
     MovingSections.clear();
-    FusedSite.Offset = nullptr;
+    FusedSite.Offset = Behind.Offset = nullptr;
+    DerivedSites.clear();
+    OnlyNextReads = false;
+    MarkerCount = 0;
     Symvers.clear();
     MCObjectStreamer::reset();
   }
@@ -126,11 +129,14 @@ protected:
   DenseMap<unsigned, Held> RunWrites;
   MCSectionSubPair RunSection;
   /// The marker of a fused site, until the instruction of its site is
-  /// emitted, with how that reads its register. A jump's relocation is
-  /// recorded with its site, whose unwind frame decides its type, and Expr
-  /// is the pointer it names.
-  /// So is that of a type that names none, whose index its site gives.
-  /// Index is what COFF::SiteFactIndex states of the site, or -1. A marker of
+  /// emitted, with how that reads its register. Its relocation is recorded
+  /// with its site, which gives its type what the instruction's form and its
+  /// unwind frame state, and Expr is the pointer it names.
+  /// Index is what COFF::SiteFactIndex states of the site, or -1, and
+  /// ThreadPointer COFF::SiteFactThreadPointer's register, or -1; IndexFact
+  /// and ThreadPointerFact are where the object writer holds those facts.
+  /// IndexedRead is COFF::SiteFactIndexedRead, and Order the marker's place
+  /// among the object's. A marker of
   /// a derived value that follows another at its instruction waits in Behind
   /// for its fact, which hands it to DerivedSites.
   struct PendingMarker {
@@ -141,17 +147,44 @@ protected:
     COFF::FusedUse Use;
     const MCExpr *Expr;
     int Index;
+    int ThreadPointer = -1;
+    int IndexFact = -1, ThreadPointerFact = -1;
+    bool IndexedRead = false;
+    unsigned Order = 0;
   } FusedSite, Behind;
   /// The markers of the values a record chain derived that the next
-  /// instruction reads, each with its pointer and SiteFactIndex's code. Such
-  /// an instruction is of any form, and may carry another marker.
-  struct DerivedSite {
-    const MCExpr *Offset;
-    const MCSymbol *Pointer;
-    SMLoc Loc;
-    uint64_t Code;
+  /// instruction reads, each with its pointer and SiteFactIndex's code as
+  /// its Index. Such an instruction is of any form, and may carry another
+  /// marker.
+  SmallVector<PendingMarker, 2> DerivedSites;
+  unsigned MarkerCount = 0;
+  /// Assembly stated COFF::SiteFactOnlyNextReads of the next instruction.
+  bool OnlyNextReads = false;
+
+  /// What a target states of the instruction at a fused marker: the marker's
+  /// type, and the bits of its COFF::SiteFactIndex and
+  /// COFF::SiteFactThreadPointer values beyond what assembly states.
+  struct FusedSiteForm {
+    uint16_t Type;
+    uint64_t IndexBits = 0;
+    uint64_t ThreadPointerBits = 0;
   };
-  SmallVector<DerivedSite, 2> DerivedSites;
+  /// Returns what \p Inst, which is emitted next and reads the register of
+  /// \p Site's pointer in its operand \p RegOp, states of the site.
+  virtual FusedSiteForm getFusedSiteForm(const MCInst &Inst,
+                                         const PendingMarker &Site,
+                                         unsigned RegOp) {
+    return {Site.Type};
+  }
+  /// Returns true if \p Inst, at a fused index of a record chain's value
+  /// \p Code, is the second of the two steps that read such a value: of the
+  /// place word's address the test of the form and not the load of the
+  /// place, of the place the load of the wide word and not the forming of
+  /// the base, and of the wide word or the key the decoding and not the
+  /// rotation.
+  virtual bool isSecondChainStep(const MCInst &Inst, unsigned Code) const {
+    return false;
+  }
 
   /// The instructions still to come of the site at a marker of code that the
   /// linker may resize, and the instructions of a thread-local base's site.

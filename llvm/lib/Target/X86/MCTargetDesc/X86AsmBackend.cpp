@@ -649,22 +649,9 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"reloc_riprel_4byte_imm2", 0, 32, 0},
       {"reloc_riprel_4byte_imm4", 0, 32, 0},
       {"reloc_riprel_4byte_call", 0, 32, 0},
-      {"reloc_riprel_4byte_jump", 0, 32, 0},
-      {"reloc_riprel_4byte_jump_p1", 0, 32, 0},
-      {"reloc_riprel_4byte_jump_p2", 0, 32, 0},
-      {"reloc_riprel_4byte_jump_p3", 0, 32, 0},
-      {"reloc_riprel_4byte_tail", 0, 32, 0},
-      {"reloc_riprel_4byte_tail_p1", 0, 32, 0},
-      {"reloc_riprel_4byte_tail_p2", 0, 32, 0},
-      {"reloc_riprel_4byte_tail_p3", 0, 32, 0},
-      {"reloc_riprel_4byte_lea", 0, 32, 0},
-      {"reloc_riprel_4byte_lea_rex2", 0, 32, 0},
       {"reloc_riprel_4byte_narrow", 0, 32, 0},
       {"reloc_riprel_4byte_test", 0, 32, 0},
-      {"reloc_jump_4byte_pcrel", 0, 32, 0},
-      {"reloc_jump_1byte_pcrel", 0, 8, 0},
       {"reloc_tail_4byte_pcrel", 0, 32, 0},
-      {"reloc_riprel_4byte_insn", 0, 32, 0},
       // clang-format on
   };
 
@@ -675,8 +662,10 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 
   if (Kind < FirstTargetFixupKind)
     return MCAsmBackend::getFixupKindInfo(Kind);
-  if (X86::isRipRelInsn(Kind))
-    Kind = X86::reloc_riprel_4byte_insn;
+  // A kind that states its instruction's form has a field of 32 bits, but a
+  // jump that the assembler left at 8.
+  if (X86::isSiteFixupKind(Kind))
+    return {"reloc_site", 0, uint8_t(X86::isJump1Byte(Kind) ? 8 : 32), 0};
 
   assert(unsigned(Kind - FirstTargetFixupKind) < X86::NumTargetFixupKinds &&
          "Invalid kind!");
@@ -685,8 +674,8 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 }
 
 static unsigned getFixupKindSize(unsigned Kind) {
-  if (X86::isRipRelInsn(Kind) || X86::isRipRelJump(Kind))
-    return 4;
+  if (X86::isSiteFixupKind(Kind))
+    return X86::isJump1Byte(Kind) ? 1 : 4;
   switch (Kind) {
   default:
     llvm_unreachable("invalid fixup kind!");
@@ -695,7 +684,6 @@ static unsigned getFixupKindSize(unsigned Kind) {
     return 0;
   case FK_SecRel_1:
   case FK_Data_1:
-  case X86::reloc_jump_1byte_pcrel:
     return 1;
   case FK_SecRel_2:
   case FK_Data_2:
@@ -705,11 +693,8 @@ static unsigned getFixupKindSize(unsigned Kind) {
   case X86::reloc_riprel_4byte_imm2:
   case X86::reloc_riprel_4byte_imm4:
   case X86::reloc_riprel_4byte_call:
-  case X86::reloc_riprel_4byte_lea:
-  case X86::reloc_riprel_4byte_lea_rex2:
   case X86::reloc_riprel_4byte_narrow:
   case X86::reloc_riprel_4byte_test:
-  case X86::reloc_jump_4byte_pcrel:
   case X86::reloc_tail_4byte_pcrel:
   case X86::reloc_riprel_4byte_relax:
   case X86::reloc_riprel_4byte_relax_rex:
@@ -740,22 +725,29 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
   if (Fixup.isPCRel()) {
     // The variable part of a relaxable fragment holds a jump whose width the
     // assembler chooses. On Windows Itanium and NT-POSIX its relocation states
-    // that width, which the linker may change.
+    // that width, which the linker may change, and whether it is a jmp or a
+    // jcc and of which condition.
     if (F.getKind() == MCFragment::FT_Relaxable &&
         Fixup.getOffset() >= F.getFixedSize() && STI.hasFeature(X86::Is64Bit) &&
         STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
-        (Fixup.getKind() == FK_Data_1 ||
-         Fixup.getKind() == X86::reloc_branch_4byte_pcrel))
+        (Fixup.getKind() == FK_Data_1 || X86::isBranchOp(Fixup.getKind()))) {
+      MCInst Jump = F.getInst();
+      unsigned Op = Jump.getOpcode() == X86::JCC_1 ||
+                            Jump.getOpcode() == X86::JCC_4
+                        ? COFF::BranchOpJcc + Jump.getOperand(1).getImm()
+                        : unsigned(COFF::BranchOpJmp);
       Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
-                              Fixup.getKind() == FK_Data_1
-                                  ? X86::reloc_jump_1byte_pcrel
-                                  : X86::reloc_jump_4byte_pcrel,
+                              (Fixup.getKind() == FK_Data_1
+                                   ? X86::reloc_jump_1byte_pcrel
+                                   : X86::reloc_jump_4byte_pcrel) +
+                                  Op,
                               true);
-    switch (Fixup.getKind()) {
-    case FK_Data_1:
-    case X86::reloc_jump_1byte_pcrel:
+    }
+    if (Fixup.getKind() == FK_Data_1 || X86::isJump1Byte(Fixup.getKind())) {
       Target.setConstant(Target.getConstant() - 1);
-      break;
+      return {};
+    }
+    switch (Fixup.getKind()) {
     case FK_Data_2:
       Target.setConstant(Target.getConstant() - 2);
       break;
@@ -789,7 +781,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   if (int64_t States = Target.getConstant() + 4;
       IsResolved && States &&
       (Fixup.getKind() == X86::reloc_riprel_4byte_movq_load ||
-       Fixup.getKind() == X86::reloc_riprel_4byte_movq_load_rex2))
+       Fixup.getKind() == X86::reloc_riprel_4byte_movq_load_rex2 ||
+       X86::isRipRelLoad(Fixup.getKind())))
     return applyFixup(F, Fixup,
                       MCValue::get(Target.getAddSym(), Target.getSubSym(), -4),
                       Data, Value - States, IsResolved);
@@ -809,8 +802,12 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                     .statesSpans(*F.getParent());
   bool IsJump = States && F.isLinkerRelaxable() &&
                 F.getKind() == MCFragment::FT_Relaxable &&
-                (Fixup.getKind() == X86::reloc_jump_4byte_pcrel ||
+                (X86::isJump4Byte(Fixup.getKind()) ||
                  Fixup.getKind() == X86::reloc_tail_4byte_pcrel);
+  // The je or jne that reads a fused test keeps its relocation, by which the
+  // linker finds it and from which it has its width and condition.
+  bool IsTestJump = F.getKind() == MCFragment::FT_Relaxable &&
+                    (F.getInst().getFlags() & X86::IP_TEST_JUMP);
   auto StatesSpan = [&] {
     auto &W = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
     unsigned Size = getFixupKindSize(Fixup.getKind());
@@ -820,12 +817,20 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                      : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
                      : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
                      : X86::isRipRelInsn(Fixup.getKind())
-                         ? (Fixup.getKind() - X86::reloc_riprel_4byte_insn) & 15
+                         ? COFF::getRel32Insn(COFF::IMAGE_REL_LLVM_REL32_INSN +
+                                              Fixup.getKind() -
+                                              X86::reloc_riprel_4byte_insn)
+                               .After
                          : 0;
+    // A jump whose width is the linker's states whether it is a jmp or a
+    // jcc and of which condition; one through a pointer is a jmp.
     W.addSpan(F, Fixup, *F.getParent(),
               IsJump      ? COFF::SpanJump32
               : Size == 1 ? COFF::SpanRel8
-                          : COFF::SpanRel32 + After);
+                          : COFF::SpanRel32 + After,
+              IsJump && X86::isJump4Byte(Fixup.getKind())
+                  ? Fixup.getKind() - X86::reloc_jump_4byte_pcrel
+                  : 0);
     return true;
   };
   // A jump to another section whose width is the linker's keeps its
@@ -837,11 +842,12 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     StatesSpan();
   }
   if (IsResolved && Fixup.isPCRel() &&
-      (IsJump || !isPCRelFixupResolved(Target.getAddSym(), F)) &&
+      (IsJump || IsTestJump || !isPCRelFixupResolved(Target.getAddSym(), F)) &&
       !StatesSpan()) {
-    switch (Fixup.getKind()) {
-    case X86::reloc_jump_1byte_pcrel:
-    case X86::reloc_jump_4byte_pcrel:
+    unsigned Kind = Fixup.getKind();
+    if (X86::isJump1Byte(Kind) || X86::isJump4Byte(Kind))
+      Kind = X86::reloc_tail_4byte_pcrel;
+    switch (Kind) {
     case X86::reloc_tail_4byte_pcrel:
     case FK_Data_2:
       IsResolved = false;
