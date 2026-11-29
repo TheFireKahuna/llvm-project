@@ -442,74 +442,28 @@ ChainSite lld::coff::getChainSite(const SectionChunk &sc, size_t i) {
     return ChainSite::None;
   if (prev >= 0)
     return ChainSite::Second;
-  // The value says what the instruction does with it, and on x86-64, which
-  // tests the form in memory and loads the wide word through the place, the
-  // instruction's shape; a step after the wide word rotates it or decodes it
-  // with the key, which its bytes tell, as chains that share the key's load
-  // mark it at the first decode alone.
+  // The value says what the instruction does with it, and its opcode, after
+  // REX.W, the rest: x86-64 tests the form in memory, cmp rather than the
+  // place's mov, and loads the wide word through the place rather than lea
+  // the base; a step after the wide word rotates it, ror or rorx, or decodes
+  // it with the key, xor or ARM64's eor, as chains that share the key's load
+  // mark it at the first decode alone. The assembler checked the chain.
   ChainSite s = code == 0   ? ChainSite::Place
                 : code == 1 ? ChainSite::Base
                 : next >= 0 ? ChainSite::Select
                 : code == 2 ? ChainSite::Wide
                 : code == 5 ? ChainSite::Form
                             : ChainSite::Rotate;
-  ArrayRef<uint8_t> b = sc.getContents().drop_front(o);
-  uint64_t w = 0;
-  for (size_t k = std::min<size_t>(b.size(), 8); k--;)
-    w = w << 8 | b[k];
-  FusedInsn f{};
-  X86Decoder *dec = X86Decoder::get();
+  ArrayRef<uint8_t> c = sc.getContents();
+  uint8_t op = o + 1 < c.size() ? c[o + 1] : 0;
   bool x64 = isX64(sc);
-  if (x64 && (!dec ||
-              !dec->decodeFused(b, f, nullptr, nullptr,
-                                !(*sc.file->getSiteFact(&sc, i, SiteFactIndex) &
-                                  SiteFactViaFirst))))
-    f.use = FusedUse::None;
-  if (x64 && s == ChainSite::Place && f.loads != 8)
-    s = ChainSite::Form;
-  if (x64 && s == ChainSite::Base && (w & 0xfff8) != 0x8d48)
-    s = ChainSite::Wide;
-  // The bytes of each site, under a mask: on ARM64 ldp place, form, [p];
-  // cmp form, #0; add t, tp, place; ldr w, [t]; eor k, k, w, ror #17; csel.
-  // On x86-64 REX.W mov place, [p]; cmp qword [p + 8], 0; lea t, [tp +
-  // place]; the wide word's mov or rorx from there; ror w, 17 or rorx of a
-  // register; xor w, [k], or xor w, k where the chains share the key's
-  // load; cmovcc.
-  static constexpr struct {
-    ChainSite s;
-    bool x64;
-    uint64_t mask, bits;
-  } forms[] = {{ChainSite::Place, 0, 0xffff8000, 0xa9400000},
-               {ChainSite::Form, 0, 0xfffffc1f, 0xf100001f},
-               {ChainSite::Base, 0, 0xffe0fc00, 0x8b000000},
-               {ChainSite::Wide, 0, 0xfffffc00, 0xf9400000},
-               {ChainSite::Decode, 0, 0xffe0fc00, 0xcac00000 | TP_ROTATE << 10},
-               {ChainSite::Select, 0, 0xffe00c00, 0x9a800000},
-               {ChainSite::Place, 1, 0xfff8, 0x8b48},
-               {ChainSite::Form, 1, 0x38fff8, 0x388348},
-               {ChainSite::Base, 1, 0xfff8, 0x8d48},
-               {ChainSite::Wide, 1, 0xfff8, 0x8b48},
-               {ChainSite::Wide, 1, 0xffff1fff, 0xf0fb03c4},
-               {ChainSite::Rotate, 1, 0xfff8fff8, 0xc8c148 | TP_ROTATE << 24},
-               {ChainSite::Rotate, 1, 0xffc0ffff1fff,
-                0xc0f0fb03c4 | uint64_t(TP_ROTATE) << 40},
-               {ChainSite::Decode, 1, 0xfff8, 0x3348},
-               {ChainSite::Decode, 1, 0xc0fff8, 0xc03148},
-               {ChainSite::Select, 1, 0xc0f0fff8, 0xc0400f48}};
-  // An x86-64 index, and a read of the place's word or the form's, reads
-  // its register alone at the displacement the site has.
-  bool fits =
-      !x64 || s > ChainSite::Wide ||
-      (f.use == (s <= ChainSite::Form ? FusedUse::Access : FusedUse::Index) &&
-       f.disp == (s == ChainSite::Form ? TP_FORM_AT : 0) &&
-       b[f.size - 1] == (s == ChainSite::Form               ? 0
-                         : s == ChainSite::Wide && !f.loads ? TP_ROTATE
-                                                            : b[f.size - 1]));
-  const auto *r = llvm::find_if(forms, [&](const auto &r) {
-    return (r.s == s || (s == ChainSite::Rotate && r.s == ChainSite::Decode)) &&
-           r.x64 == x64 && (w & r.mask) == r.bits;
-  });
-  return fits && r != std::end(forms) ? r->s : ChainSite::None;
+  if (x64 && s == ChainSite::Place && op != 0x8b)
+    return ChainSite::Form;
+  if (x64 && s == ChainSite::Base && op != 0x8d)
+    return ChainSite::Wide;
+  if (s == ChainSite::Rotate && (!x64 || op == 0x33 || op == 0x31))
+    return ChainSite::Decode;
+  return s;
 }
 
 // The wide forms keep the wide arm, which the fact names where its code is
