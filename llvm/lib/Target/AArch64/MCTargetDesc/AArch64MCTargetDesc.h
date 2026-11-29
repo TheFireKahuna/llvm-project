@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_TARGET_AARCH64_MCTARGETDESC_AARCH64MCTARGETDESC_H
 #define LLVM_LIB_TARGET_AARCH64_MCTARGETDESC_AARCH64MCTARGETDESC_H
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/DataTypes.h"
@@ -103,110 +104,64 @@ enum : unsigned { TailBranchFlag = 1 };
 
 namespace llvm {
 namespace AArch64_MC {
-/// How \p I, an MCInst or a MachineInstr, reads a register that holds a
-/// pointer, in a form that an object for Windows Itanium or NT-POSIX states as
-/// a fused site, with the operand that reads it in \p RegOp. That no other
-/// operand of \p I reads the register is the caller's to check.
+/// How \p I, an MCInst or a MachineInstr, reads a register holding a pointer
+/// in a form an object for Windows Itanium or NT-POSIX states as a fused
+/// site, with the operand that reads it in \p RegOp. That no other operand
+/// reads the register is the caller's to check.
 template <class InstT>
 COFF::FusedUse getFusedUse(const InstT &I, unsigned &RegOp) {
-  RegOp = 0;
-  switch (I.getOpcode()) {
-  case AArch64::ORRXrs:
-    RegOp = 2;
-    return I.getOperand(1).getReg() == AArch64::XZR && !I.getOperand(3).getImm()
-               ? COFF::FusedUse::Copy
-               : COFF::FusedUse::None;
-  // A load or a store at the register plus an offset that is a number.
-  case AArch64::LDRBBui:
-  case AArch64::LDRHHui:
-  case AArch64::LDRWui:
-  case AArch64::LDRXui:
-  case AArch64::LDRSBWui:
-  case AArch64::LDRSBXui:
-  case AArch64::LDRSHWui:
-  case AArch64::LDRSHXui:
-  case AArch64::LDRSWui:
-  case AArch64::LDRBui:
-  case AArch64::LDRHui:
-  case AArch64::LDRSui:
-  case AArch64::LDRDui:
-  case AArch64::LDRQui:
-  case AArch64::STRBBui:
-  case AArch64::STRHHui:
-  case AArch64::STRWui:
-  case AArch64::STRXui:
-  case AArch64::STRBui:
-  case AArch64::STRHui:
-  case AArch64::STRSui:
-  case AArch64::STRDui:
-  case AArch64::STRQui:
-    RegOp = 1;
-    return I.getOperand(2).isImm() ? COFF::FusedUse::Access
-                                   : COFF::FusedUse::None;
-  case AArch64::LDPWi:
-  case AArch64::LDPXi:
-  case AArch64::LDPSWi:
-  case AArch64::LDPSi:
-  case AArch64::LDPDi:
-  case AArch64::LDPQi:
-  case AArch64::STPWi:
-  case AArch64::STPXi:
-  case AArch64::STPSi:
-  case AArch64::STPDi:
-  case AArch64::STPQi:
-    RegOp = 2;
-    return I.getOperand(3).isImm() ? COFF::FusedUse::Access
-                                   : COFF::FusedUse::None;
-  case AArch64::ADDXri:
-    RegOp = 1;
-    return I.getOperand(2).isImm() && !I.getOperand(3).getImm()
-               ? COFF::FusedUse::Add
-               : COFF::FusedUse::None;
-  // The sum of two registers, and a load or a store at it, neither shifted.
-  case AArch64::ADDXrr:
-    RegOp = 1;
-    return COFF::FusedUse::Index;
-  case AArch64::ADDXrs:
-    RegOp = 1;
-    return !I.getOperand(3).getImm() ? COFF::FusedUse::Index
-                                     : COFF::FusedUse::None;
-  case AArch64::LDRBBroX:
-  case AArch64::LDRHHroX:
-  case AArch64::LDRWroX:
-  case AArch64::LDRXroX:
-  case AArch64::LDRSBWroX:
-  case AArch64::LDRSBXroX:
-  case AArch64::LDRSHWroX:
-  case AArch64::LDRSHXroX:
-  case AArch64::LDRSWroX:
-  case AArch64::LDRBroX:
-  case AArch64::LDRHroX:
-  case AArch64::LDRSroX:
-  case AArch64::LDRDroX:
-  case AArch64::LDRQroX:
-  case AArch64::STRBBroX:
-  case AArch64::STRHHroX:
-  case AArch64::STRWroX:
-  case AArch64::STRXroX:
-  case AArch64::STRBroX:
-  case AArch64::STRHroX:
-  case AArch64::STRSroX:
-  case AArch64::STRDroX:
-  case AArch64::STRQroX:
-    RegOp = 1;
+  using namespace AArch64;
+  // Loads and stores at the register plus a number, or plus an unextended,
+  // unshifted register.
+  static constexpr unsigned Imm[] = {
+      LDRBBui, LDRHHui, LDRWui, LDRXui, LDRSBWui, LDRSBXui, LDRSHWui, LDRSHXui,
+      LDRSWui, LDRBui,  LDRHui, LDRSui, LDRDui,   LDRQui,   STRBBui,  STRHHui,
+      STRWui,  STRXui,  STRBui, STRHui, STRSui,   STRDui,   STRQui};
+  static constexpr unsigned Pair[] = {LDPWi, LDPXi, LDPSWi, LDPSi, LDPDi, LDPQi,
+                                      STPWi, STPXi, STPSi,  STPDi, STPQi};
+  static constexpr unsigned Reg[] = {
+      LDRBBroX,  LDRHHroX,  LDRWroX,  LDRXroX,  LDRSBWroX, LDRSBXroX,
+      LDRSHWroX, LDRSHXroX, LDRSWroX, LDRBroX,  LDRHroX,   LDRSroX,
+      LDRDroX,   LDRQroX,   STRBBroX, STRHHroX, STRWroX,   STRXroX,
+      STRBroX,   STRHroX,   STRSroX,  STRDroX,  STRQroX};
+  unsigned Opcode = I.getOpcode();
+  RegOp = is_contained(Pair, Opcode) ? 2 : 1;
+  if (is_contained(Imm, Opcode) || is_contained(Pair, Opcode))
+    return I.getOperand(RegOp + 1).isImm() ? COFF::FusedUse::Access
+                                           : COFF::FusedUse::None;
+  if (is_contained(Reg, Opcode))
     return !I.getOperand(3).getImm() && !I.getOperand(4).getImm()
                ? COFF::FusedUse::Index
                : COFF::FusedUse::None;
-  case AArch64::CBZX:
-  case AArch64::CBNZX:
+  switch (Opcode) {
+  case ORRXrs:
+    RegOp = 2;
+    return I.getOperand(1).getReg() == XZR && !I.getOperand(3).getImm()
+               ? COFF::FusedUse::Copy
+               : COFF::FusedUse::None;
+  case ADDXri:
+    return I.getOperand(2).isImm() && !I.getOperand(3).getImm()
+               ? COFF::FusedUse::Add
+               : COFF::FusedUse::None;
+  // The sum of two registers, unshifted.
+  case ADDXrr:
+    return COFF::FusedUse::Index;
+  case ADDXrs:
+    return !I.getOperand(3).getImm() ? COFF::FusedUse::Index
+                                     : COFF::FusedUse::None;
+  }
+  RegOp = 0;
+  switch (Opcode) {
+  case CBZX:
+  case CBNZX:
     return COFF::FusedUse::Test;
-  case AArch64::BLR:
+  case BLR:
     return COFF::FusedUse::Call;
-  case AArch64::BR:
-  case AArch64::TCRETURNri:
-  case AArch64::TCRETURNrix16x17:
-  case AArch64::TCRETURNrix17:
-  case AArch64::TCRETURNrinotx16:
+  case BR:
+  case TCRETURNri:
+  case TCRETURNrix16x17:
+  case TCRETURNrix17:
+  case TCRETURNrinotx16:
     return COFF::FusedUse::Jump;
   default:
     return COFF::FusedUse::None;

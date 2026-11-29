@@ -594,12 +594,12 @@ public:
   /// Emits a link fact about \p Symbol: a COFF::LinkFactTag and its operands,
   /// each of which is a symbol or absolute.
   virtual void emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
-                                ArrayRef<const MCExpr *> Operands);
+                                ArrayRef<const MCExpr *> Operands) {}
 
   /// States a COFF::SiteFact, with its value, of the fused site whose marker
   /// was emitted last and whose instruction is still to come, or else of the
   /// relocation that is emitted next.
-  virtual void emitCOFFSiteFact(uint64_t Fact, uint64_t Value);
+  virtual void emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {}
 
   /// States a dispatch through a jump table: the branch, the table of
   /// \p Count entries of the codeview::JumpTableEntrySize \p Type, the label
@@ -608,7 +608,7 @@ public:
   virtual void emitCOFFSwitchTable(const MCSymbol *Branch,
                                    const MCSymbol *Table, const MCSymbol *Base,
                                    uint64_t Count, uint64_t Type,
-                                   const MCSymbol *Load, uint64_t Flags);
+                                   const MCSymbol *Load, uint64_t Flags) {}
 
   /// Emits the symbol table index of a Symbol into the current section.
   virtual void emitCOFFSymbolIndex(MCSymbol const *Symbol);

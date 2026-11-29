@@ -281,8 +281,8 @@ COFFSymbol *WinCOFFWriter::getOrCreateSecRelSymbol(const MCSymbol &Sym,
 
   COFFSection *Section = SectionMap[TargetSection];
   std::string Name;
-  // A section the linker resizes may need a label for every value that depends
-  // on its layout, so each takes a short name and no string table entry.
+  // A resizable section may need a label for every value that depends on its
+  // layout, so each takes a short name, with no string table entry.
   if (TargetSection->isLinkerRelaxable())
     Name = ("$L" + Twine::utohexstr(++SecRelSymbolCount)).str();
   else if (Sym.isTemporary() && !Sym.getName().empty() &&
@@ -1015,12 +1015,10 @@ void WinCOFFWriter::executePostLayoutBinding() {
 
 void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
                                      MCValue Target, uint64_t &FixedValue) {
-  // A fixup may state its relocation type, as .reloc does. A type that names
-  // no symbol holds a number in its index.
+  // A fixup may state its relocation type, as .reloc does, a family's member
+  // in its constant. A type that names no symbol holds a number in its index.
   bool IsLiteral = mc::isRelocRelocation(Fixup.getKind());
   uint16_t Literal = getCOFFRelocType(Fixup.getKind());
-  // A marker of a family states which of the family's numbers it is where a
-  // field would hold an addend.
   if (IsLiteral && COFF::getRelocFamilyIndex(Literal) >= 0)
     Literal += Target.getConstant();
   if (IsLiteral && COFF::relocationNamesNoSymbol(Header.Machine, Literal)) {
@@ -1077,10 +1075,10 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       return;
     }
 
-    // REL32 below writes A - B only when B lies in the field's section and
-    // the linker resizes nothing between B and the field. Otherwise, in a
-    // section the linker resizes that also holds A, and where the fixup
-    // states its type, A - B is a span.
+    // REL32 below writes A - B only where B is in the field's section with
+    // nothing the linker resizes between them, and A is not in it where the
+    // linker resizes it; otherwise, and where the fixup states its type, A - B
+    // is a span.
     if (IsLiteral || &B->getSection() != MCSec ||
         (MCSec->isLinkerRelaxable() && A.isInSection() &&
          &A.getSection() == MCSec) ||
@@ -1164,26 +1162,23 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     }
     Reloc.Symb = getOrCreateSecRelSymbol(A, SecRelSymbolOffset);
     FixedValue = 0;
-  } else if (!ByOffset && A.isInSection() &&
-             A.getSection().isLinkerRelaxable() &&
-             (UseSectionSymbol || IsLiteral ||
-              (Fixup.isPCRel() &&
-               OWriter.isSymbolRefDifferenceFullyResolvedImpl(A, F, false,
-                                                              true)))) {
-    // The linker moves a label with the code it resizes; an offset from the
-    // section's start would not follow. A stated type marks a place for a
-    // point of this object, and a PC-relative field that the assembler
-    // resolved names one, which is a label whatever the symbol resolves to.
-    Reloc.Symb = getOrCreateSecRelSymbol(A, Asm->getSymbolOffset(A));
-  } else if (UseSectionSymbol && COFF::isAnyArm64(Header.Machine) &&
-             is_contained<uint16_t>({COFF::IMAGE_REL_ARM64_BRANCH26,
-                                     COFF::IMAGE_REL_LLVM_JUMP26,
-                                     COFF::IMAGE_REL_LLVM_BRANCH_TAIL,
-                                     COFF::IMAGE_REL_ARM64_BRANCH19,
-                                     COFF::IMAGE_REL_ARM64_BRANCH14},
-                                    Reloc.Data.Type)) {
-    // The field of an ARM64 branch holds no offset from a symbol, so a target
-    // in another section, a part of the branch's function there, is a label.
+  } else if ((!ByOffset && A.isInSection() &&
+              A.getSection().isLinkerRelaxable() &&
+              (UseSectionSymbol || IsLiteral ||
+               (Fixup.isPCRel() &&
+                OWriter.isSymbolRefDifferenceFullyResolvedImpl(A, F, false,
+                                                               true)))) ||
+             (UseSectionSymbol && COFF::isAnyArm64(Header.Machine) &&
+              is_contained<uint16_t>({COFF::IMAGE_REL_ARM64_BRANCH26,
+                                      COFF::IMAGE_REL_LLVM_JUMP26,
+                                      COFF::IMAGE_REL_LLVM_BRANCH_TAIL,
+                                      COFF::IMAGE_REL_ARM64_BRANCH19,
+                                      COFF::IMAGE_REL_ARM64_BRANCH14},
+                                     Reloc.Data.Type))) {
+    // A label: the linker moves it with the code it resizes, where an offset
+    // from the section's start would not follow, and an ARM64 branch's field
+    // holds no offset. A stated type and a PC-relative field that the
+    // assembler resolved name a point of this object.
     Reloc.Symb = getOrCreateSecRelSymbol(A, Asm->getSymbolOffset(A));
   } else if (UseSectionSymbol) {
     MCSection *TargetSection = &A.getSection();
@@ -1272,28 +1267,17 @@ void WinCOFFWriter::recordSpan(const MCFragment &F, const MCFixup &Fixup,
                .getTargetTriple()
                .isWindowsItaniumOrNTPOSIXEnvironment()) {
     // The operand of a DWARF advance is unsigned; a data difference is signed.
+    // SSPAN8 to SSPAN64 and USPAN8 and USPAN16 are numbered by width.
+    unsigned Kind = Fixup.getKind();
     bool IsAdvance = F.getKind() == MCFragment::FT_Dwarf ||
                      F.getKind() == MCFragment::FT_DwarfFrame;
-    switch (Fixup.getKind()) {
-    case FK_Data_1:
-      Type =
-          IsAdvance ? COFF::IMAGE_REL_LLVM_USPAN8 : COFF::IMAGE_REL_LLVM_SSPAN8;
-      break;
-    case FK_Data_2:
-      Type = IsAdvance ? COFF::IMAGE_REL_LLVM_USPAN16
-                       : COFF::IMAGE_REL_LLVM_SSPAN16;
-      break;
-    case FK_Data_4:
-      Type = COFF::IMAGE_REL_LLVM_SSPAN32;
-      break;
-    case FK_Data_8:
-      Type = COFF::IMAGE_REL_LLVM_SSPAN64;
-      break;
-    case FK_Data_leb128:
+    if (Kind == FK_Data_leb128)
       Type = F.isLEBSigned() ? COFF::IMAGE_REL_LLVM_SSPAN_SLEB
                              : COFF::IMAGE_REL_LLVM_SSPAN_ULEB;
-      break;
-    }
+    else if (Kind >= FK_Data_1 && Kind <= FK_Data_8)
+      Type = (IsAdvance && Kind <= FK_Data_2 ? COFF::IMAGE_REL_LLVM_USPAN8
+                                             : COFF::IMAGE_REL_LLVM_SSPAN8) +
+             (Kind - FK_Data_1);
   }
   if (Type == COFF::IMAGE_REL_AMD64_ABSOLUTE || Fixup.isPCRel())
     return getContext().reportError(
@@ -1361,6 +1345,16 @@ void WinCOFFWriter::recordSpan(const MCFragment &F, const MCFixup &Fixup,
   Sec->Relocations.push_back(Pair);
   // The linker overwrites the field; it holds A - B where that is known.
   FixedValue = &A.getSection() == &B.getSection() ? OffsetOfA - OffsetOfB : 0;
+}
+
+// Writes a group of link records, its kind, the size of its payload and the
+// payload, and empties the payload for the next group.
+static void writeLinkRecordGroup(raw_ostream &OS, uint64_t Kind,
+                                 SmallString<0> &Payload) {
+  encodeULEB128(Kind, OS);
+  encodeULEB128(Payload.size(), OS);
+  OS << Payload;
+  Payload.clear();
 }
 
 static std::time_t getTime() {
@@ -1488,19 +1482,17 @@ uint64_t WinCOFFWriter::writeObject() {
     Sec->curFragList()->Tail->setVarContents(OS.str());
   }
 
-  // Create the contents of the .gfids$y and .giats$y sections: the index of
-  // each function, and of each import pointer, whose address a relocation of
-  // the object takes. An undefined symbol without a type may be a function,
-  // which the linker knows from its definition.
   if (Mode != DwoOnly &&
       getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
+    // .gfids$y and .giats$y list each function, and each import pointer,
+    // whose address a relocation takes. An undefined symbol without a type
+    // may be a function, which the linker knows from its definition.
     std::set<uint32_t> Taken[2];
     for (const std::unique_ptr<COFFSection> &Section : Sections) {
       if (!COFF::isGuardCFAddressTakingSection(Section->Name))
         continue;
-      // On ARM64 the load of an import pointer follows an adrp of its page,
-      // which takes no address where the section's loads of the pointer are
-      // fused reads.
+      // An ARM64 adrp of an import pointer's page takes no address where the
+      // section's loads of the pointer are fused reads.
       SmallPtrSet<const COFFSymbol *, 8> FusedRead;
       for (const COFFRelocation &R : Section->Relocations)
         if (COFF::getRelocFamily(R.Data.Type) ==
@@ -1532,28 +1524,16 @@ uint64_t WinCOFFWriter::writeObject() {
         support::endian::write(OS, Index, W.Endian);
       Tables[I]->curFragList()->Tail->setVarContents(OS.str());
     }
-  }
 
-  // Create the contents of the .llvm_link_records section. A group is its
-  // kind, the size of its payload and the payload.
-  if (Mode != DwoOnly &&
-      getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
-    SmallString<0> Content;
-    raw_svector_ostream OS(Content);
+    // .llvm_link_records: the magic, version and flags, then groups.
+    SmallString<0> Content, Payload;
+    raw_svector_ostream OS(Content), PayloadOS(Payload);
     OS.write(COFF::LinkRecordsMagic, sizeof(COFF::LinkRecordsMagic));
     encodeULEB128(COFF::LinkRecordsVersion, OS);
     encodeULEB128(OWriter.LinkRecordsFlags, OS);
-    auto Group = [&](uint64_t Kind, StringRef Payload) {
-      encodeULEB128(Kind, OS);
-      encodeULEB128(Payload.size(), OS);
-      OS << Payload;
-    };
 
-    // A fact names a symbol by its index in the symbol table, and a temporary
-    // symbol by its section's, as .llvm_addrsig does. An operand that is not
-    // a symbol is a number.
-    SmallString<0> Facts;
-    raw_svector_ostream FactsOS(Facts);
+    // A fact names a temporary symbol by its section's index, as
+    // .llvm_addrsig does.
     auto Index = [&](const MCSymbol &S) {
       return S.isTemporary() ? SectionMap[&S.getSection()]->Symbol->getIndex()
                              : S.getIndex();
@@ -1570,34 +1550,24 @@ uint64_t WinCOFFWriter::writeObject() {
               "operand of a link fact is neither a symbol nor absolute");
         Operands.push_back(Value);
       }
-      COFF::encodeLinkFact(FactsOS, Index(*Fact.Symbol), Fact.Tag, Operands);
+      COFF::encodeLinkFact(PayloadOS, Index(*Fact.Symbol), Fact.Tag, Operands);
     }
-    Group(COFF::LinkRecordSymbols, Facts);
+    writeLinkRecordGroup(OS, COFF::LinkRecordSymbols, Payload);
 
-    // The Sections group counts and lists, by its symbol's index, each section
-    // the linker may resize.
+    // Sections: the resizable sections, the dispatches through jump tables,
+    // and the sections with loops that a cache line keeps, each counted.
     SmallVector<uint32_t, 0> Resizable;
-    for (const std::unique_ptr<COFFSection> &Section : Sections)
-      if (Section->MCSection->isLinkerRelaxable())
-        Resizable.push_back(Section->Symbol->getIndex());
-    // The dispatches through jump tables follow, counted: for each the
-    // labels of its branch, table and base, the count and the type of the
-    // entries, the label of the load and the flags. Then, counted, each
-    // section with loops that a cache line is to keep: the places within a
-    // line that it is barred from plus sixteen times a count, and that many
-    // loops, each its size less one plus thirty-two times the distance of
-    // its offset from the last one's.
     using LinePlace = WinCOFFObjectWriter::LinePlace;
     SmallVector<std::pair<uint32_t, const LinePlace *>, 0> Placed;
     for (const std::unique_ptr<COFFSection> &Section : Sections) {
+      if (Section->MCSection->isLinkerRelaxable())
+        Resizable.push_back(Section->Symbol->getIndex());
       auto It = OWriter.LinePlaces.find(Section->MCSection);
       if (It != OWriter.LinePlaces.end() &&
           (It->second.Places || !It->second.Loops.empty()))
         Placed.push_back({Section->Symbol->getIndex(), &It->second});
     }
     if (!Resizable.empty() || !SwitchLabels.empty() || !Placed.empty()) {
-      SmallString<0> Payload;
-      raw_svector_ostream PayloadOS(Payload);
       encodeULEB128(Resizable.size(), PayloadOS);
       for (uint32_t Index : Resizable)
         encodeULEB128(Index, PayloadOS);
@@ -1623,12 +1593,11 @@ uint64_t WinCOFFWriter::writeObject() {
           Last = Offset;
         }
       }
-      Group(COFF::LinkRecordSections, Payload);
+      writeLinkRecordGroup(OS, COFF::LinkRecordSections, Payload);
     }
-    // The Spans group: each list is the symbols of its two sections, a count
-    // and the spans, by their fields' offsets.
-    SmallString<0> Payload;
-    raw_svector_ostream PayloadOS(Payload);
+
+    // Spans: each list by the symbols of its two sections, counted, its
+    // spans in the order of their fields.
     for (auto &[Key, List] : OWriter.Spans) {
       if (!Key.second->isLinkerRelaxable())
         continue;
@@ -1649,10 +1618,15 @@ uint64_t WinCOFFWriter::writeObject() {
       }
     }
     if (!Payload.empty())
-      Group(COFF::LinkRecordSpans, Payload);
-    // The SiteFacts group states each fact of the relocation that it is
-    // of, by the relocation's index in its section's table, which is in the
-    // order of the offsets where a site has facts.
+      writeLinkRecordGroup(OS, COFF::LinkRecordSpans, Payload);
+    if (!OWriter.SiteFormIndex.empty()) {
+      encodeULEB128(OWriter.SiteFormIndex.size(), PayloadOS);
+      PayloadOS << OWriter.SiteForms;
+      writeLinkRecordGroup(OS, COFF::LinkRecordSiteForms, Payload);
+    }
+
+    // SiteFacts: each fact by the index of its relocation in its section's
+    // table. Markers at one offset are its fused relocations in their order.
     if (!OWriter.SiteFacts.empty()) {
       struct Entry {
         COFFSection *Section;
@@ -1660,8 +1634,6 @@ uint64_t WinCOFFWriter::writeObject() {
         uint64_t Fact, Value;
       };
       SmallVector<Entry, 0> Entries;
-      // Markers at one offset are that offset's fused relocations in their
-      // order, each with the facts of its own label.
       DenseMap<std::pair<const MCSection *, uint64_t>, unsigned> AtOffset;
       DenseMap<const MCSymbol *, unsigned> Nth;
       for (const MCSymbol *Marker : OWriter.FusedMarkers)
@@ -1696,11 +1668,9 @@ uint64_t WinCOFFWriter::writeObject() {
         return std::pair(A.Section->Number, A.Relocation) <
                std::pair(B.Section->Number, B.Relocation);
       });
-      // Each section's part: the index of its symbol, a count, and for each
-      // relocation with facts its index less that of the one before it, the
-      // size of its facts and each fact with its value.
-      SmallString<0> Payload;
-      raw_svector_ostream PayloadOS(Payload);
+      // Per section its symbol's index and a count; per relocation with
+      // facts its index less the last one's, the size of its facts and the
+      // facts, each with its value.
       for (auto I = Entries.begin(), E = Entries.end(); I != E;) {
         COFFSection *Section = I->Section;
         SmallString<64> Sites;
@@ -1724,7 +1694,7 @@ uint64_t WinCOFFWriter::writeObject() {
         encodeULEB128(Count, PayloadOS);
         PayloadOS << Sites;
       }
-      Group(COFF::LinkRecordSiteFacts, Payload);
+      writeLinkRecordGroup(OS, COFF::LinkRecordSiteFacts, Payload);
     }
     auto *Sec = getContext().getCOFFSection(".llvm_link_records",
                                             COFF::IMAGE_SCN_LNK_INFO);
@@ -1809,6 +1779,8 @@ void WinCOFFObjectWriter::reset() {
   SiteFacts.clear();
   FusedMarkers.clear();
   FoldedParts.clear();
+  SiteForms.clear();
+  SiteFormIndex.clear();
   FixedSizeSections.clear();
   SwitchTables.clear();
   Spans.clear();
@@ -1818,6 +1790,13 @@ void WinCOFFObjectWriter::reset() {
   if (DwoWriter)
     DwoWriter->reset();
   MCObjectWriter::reset();
+}
+
+unsigned WinCOFFObjectWriter::addSiteForm(StringRef Entry) {
+  auto [It, New] = SiteFormIndex.try_emplace(Entry, SiteFormIndex.size());
+  if (New)
+    SiteForms += Entry;
+  return It->second;
 }
 
 bool WinCOFFObjectWriter::statesSpans(const MCSection &Sec) const {
@@ -1853,16 +1832,13 @@ bool WinCOFFObjectWriter::isSymbolRefDifferenceFullyResolvedImpl(
   return &SymA.getSection() == FB.getParent();
 }
 
-// The linker may resize a section with an instruction it may resize in which
-// every value that depends on the layout is a relocation or CodeView. Padding
-// before a branch without an ALIGN relocation is not, nor is alignment without
-// one, an .org or a fill of computed length after the first such instruction,
-// nor a section with a value that depends on its layout and no relocation. An
-// AArch64 alignment of at most an instruction keeps its padding when the
-// linker resizes code, and an x86-64 alignment pads nothing in any link where
-// it is of one byte or names the end of its loop after layout, which a cache
-// line keeps. Before layout (Laid false) all of this is known but whether an
-// alignment of code and padding before a branch state their relocations.
+// The linker may resize a section only where every value that depends on its
+// layout is a relocation or CodeView: after its first resizable instruction no
+// padding before a branch or alignment lacks an ALIGN relocation, and no .org
+// or fill of computed length. An AArch64 alignment of at most an instruction,
+// and an x86-64 one of a byte or of a loop that a cache line keeps, pads alike
+// in every link. Before layout (Laid false) whether code alignment and branch
+// padding state their relocations is not yet known.
 bool WinCOFFObjectWriter::keepsSize(const MCSection &Sec, bool Laid) const {
   bool IsArm64 = COFF::isAnyArm64(TargetObjectWriter->getMachine());
   return Sec.isLinkerRelaxable() &&
@@ -1888,11 +1864,9 @@ bool WinCOFFObjectWriter::keepsSize(const MCSection &Sec, bool Laid) const {
 }
 
 void WinCOFFObjectWriter::executePostLayoutBinding() {
-  // A section the linker may not resize, which only its layout showed, is no
-  // longer linker-relaxable, so that the assembler resolves what it can in it
-  // and its padding is no ALIGN relocation. A loop that a cache line keeps
-  // behind its first site was laid out for the linker to keep, which it then
-  // cannot.
+  // A section that its layout shows the linker may not resize is no longer
+  // linker-relaxable, and its padding no ALIGN relocation. A loop laid out
+  // behind its first site for the linker to keep in a line cannot be kept.
   for (MCSection &MCSec : *Asm) {
     if (!keepsSize(MCSec, true))
       continue;

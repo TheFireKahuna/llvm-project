@@ -2525,6 +2525,10 @@ Error object::readCOFFLinkFacts(
   return Reader.takeError();
 }
 
+static Error malformed(const Twine &Message) {
+  return createStringError(object_error::parse_failed, Message);
+}
+
 Error object::readCOFFSiteFacts(
     StringRef Payload, function_ref<Error(uint64_t Section, uint64_t Relocation,
                                           uint64_t Fact, uint64_t Value)>
@@ -2536,9 +2540,7 @@ Error object::readCOFFSiteFacts(
     // A site takes two bytes or more, which bounds the count.
     uint64_t Count = Data.getULEB128(C);
     if (C && Count > (Payload.size() - C.tell()) / 2)
-      return createStringError(object_error::parse_failed,
-                               Twine(Count) +
-                                   " sites, which the group does not hold");
+      return malformed(Twine(Count) + " sites, which the group does not hold");
     for (; C && Count; --Count) {
       Relocation += Data.getULEB128(C);
       StringRef Facts = Data.getBytes(C, Data.getULEB128(C));
@@ -2567,9 +2569,8 @@ Error object::readCOFFLinkImages(StringRef Payload,
   auto Count = [&](const Twine &What, unsigned Min) -> Expected<uint64_t> {
     uint64_t N = Data.getULEB128(C);
     if (C && N > (Payload.size() - C.tell()) / Min)
-      return createStringError(object_error::parse_failed,
-                               Twine(N) + " " + What +
-                                   ", which the group does not hold");
+      return malformed(Twine(N) + " " + What +
+                       ", which the group does not hold");
     return N;
   };
   auto Name = [&] { return Data.getBytes(C, Data.getULEB128(C)); };
@@ -2592,9 +2593,8 @@ Error object::readCOFFLinkImages(StringRef Payload,
     for (uint64_t I = 0; C && I != *NumImports; ++I) {
       uint64_t Import = Data.getULEB128(C);
       if (C && Import / 2 >= Images.size())
-        return createStringError(object_error::parse_failed,
-                                 "import from image " + Twine(Import / 2) +
-                                     ", which the group does not have");
+        return malformed("import from image " + Twine(Import / 2) +
+                         ", which the group does not have");
       Image.Imports.push_back(Import);
     }
     Expected<uint64_t> NumFields = Count("fields", 2);
@@ -2604,8 +2604,7 @@ Error object::readCOFFLinkImages(StringRef Payload,
       uint64_t Tag = Data.getULEB128(C);
       uint64_t Size = Data.getULEB128(C);
       if (C && Size > Payload.size() - C.tell())
-        return createStringError(object_error::parse_failed,
-                                 "a field longer than the group");
+        return malformed("a field longer than the group");
       uint64_t End = C.tell() + Size;
       if (C && Tag == COFF::LinkImageExecutable) {
         Image.Executable = true;
@@ -2615,9 +2614,8 @@ Error object::readCOFFLinkImages(StringRef Payload,
       if (C && Tag == COFF::LinkImageEpoch) {
         Image.Epoch = Data.getU64(C);
         if (C && C.tell() != End)
-          return createStringError(object_error::parse_failed,
-                                   "the epoch of " + Image.Name +
-                                       " does not fill its field");
+          return malformed("the epoch of " + Image.Name +
+                           " does not fill its field");
         continue;
       }
       if (C && Tag == COFF::LinkImageAllowed) {
@@ -2627,15 +2625,13 @@ Error object::readCOFFLinkImages(StringRef Payload,
         for (uint64_t A = 0; C && A != *NumAllowed; ++A)
           Image.Allowed.push_back(Name());
         if (C && C.tell() != End)
-          return createStringError(object_error::parse_failed,
-                                   "the splits that " + Image.Name +
-                                       " allows do not fill their field");
+          return malformed("the splits that " + Image.Name +
+                           " allows do not fill their field");
         continue;
       }
       if (C && Tag != COFF::LinkImageKept) {
         if (Tag & COFF::LinkRecordCritical)
-          return createStringError(object_error::parse_failed,
-                                   "unknown critical field " + Twine(Tag));
+          return malformed("unknown critical field " + Twine(Tag));
         C.seek(End);
         continue;
       }
@@ -2656,26 +2652,22 @@ Error object::readCOFFLinkImages(StringRef Payload,
                   (Descriptor && Shape >= Shapes.size()) ||
                   (Flags >> COFF::LinkImageEntityInitShift & 7) >
                       COFF::LinkFactTLSDynamic))
-          return createStringError(object_error::parse_failed,
-                                   "entity " + E.Name + " of " + Image.Name +
-                                       " is out of range");
+          return malformed("entity " + E.Name + " of " + Image.Name +
+                           " is out of range");
         E.Log2Align = Log2Align;
         if (Descriptor)
           E.Shape = Shapes[Shape];
         Image.Kept.push_back(E);
       }
       if (C && C.tell() != End)
-        return createStringError(object_error::parse_failed,
-                                 "the entities of " + Image.Name +
-                                     " do not fill their field");
+        return malformed("the entities of " + Image.Name +
+                         " do not fill their field");
     }
     if (C && Image.Name.empty())
-      return createStringError(object_error::parse_failed,
-                               "an image with no name");
+      return malformed("an image with no name");
   }
   if (C && !Data.eof(C))
-    return createStringError(object_error::parse_failed,
-                             "bytes after the last image");
+    return malformed("bytes after the last image");
   return C.takeError();
 }
 
@@ -2761,17 +2753,14 @@ Error object::readCOFFLinkOverrides(StringRef Payload,
     if (D.Name.empty() || Slot < Next || Slot > COFF::LinkFactMaxOverrideSlot ||
         Forward > COFF::LinkFactMaxOverrideSlot + 1 || Forward == Slot + 1 ||
         Flags > 6 || (Flags & 3) == 3 || (!Forward && (Flags & 3)))
-      return createStringError(object_error::parse_failed,
-                               "overridable default " + D.Name +
-                                   " is out of range");
+      return malformed("overridable default " + D.Name + " is out of range");
     D.Forward = int(Forward) - 1;
     D.Drops = Flags & 3;
     Overrides.Slots[Slot] = D;
     Next = Slot + 1;
   }
   if (C && !Data.eof(C))
-    return createStringError(object_error::parse_failed,
-                             "bytes after the last overridable default");
+    return malformed("bytes after the last overridable default");
   return C.takeError();
 }
 

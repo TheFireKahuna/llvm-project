@@ -151,6 +151,26 @@ bool MCAsmBackend::isPCRelFixupResolved(const MCSymbol *SymA,
   return !Res.getSubSym();
 }
 
+bool MCAsmBackend::relaxDwarfCFA(MCFragment &F) const {
+  return StatesLayoutDeltas &&
+         relaxDwarfCFAWithFixups(F, 8,
+                                 [&](unsigned Bits, unsigned Offset,
+                                     SmallVectorImpl<MCFixup> &Fixups) {
+                                   Fixups.push_back(MCFixup::create(
+                                       Offset, &F.getDwarfAddrDelta(),
+                                       MCFixup::getDataKindForSize(Bits / 8)));
+                                 });
+}
+
+std::pair<bool, bool> MCAsmBackend::relaxLEB128(MCFragment &F,
+                                                int64_t &Value) const {
+  if (!StatesLayoutDeltas ||
+      !F.getLEBValue().evaluateKnownAbsolute(Value, *Asm))
+    return {false, false};
+  F.setVarFixups({MCFixup::create(0, &F.getLEBValue(), FK_Data_leb128)});
+  return {true, false};
+}
+
 bool MCAsmBackend::relaxDwarfLineAddrWithFixup(MCFragment &F) const {
   int64_t LineDelta = F.getDwarfLineDelta();
   const MCExpr &AddrDelta = F.getDwarfAddrDelta();

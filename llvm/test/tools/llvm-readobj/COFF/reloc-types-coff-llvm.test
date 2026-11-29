@@ -42,7 +42,7 @@
 # CHECK:      Type: IMAGE_REL_LLVM_SSPAN_SLEB (32789)
 # CHECK:      Type: IMAGE_REL_LLVM_USPAN8 (32791)
 # CHECK:      Type: IMAGE_REL_LLVM_USPAN16 (32792)
-# CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (33472)
+# CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (61696)
 # CHECK:      Type: IMAGE_REL_LLVM_FUSED_TEST (32839)
 # CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40960)
 # CHECK:      Type: IMAGE_REL_LLVM_TLS_BASE (32852)
@@ -59,8 +59,8 @@
 # X64:        Type: IMAGE_REL_LLVM_MEM_CALL (32803)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP (32896)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP (32897)
-# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33408)
-# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (33457)
+# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (61440)
+# X64:        Type: IMAGE_REL_LLVM_MEM_LOAD (61489)
 # X64:        Type: IMAGE_REL_LLVM_LEA (33280)
 # X64:        Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL (32900)
 # X64:        Type: IMAGE_REL_LLVM_LEA_NARROW (34048)
@@ -152,7 +152,7 @@ sections:
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP }
       - { VirtualAddress: 0, Type: 0x8081 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_LOAD }
-      - { VirtualAddress: 0, Type: 0x82B1 }
+      - { VirtualAddress: 0, Type: 0xF031 }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_MEM_JUMP_TAIL }
       - { VirtualAddress: 0, Type: IMAGE_REL_LLVM_LEA_NARROW }

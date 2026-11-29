@@ -1257,17 +1257,6 @@ void MCStreamer::emitWinCFIUnwindVersion(uint8_t Version, SMLoc Loc) {
 
 void MCStreamer::emitCOFFSafeSEH(MCSymbol const *Symbol) {}
 
-void MCStreamer::emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
-                                  ArrayRef<const MCExpr *> Operands) {}
-
-void MCStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {}
-
-void MCStreamer::emitCOFFSwitchTable(const MCSymbol *Branch,
-                                     const MCSymbol *Table,
-                                     const MCSymbol *Base, uint64_t Count,
-                                     uint64_t Type, const MCSymbol *Load,
-                                     uint64_t Flags) {}
-
 void MCStreamer::emitCOFFSymbolIndex(MCSymbol const *Symbol) {}
 
 void MCStreamer::emitCOFFSectionIndex(MCSymbol const *Symbol) {}

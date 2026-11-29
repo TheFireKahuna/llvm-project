@@ -9,7 +9,6 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/BinaryFormat/COFFSites.h"
-#include "llvm/BinaryFormat/COFFX86Sites.h"
 #include "llvm/Support/Endian.h"
 #include "gtest/gtest.h"
 #include <algorithm>
@@ -293,108 +292,24 @@ TEST(COFFRelocTest, IndexFacts) {
             ChainStep::Decode);
   EXPECT_EQ(getIndexSite(SiteFactIndexWide | 3 << SiteFactIndexStepShift).Step,
             ChainStep::Second);
-  IndexSite Offset = getIndexSite(8 | SiteFactViaFirst | SiteFactIndexKeptSIB);
+  IndexSite Offset = getIndexSite(8 | SiteFactViaFirst);
   EXPECT_EQ(Offset.Step, ChainStep::None);
   EXPECT_EQ(Offset.Word, 8);
   EXPECT_TRUE(Offset.ViaFirst);
-  EXPECT_TRUE(Offset.KeptSIB);
-  ThreadPointerSite T = getThreadPointerSite(makeThreadPointerSite(
-      {14, ThreadPointerSite::AddRex, ThreadPointerSite::DropDisp}));
+  ThreadPointerSite T = getThreadPointerSite(makeThreadPointerSite({14, 300}));
   EXPECT_EQ(T.Reg, 14);
-  EXPECT_EQ(T.Prefix, ThreadPointerSite::AddRex);
-  EXPECT_EQ(T.Disp, ThreadPointerSite::DropDisp);
+  EXPECT_EQ(T.Form, 300);
 }
 
-// Describes the instruction of Length bytes whose ModRM byte is at ModRM.
-static X86MemSite makeSite(unsigned Length, unsigned Legacy,
-                           X86MemSite::PrefixKind Prefix, unsigned ModRM,
-                           bool HasSIB, unsigned DispBytes,
-                           X86MemSite::FormKind Form) {
-  X86MemSite S;
-  S.HasMemory = true;
-  S.Length = Length;
-  S.Legacy = Legacy;
-  S.Prefix = Prefix;
-  S.ModRM = ModRM;
-  S.OpcodeBytes = ModRM - Legacy - S.getPrefixBytes();
-  S.HasSIB = HasSIB;
-  S.DispBytes = DispBytes;
-  S.Tail = Length - ModRM - 1 - HasSIB - DispBytes;
-  S.Form = Form;
-  // The number states it and gives it back.
-  X86MemSite Back =
-      getX86MemSite(makeX86MemSite(IMAGE_REL_LLVM_FUSED_ACCESS, S));
-  EXPECT_EQ(Back.Length, S.Length);
-  EXPECT_EQ(Back.ModRM, S.ModRM);
-  EXPECT_EQ(Back.Prefix, S.Prefix);
-  EXPECT_EQ(Back.Form, S.Form);
-  return Back;
-}
-
-// Whether the first Size bytes of Out are Want.
-static bool isBytes(const uint8_t *Out, unsigned Size,
-                    std::initializer_list<uint8_t> Want) {
-  return Size == Want.size() && std::equal(Want.begin(), Want.end(), Out);
-}
-
-// The rewrites of an instruction that reads memory through a register, from
-// what its marker's number states.
-TEST(COFFRelocTest, X86MemSites) {
-  uint8_t Out[MaxX86SiteSize];
-  unsigned Field = 0;
-  // mov (%r9), %eax: the REX byte that only named the base goes.
-  const uint8_t Mov[] = {0x41, 0x8b, 0x01};
-  X86MemSite S =
-      makeSite(3, 0, X86MemSite::Rex, 2, false, 0, X86MemSite::Shorter);
-  EXPECT_TRUE(isBytes(Out, writeX86RipForm(S, Mov, Out, Field),
-                      {0x8b, 0x05, 0, 0, 0, 0}));
-  EXPECT_EQ(Field, 2u);
-  EXPECT_EQ(getX86RipFormSize(S), 6u);
-  // mov 8(%r9), %rax: the byte stays for its W bit.
-  const uint8_t MovQ[] = {0x49, 0x8b, 0x41, 0x08};
-  S = makeSite(4, 0, X86MemSite::Rex, 2, false, 1, X86MemSite::Same);
-  EXPECT_TRUE(isBytes(Out, writeX86RipForm(S, MovQ, Out, Field),
-                      {0x48, 0x8b, 0x05, 0, 0, 0, 0}));
-  EXPECT_EQ(readX86MemDisp(S, MovQ), 8);
-  // mov (%r9d), %edx: the address-size prefix stays.
-  const uint8_t Mov32[] = {0x67, 0x41, 0x8b, 0x11};
-  S = makeSite(4, 1, X86MemSite::Rex, 3, false, 0, X86MemSite::Shorter);
-  EXPECT_TRUE(isBytes(Out, writeX86RipForm(S, Mov32, Out, Field),
-                      {0x67, 0x8b, 0x15, 0, 0, 0, 0}));
-  EXPECT_EQ(Field, 3u);
-  // vmovsd (%r9), %xmm0: three VEX bytes become two.
-  const uint8_t Vex[] = {0xc4, 0xc1, 0x7b, 0x10, 0x01};
-  S = makeSite(5, 0, X86MemSite::Vex3, 4, false, 0, X86MemSite::Shorter);
-  EXPECT_TRUE(isBytes(Out, writeX86RipForm(S, Vex, Out, Field),
-                      {0xc5, 0xfb, 0x10, 0x05, 0, 0, 0, 0}));
-  // cmpl $5, 4(%rax): the immediate follows the displacement.
-  const uint8_t Cmp[] = {0x83, 0x78, 0x04, 0x05};
-  S = makeSite(4, 0, X86MemSite::NoPrefix, 1, false, 1, X86MemSite::Same);
-  EXPECT_TRUE(isBytes(Out, writeX86RipForm(S, Cmp, Out, Field),
-                      {0x83, 0x3d, 0, 0, 0, 0, 0x05}));
-  // A type that states no form gives none.
-  S.Form = X86MemSite::NoForm;
-  EXPECT_EQ(writeX86RipForm(S, Cmp, Out, Field), 0u);
-  // mov (%rax,%r9), %rax, keeping the second register as the base.
-  const uint8_t Index[] = {0x4a, 0x8b, 0x04, 0x08};
-  S = makeSite(4, 0, X86MemSite::Rex, 2, true, 0, X86MemSite::Same);
-  EXPECT_TRUE(isBytes(Out, writeX86BaseForm(S, Index, false, false, Out, Field),
-                      {0x49, 0x8b, 0x81, 0, 0, 0, 0}));
-  EXPECT_EQ(Field, 3u);
-  // mov (%rax,%rcx), %eax with r14 in the place of the first register.
-  const uint8_t Plain[] = {0x8b, 0x04, 0x08};
-  S = makeSite(3, 0, X86MemSite::NoPrefix, 1, true, 0, X86MemSite::Same);
-  ThreadPointerSite T{14, ThreadPointerSite::AddRex,
-                      ThreadPointerSite::SameDisp};
-  EXPECT_TRUE(isBytes(Out, writeX86OntoForm(S, Plain, true, T, Out),
-                      {0x41, 0x8b, 0x04, 0x0e}));
-  EXPECT_EQ(getX86OntoFormSize(S, T), 4u);
-  // An instruction with no memory operand states its length.
-  X86MemSite Reg;
-  Reg.Length = 4;
-  uint16_t Type = makeX86MemSite(IMAGE_REL_LLVM_FUSED_INDEX, Reg);
-  EXPECT_FALSE(getX86MemSite(Type).HasMemory);
+// A fused access's number states its length and its direct form's entry.
+TEST(COFFRelocTest, X86FusedSites) {
+  uint16_t Type = makeX86FusedSite(IMAGE_REL_LLVM_FUSED_ACCESS, 4, 3);
+  EXPECT_EQ(getX86FusedSite(Type).Length, 4);
+  EXPECT_EQ(getX86FusedSite(Type).Form, 3);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Type).After, 4);
+  Type = makeX86FusedSite(IMAGE_REL_LLVM_FUSED_INDEX, 15, NoSiteForm);
+  EXPECT_EQ(getX86FusedSite(Type).Form, NoSiteForm);
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Type).After, 15);
 }
 
 // A lea of 16 or 32 bits states what a 64-bit lea does and its width.
@@ -458,64 +373,25 @@ TEST(COFFRelocTest, Addr32Sites) {
   EXPECT_TRUE(getAddr32Imm(Imm).Stack);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Imm).Before, 1);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Imm).After, 4);
-  // An instruction that has the same operation with a memory source.
-  uint8_t Out[MaxX86SiteSize];
-  unsigned Field = 0;
-  // mov $x, %ecx: B9 id becomes mov x(%rip), %ecx.
-  uint16_t Mov = makeAddr32Reg(Addr32Mov, Addr32Short, 1, false);
+  // mov $x, %ecx states its register, that it writes all of it, and the
+  // byte before its field; its load form is a SiteForm.
+  uint16_t Mov = makeAddr32Reg(1, false, false, true, 1);
   Addr32Reg S = getAddr32Reg(Mov);
-  EXPECT_EQ(S.Op, Addr32Mov);
-  EXPECT_EQ(S.Form, Addr32Short);
+  EXPECT_EQ(S.Reg, 1);
   EXPECT_EQ(S.Before, 1);
   EXPECT_FALSE(S.FlagsDead);
-  EXPECT_TRUE(getAddr32Reg(Mov + SiteFlagsDead).FlagsDead);
+  EXPECT_TRUE(getAddr32Reg(Mov | SiteFlagsDead).FlagsDead);
   EXPECT_TRUE(isSiteRegFree(Mov));
-  EXPECT_FALSE(
-      isSiteRegFree(makeAddr32Reg(Addr32Cmp, Addr32Long, 2, false)));
-  EXPECT_TRUE(isSiteFlagsDead(Mov + SiteFlagsDead));
-  EXPECT_TRUE(isBytes(Out, writeX86Addr32Load(S, Out, Field),
-                      {0x8b, 0x0d, 0, 0, 0, 0}));
-  EXPECT_EQ(Field, 2u);
+  EXPECT_FALSE(isSiteRegFree(makeAddr32Reg(2, false, true, false, 2)));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Mov).Before, 1);
+  // add $x, %r17d behind REX2: four bytes before the field.
+  S = getAddr32Reg(makeAddr32Reg(17, true, true, false, 4));
+  EXPECT_TRUE(S.Rex2);
+  EXPECT_EQ(S.Before, 4);
   // It keeps its size in every section.
   EXPECT_FALSE(
-      relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Mov + SiteFlagsDead));
-  // mov $x, %r10: REX.W C7 /0 id becomes movsxd x(%rip), %r10.
-  S = getAddr32Reg(makeAddr32Reg(Addr32MovSX, Addr32Long, 10, false));
-  EXPECT_EQ(S.Before, 3);
-  EXPECT_TRUE(isBytes(Out, writeX86Addr32Load(S, Out, Field),
-                      {0x4c, 0x63, 0x15, 0, 0, 0, 0}));
-  EXPECT_EQ(Field, 3u);
-  // cmp $x, %edx: 81 /7 id becomes cmp x(%rip), %edx, and overwrites every
-  // flag itself.
-  S = getAddr32Reg(makeAddr32Reg(Addr32Cmp, Addr32Long, 2, false));
-  EXPECT_EQ(S.Before, 2);
-  EXPECT_TRUE(S.FlagsDead);
-  EXPECT_TRUE(isBytes(Out, writeX86Addr32Load(S, Out, Field),
-                      {0x3b, 0x15, 0, 0, 0, 0}));
-  // adc reads a flag.
-  EXPECT_FALSE(
-      getAddr32Reg(makeAddr32Reg(Addr32Adc, Addr32Long, 2, false)).FlagsDead);
-  // test $x, %eax in its short form becomes test %eax, x(%rip).
-  S = getAddr32Reg(makeAddr32Reg(Addr32Test, Addr32Short, 0, false));
-  EXPECT_EQ(S.Op, Addr32Test);
-  EXPECT_EQ(S.Before, 1);
-  EXPECT_TRUE(isBytes(Out, writeX86Addr32Load(S, Out, Field),
-                      {0x85, 0x05, 0, 0, 0, 0}));
-  // add $x, %r17d behind REX2.
-  S = getAddr32Reg(makeAddr32Reg(Addr32Add, Addr32Long, 17, true));
-  EXPECT_EQ(S.Before, 4);
-  EXPECT_TRUE(isBytes(Out, writeX86Addr32Load(S, Out, Field),
-                      {0xd5, 0x40, 0x03, 0x0d, 0, 0, 0, 0}));
-  // lea x, %rax of the absolute address is a mov that sign-extends.
-  S = getAddr32Reg(makeAddr32Reg(Addr32MovSX, Addr32Lea, 0, false));
-  EXPECT_EQ(S.Form, Addr32Lea);
-  EXPECT_EQ(S.Op, Addr32MovSX);
-  EXPECT_EQ(S.Before, 4);
-  EXPECT_TRUE(isBytes(Out, writeX86Addr32Load(S, Out, Field),
-                      {0x48, 0x63, 0x05, 0, 0, 0, 0}));
-  // movabs $x, %r9 becomes mov x(%rip), %r9, or lea x(%rip), %r9 where the
-  // link reaches x, each three bytes shorter.
+      relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Mov | SiteFlagsDead));
+  // movabs $x, %r9, which the linker may write as a load or a lea.
   uint16_t Abs = IMAGE_REL_LLVM_ADDR64_REG + 9;
   EXPECT_TRUE(isAbsoluteSite(Abs));
   EXPECT_TRUE(isSiteRegFree(Abs));
@@ -526,17 +402,8 @@ TEST(COFFRelocTest, Addr32Sites) {
   EXPECT_TRUE(isSiteFlagsDead(Abs + SiteFlagsDead));
   EXPECT_TRUE(mayPutCodeBefore(Abs + SiteFlagsDead, 0));
   EXPECT_FALSE(mayPutCodeBefore(Abs, 0));
-  EXPECT_FALSE(mayPutCodeBefore(Mov + SiteFlagsDead, 0));
+  EXPECT_FALSE(mayPutCodeBefore(Mov | SiteFlagsDead, 0));
   EXPECT_TRUE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Abs));
-  EXPECT_TRUE(isBytes(Out, writeX86Addr64Form(Abs, false, Out, Field),
-                      {0x4c, 0x8b, 0x0d, 0, 0, 0, 0}));
-  EXPECT_EQ(Field, 3u);
-  EXPECT_TRUE(isBytes(Out, writeX86Addr64Form(Abs, true, Out, Field),
-                      {0x4c, 0x8d, 0x0d, 0, 0, 0, 0}));
-  // The numbers past the last code are no type.
-  EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_AMD64,
-                           IMAGE_REL_LLVM_ADDR32_REG +
-                               (Addr32RegCodes << Addr32RegCodeShift)));
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, Mov));
 }
 

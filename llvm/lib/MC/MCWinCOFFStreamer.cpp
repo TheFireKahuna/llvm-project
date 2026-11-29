@@ -321,10 +321,7 @@ void MCWinCOFFStreamer::emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
 }
 
 void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
-  // Two facts are the assembler's to state in the type of a relocation, once
-  // it has checked them against the instructions: that only the instruction
-  // after the next reads what the next writes, and that only fused indexes
-  // read the word a marked access loads.
+  // Two facts the assembler states, once checked, in a relocation's type.
   if (Fact == COFF::SiteFactOnlyNextReads) {
     OnlyNextReads = true;
     return;
@@ -360,13 +357,15 @@ void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
     }
     // A value a record chain derived leaves the marker to its reader.
     uint64_t Code = Value & ~COFF::SiteFactViaFirst;
-    if (Fact == COFF::SiteFactIndex && FusedSite.Use == COFF::FusedUse::Index &&
-        Code >= COFF::SiteFactIndexPlace && Code <= COFF::SiteFactIndexForm) {
+    bool IsDerived = Fact == COFF::SiteFactIndex &&
+                     FusedSite.Use == COFF::FusedUse::Index &&
+                     Code >= COFF::SiteFactIndexPlace &&
+                     Code <= COFF::SiteFactIndexForm;
+    if (IsDerived)
       DerivedSites.push_back(FusedSite);
-      FusedSite = Behind;
-      Behind.Offset = nullptr;
-    } else if (Behind.Offset) {
+    else if (Behind.Offset)
       reportMisplacedFusedSite();
+    if (IsDerived || Behind.Offset) {
       FusedSite = Behind;
       Behind.Offset = nullptr;
     }
@@ -543,14 +542,24 @@ static uint16_t getMachine(const MCContext &Context) {
 static const char *const FusedKinds[] = {"",    "",       "call",  "jump",
                                          "add", "access", "index", "test"};
 
+// Whether the marker at \p Offset, which \p Site receives, is a label at
+// offset \p Size of \p F.
+static bool isLabelAt(const MCExpr &Offset, const MCFragment *F, uint64_t Size,
+                      MCValue &Site) {
+  return Offset.evaluateAsRelocatable(Site, nullptr) && Site.getAddSym() &&
+         !Site.getSubSym() && Site.getAddSym()->getFragment() == F &&
+         Site.getAddSym()->getOffset() + Site.getConstant() == Size;
+}
+
 void MCWinCOFFStreamer::reportMisplacedFusedSite() {
-  getContext().reportError(FusedSite.Loc,
-                           Twine("fused ") + FusedKinds[size_t(FusedSite.Use)] +
-                               (COFF::relocationNamesNoSymbol(getMachine(getContext()),
-                                                              FusedSite.Type)
-                                    ? " is not at a "
-                                    : " does not name a pointer at a ") +
-                               FusedForms[size_t(FusedSite.Use)]);
+  getContext().reportError(
+      FusedSite.Loc,
+      Twine("fused ") + FusedKinds[size_t(FusedSite.Use)] +
+          (COFF::relocationNamesNoSymbol(getMachine(getContext()),
+                                         FusedSite.Type)
+               ? " is not at a "
+               : " does not name a pointer at a ") +
+          FusedForms[size_t(FusedSite.Use)]);
 }
 
 void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
@@ -582,21 +591,17 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
       Kind && mc::isRelocRelocation(*Kind) ? getCOFFRelocType(*Kind) : 0;
   COFF::FusedUse Use =
       MCII ? COFF::getFusedMarkerUse(Machine, Type) : COFF::FusedUse::None;
-  // The type of a marker is that of its site, which records it: the site's
-  // instruction and its unwind frame state the rest of the type.
+  // A marker's site records it, with the type that the site's instruction
+  // and unwind frame complete.
   if (Use == COFF::FusedUse::None)
     MCObjectStreamer::emitRelocDirective(Offset, Name, Expr, Loc);
   if (COFF::relocationMovesCode(Type))
     MovingSections.insert(getCurrentSectionOnly());
   // A thread-local base is at its site, whose instructions the linker may
-  // resize. A target finds the end of a fused site, which the check of its
-  // form places.
+  // resize.
   if (MCII && Type == COFF::IMAGE_REL_LLVM_TLS_BASE) {
     MCValue Site;
-    if (!Offset.evaluateAsRelocatable(Site, nullptr) || !Site.getAddSym() ||
-        Site.getSubSym() ||
-        Site.getAddSym()->getFragment() != getCurrentFragment() ||
-        Site.getAddSym()->getOffset() + Site.getConstant() != getCurFragSize())
+    if (!isLabelAt(Offset, getCurrentFragment(), getCurFragSize(), Site))
       getContext().reportError(Loc, Name + " marks code that the linker may "
                                            "resize and is not at that code");
     else
@@ -635,11 +640,11 @@ void MCWinCOFFStreamer::selectFusedIndex(const MCInst &Inst,
     RegOp = COFF::getFusedIndexOperand(Inst, RegOp);
 }
 
-bool MCWinCOFFStreamer::readsFusedRegisterOnce(const MCInst &Inst,
-                                               const MCInstrDesc &Desc,
-                                               const MCRegisterInfo &MRI,
-                                               COFF::FusedUse Use,
-                                               unsigned RegOp) {
+// Whether \p Inst reads the register of its operand \p RegOp in that operand
+// alone, or as a test in the two it tests against each other.
+static bool readsFusedRegisterOnce(const MCInst &Inst, const MCInstrDesc &Desc,
+                                   const MCRegisterInfo &MRI,
+                                   COFF::FusedUse Use, unsigned RegOp) {
   MCRegister Reg = Inst.getOperand(RegOp).getReg();
   if (any_of(Desc.implicit_uses(), [&](MCPhysReg Implicit) {
         return MRI.regsOverlap(Implicit, Reg);
@@ -668,15 +673,8 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     RunWrites.clear();
   RunSection = getCurrentSection();
   const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
-  // Whether a marker is a label at the instruction about to be emitted.
-  auto IsHere = [&](const MCExpr &Offset) {
-    MCValue Site;
-    return Offset.evaluateAsRelocatable(Site, nullptr) && Site.getAddSym() &&
-           !Site.getSubSym() &&
-           Site.getAddSym()->getFragment() == getCurrentFragment() &&
-           Site.getAddSym()->getOffset() + Site.getConstant() ==
-               getCurFragSize();
-  };
+  // Where a marker is, which must be a label at the instruction.
+  MCValue At;
   // A reader of a value a record chain derived reads it in its first register
   // source where the code says ViaFirst, and otherwise in its second or only
   // one; it holds what the chain derived from the marker's pointer, or for
@@ -703,7 +701,9 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
         Sources.push_back(I);
     uint64_t Code = Site.Index & ~COFF::SiteFactViaFirst;
     bool First = Site.Index & COFF::SiteFactViaFirst;
-    if (!IsHere(*Site.Offset) || !Site.Pointer || Sources.empty()) {
+    if (!isLabelAt(*Site.Offset, getCurrentFragment(), getCurFragSize(),
+                   At) ||
+        !Site.Pointer || Sources.empty()) {
       getContext().reportError(Site.Loc, "fused index of a derived value is "
                                          "not at an instruction that reads "
                                          "it");
@@ -745,15 +745,13 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     bool IsSite = Use == FusedSite.Use &&
                   readsFusedRegisterOnce(Inst, Desc, MRI, Use, RegOp);
     const char *Kind = FusedKinds[size_t(FusedSite.Use)];
-    MCValue Site;
     bool Here =
         (FusedSite.Pointer ||
-         COFF::relocationNamesNoSymbol(getMachine(getContext()),
-                                       FusedSite.Type)) &&
-        IsHere(*FusedSite.Offset) &&
-        FusedSite.Offset->evaluateAsRelocatable(Site, nullptr);
-    if (Here && !Site.getConstant())
-      Marker = const_cast<MCSymbol *>(Site.getAddSym());
+         COFF::relocationNamesNoSymbol(Machine, FusedSite.Type)) &&
+        isLabelAt(*FusedSite.Offset, getCurrentFragment(), getCurFragSize(),
+                  At);
+    if (Here && !At.getConstant())
+      Marker = const_cast<MCSymbol *>(At.getAddSym());
     // A marker that names no symbol is its target's to record, with the
     // index its site gives.
     FusedSiteForm Form{FusedSite.Type};
@@ -792,23 +790,24 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
           FusedSite.Loc, Twine("fused ") + Kind + " reads " + MRI.getName(Reg) +
                              ", which no load of '" +
                              FusedSite.Pointer->getName() + "' last wrote");
-    if (Here && IsSite && Use == COFF::FusedUse::Access)
-      WordOf = FusedSite.Pointer;
-    // An index of the place word's address loads a word of what the pointer
-    // names, the place and on ARM64 the form beside it, or the loader's TLS
-    // index; an index of an offset may read the base.
-    int SiteWord = FusedSite.Index & ~int(COFF::SiteFactViaFirst);
-    if (Here && IsSite && Use == COFF::FusedUse::Index && SiteWord == 0)
-      WordOf = FusedSite.Pointer;
-    if (Here && IsSite && Use == COFF::FusedUse::Index &&
-        COFF::getTlsRecordWordSize(SiteWord) == 4)
-      OffsetOf = FusedSite.Pointer;
-    // The linker may resize a site of one instruction with it.
-    if (Here && IsSite && Use != COFF::FusedUse::Jump &&
-        COFF::relocationMayResizeCode(
-            Machine, Form.Type,
-            FusedSite.Pointer ? FusedSite.Pointer->getName() : ""))
-      SiteInsts = 1;
+    if (Here && IsSite) {
+      // An access, and an index of the place word's address, load a word of
+      // what the pointer names (the place, on ARM64 the form beside it, or
+      // the loader's TLS index); an index of an offset may read the base.
+      int SiteWord = FusedSite.Index & ~int(COFF::SiteFactViaFirst);
+      if (Use == COFF::FusedUse::Access ||
+          (Use == COFF::FusedUse::Index && SiteWord == 0))
+        WordOf = FusedSite.Pointer;
+      if (Use == COFF::FusedUse::Index &&
+          COFF::getTlsRecordWordSize(SiteWord) == 4)
+        OffsetOf = FusedSite.Pointer;
+      // The linker may resize a site of one instruction with it.
+      if (Use != COFF::FusedUse::Jump &&
+          COFF::relocationMayResizeCode(
+              Machine, Form.Type,
+              FusedSite.Pointer ? FusedSite.Pointer->getName() : ""))
+        SiteInsts = 1;
+    }
     FusedSite.Offset = nullptr;
     getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
   }
@@ -831,6 +830,12 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
           getContext(), Site.Loc);
     MCObjectStreamer::emitRelocDirective(
         *Site.Offset, COFF::getLLVMRelocName(Machine, Family), Expr, Site.Loc);
+    MCValue At;
+    if (!Form.FormFacts.empty() &&
+        Site.Offset->evaluateAsRelocatable(At, nullptr) && At.getAddSym())
+      for (uint64_t Value : Form.FormFacts)
+        getWriter().SiteFacts.push_back(
+            {At.getAddSym(), COFF::SiteFactForm, Value});
     if (Site.IndexFact >= 0) {
       unsigned Code = Site.Index & 15, Refine = 0;
       if (Code <= COFF::SiteFactIndexForm) {

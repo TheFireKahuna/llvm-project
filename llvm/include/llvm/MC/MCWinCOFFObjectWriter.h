@@ -12,6 +12,8 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCFixup.h"
 #include "llvm/MC/MCObjectWriter.h"
@@ -26,12 +28,10 @@ class MCValue;
 class raw_pwrite_stream;
 
 /// The fixup kind that states COFF relocation type \p Type, as .reloc does.
-/// A machine's own types take the first literal kinds. The types from 0x8000
-/// up take the last 256, which no ELF type of x86-64 or AArch64 reaches, so
-/// that code shared with ELF never takes one of its kinds for one of them:
-/// a type below 0x8080 one of the first 128 and a family, by its first
-/// number, one of the rest. A fixup of a family's kind states which of the
-/// family's numbers it is in its value's constant.
+/// A machine's own types take the first literal kinds; the types from 0x8000
+/// up take the last 256, which no x86-64 or AArch64 ELF type reaches: one
+/// below 0x8080 the first 128 and a family the rest, its fixup's constant
+/// stating which of the family's numbers it is.
 constexpr MCFixupKind getCOFFRelocFixupKind(unsigned Type) {
   if (!(Type >> 15))
     return FirstLiteralRelocationKind + (Type & 0xFF);
@@ -47,10 +47,9 @@ constexpr unsigned getCOFFRelocType(MCFixupKind Kind) {
   return Slot < 0x80 ? 0x8000 | Slot : COFF::RelocFamilies[Slot - 0x80].Base;
 }
 
-/// The fixup kind of the type of LLVM's own that .reloc names as \p Name in
-/// an object for \p Machine: a marker, whose instruction the assembler
-/// checks, or a thread-local base, whose form the writer checks. The
-/// instruction states every other such type, which .reloc does not name.
+/// The fixup kind of the LLVM type that .reloc names as \p Name on
+/// \p Machine: a marker or a thread-local base, which the assembler checks.
+/// The instruction states every other LLVM type.
 inline std::optional<MCFixupKind> getCOFFMarkerFixupKind(uint16_t Machine,
                                                          StringRef Name) {
   uint16_t Type = COFF::getLLVMRelocType(Machine, Name);
@@ -103,41 +102,41 @@ public:
   /// The flags of the object's link records.
   uint64_t LinkRecordsFlags = 0;
 
-  /// A fact that the SiteFacts group of the object's link records states of
-  /// the first relocation at or after a label.
+  /// A fact of the SiteFacts group, of the first relocation at a label.
   struct SiteFact {
     const MCSymbol *At;
     uint64_t Fact, Value;
   };
   std::vector<SiteFact> SiteFacts;
-  /// The labels of the fused markers, in order: markers at one offset are the
-  /// fused relocations there in that order, each stating its own facts.
+  /// The labels of the fused markers in order, by which markers at one offset
+  /// are told apart.
   std::vector<const MCSymbol *> FusedMarkers;
-  /// The fields, each by its fragment and its offset there, of the ARM64
-  /// adds whose relocation types state that the instruction after them
-  /// alone reads them (COFF::getFoldType).
+  /// The fields, by fragment and offset, of the ARM64 adds whose type states
+  /// that the next instruction alone reads them (COFF::getFoldType).
   DenseSet<std::pair<const MCFragment *, uint32_t>> FoldedParts;
+  /// The SiteForms group's entries as they are written, and their index.
+  SmallString<0> SiteForms;
+  StringMap<unsigned> SiteFormIndex;
+  /// The index of the SiteForms entry \p Entry, an encoded form.
+  unsigned addSiteForm(StringRef Entry);
 
-  /// A dispatch through a jump table that the Sections group of the object's
-  /// link records states: its branch, table, base and load, and the count and
-  /// type of the table's entries.
+  /// A dispatch through a jump table: its branch, table, base and load, and
+  /// the count and type of its entries.
   struct SwitchTable {
     const MCSymbol *Symbols[4];
     uint64_t Count, Type, Flags;
   };
   std::vector<SwitchTable> SwitchTables;
 
-  /// A value that the Spans group of the object's link records states: the
-  /// offset of its field, its COFF::SpanKind and that kind's operand.
+  /// A span: the offset of its field, its COFF::SpanKind and operand.
   struct Span {
     uint32_t Offset;
     unsigned Kind;
     int64_t Operand;
   };
   /// The spans by the section of their fields and the code section they
-  /// depend on. A code section with a list of its own fields is one the
-  /// linker only compacts: no label or relocation states a value in or of it
-  /// that a span can.
+  /// depend on. A code section with a list of its own is one the linker only
+  /// compacts, where a span states every value a span can.
   MapVector<std::pair<const MCSection *, const MCSection *>,
             SmallVector<Span, 0>>
       Spans;
@@ -146,12 +145,10 @@ public:
   void addSpan(const MCFragment &F, const MCFixup &Fixup, const MCSection &Code,
                unsigned Kind, int64_t Operand = 0);
 
-  /// What the Sections group states of a section with loops that a cache
-  /// line is to keep: the places 0, 16, 32 and 48 bytes into a line, as bits
-  /// 0 to 3, that the assembler bars it from, and the offset and size of each
-  /// loop the linker bars by. The rest is a layout pass's: the last alignment
-  /// of a loop it met, the most places the loops listed bar, and the end of
-  /// the last loop kept.
+  /// Of a section with loops that a cache line keeps: the places 0, 16, 32
+  /// and 48 bytes into a line (bits 0 to 3) the assembler bars it from, and
+  /// each loop the linker bars by. The rest is a layout pass's: the last loop
+  /// alignment met, the most places the loops listed bar, the last loop's end.
   struct LinePlace {
     uint8_t Places = 0;
     SmallVector<std::pair<uint32_t, uint8_t>, 0> Loops;
@@ -161,7 +158,7 @@ public:
   DenseMap<const MCSection *, LinePlace> LinePlaces;
 
   /// Sections with a value that depends on their layout and that no
-  /// relocation states. The link records do not list them as resizable.
+  /// relocation states, which the linker may not resize.
   SmallPtrSet<const MCSection *, 0> FixedSizeSections;
   /// Whether the linker may not resize \p Sec, which it otherwise may, as
   /// far as is known before layout or, with \p Laid, after it.

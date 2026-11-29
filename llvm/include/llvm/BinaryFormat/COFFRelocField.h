@@ -1,5 +1,4 @@
-//===- llvm/BinaryFormat/COFFRelocField.h - COFF relocation fields -*- C++
-//-*-===//
+//===- llvm/BinaryFormat/COFFRelocField.h - COFF reloc fields ---*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -186,21 +185,6 @@ inline bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
   unsigned Width = detail::getWidth(*B);
   return B->Signed ? isIntN(Width, W) : isUIntN(Width, W);
 }
-/// Returns true if the field of form \p F that \p Field begins with holds
-/// zero.
-inline bool relocFieldIsZero(RelocField F, ArrayRef<uint8_t> Field) {
-  const detail::FieldBits *B = detail::getFieldBits(F);
-  if (!B || B->ThumbJ)
-    return !readRelocField(F, Field);
-  uint64_t Mask = 0;
-  for (auto R : B->Ranges) {
-    if (!R.Width)
-      break;
-    Mask |= maskTrailingOnes<uint64_t>(R.Width) << R.Low;
-  }
-  return !(detail::readWord(Field.data(), B->Bytes) & Mask);
-}
-
 /// Writes \p V into the field of form \p F that \p Field begins with, keeping
 /// the instruction's other bits, its low bits where it does not fit.
 inline void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,

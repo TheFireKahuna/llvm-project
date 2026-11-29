@@ -23,7 +23,6 @@ class MCAsmBackend;
 class MCContext;
 class MCCodeEmitter;
 class MCInst;
-class MCRegisterInfo;
 class MCSection;
 class MCSubtargetInfo;
 class MCSymbol;
@@ -95,14 +94,6 @@ public:
 
   /// \}
 
-  /// Returns whether \p Inst, which \p Desc describes, reads the register of
-  /// its operand \p RegOp in that operand alone, or as a test in the two it
-  /// tests against each other, as a fused site of \p Use does.
-  static bool readsFusedRegisterOnce(const MCInst &Inst,
-                                     const MCInstrDesc &Desc,
-                                     const MCRegisterInfo &MRI,
-                                     COFF::FusedUse Use, unsigned RegOp);
-
 protected:
   MCSymbol *CurSymbol;
 
@@ -110,35 +101,28 @@ protected:
   /// define.
   SmallVector<const MCSymbol *, 0> Symvers;
 
-  /// A Windows Itanium or NT-POSIX object's fused relocation types are checked
-  /// against its instructions, whose descriptions these are, with what the
-  /// target calls the instruction of a fused site, by how it reads its
-  /// register.
+  /// The instruction descriptions against which a Windows Itanium or NT-POSIX
+  /// object's fused relocation types are checked, and the target's name for
+  /// the instruction of a fused site of each use.
   std::unique_ptr<const MCInstrInfo> MCII;
   StringRef FusedForms[size_t(COFF::FusedUse::Test) + 1];
   /// What each register unit that the current run wrote holds: the pointer a
-  /// load of one read, or null, as the load wrote it, as a copy of the
-  /// register that the load wrote, or as a word that a marked access through
-  /// that register loaded or a copy of one, or as a value that a record chain
-  /// derived from that pointer: what an index of the place word's address or
-  /// a reader of such a value wrote. A copy of what the run did not write holds
-  /// any pointer. A run is the instructions of one section since the last that
-  /// execution does not fall through.
+  /// load read (or null), as loaded, as a copy, as a word that a marked access
+  /// through it loaded, or as a value a record chain derived from it. A copy
+  /// of what the run did not write holds any pointer. A run is the
+  /// instructions of one section since the last one that does not fall
+  /// through.
   enum HeldAs { Loaded, Copied, Word, Derived };
   using Held = PointerIntPair<const MCSymbol *, 2, HeldAs>;
   DenseMap<unsigned, Held> RunWrites;
   MCSectionSubPair RunSection;
-  /// The marker of a fused site, until the instruction of its site is
-  /// emitted, with how that reads its register. Its relocation is recorded
-  /// with its site, which gives its type what the instruction's form and its
-  /// unwind frame state, and Expr is the pointer it names.
-  /// Index is what COFF::SiteFactIndex states of the site, or -1, and
-  /// ThreadPointer COFF::SiteFactThreadPointer's register, or -1; IndexFact
-  /// and ThreadPointerFact are where the object writer holds those facts.
-  /// IndexedRead is COFF::SiteFactIndexedRead, and Order the marker's place
-  /// among the object's. A marker of
-  /// a derived value that follows another at its instruction waits in Behind
-  /// for its fact, which hands it to DerivedSites.
+  /// The marker of a fused site until its instruction is emitted, which
+  /// completes its type. Expr is the pointer it names; Index and
+  /// ThreadPointer are what COFF::SiteFactIndex and
+  /// COFF::SiteFactThreadPointer state, or -1, and IndexFact and
+  /// ThreadPointerFact where the writer holds those facts; Order is its place
+  /// among the object's markers. A marker of a derived value behind another
+  /// at one instruction waits in Behind for its fact.
   struct PendingMarker {
     const MCExpr *Offset = nullptr;
     const MCSymbol *Pointer;
@@ -153,9 +137,7 @@ protected:
     unsigned Order = 0;
   } FusedSite, Behind;
   /// The markers of the values a record chain derived that the next
-  /// instruction reads, each with its pointer and SiteFactIndex's code as
-  /// its Index. Such an instruction is of any form, and may carry another
-  /// marker.
+  /// instruction, of any form, reads.
   SmallVector<PendingMarker, 2> DerivedSites;
   unsigned MarkerCount = 0;
   /// Assembly stated COFF::SiteFactOnlyNextReads of the next instruction.
@@ -163,17 +145,16 @@ protected:
 
   /// What a target states of the instruction at a fused marker: the marker's
   /// type, and the bits of its COFF::SiteFactIndex and
-  /// COFF::SiteFactThreadPointer values beyond what assembly states. At a
-  /// fused index of a record chain's value, SecondStep says that the
-  /// instruction is the second of the two steps that read such a value: of
-  /// the place word's address the test of the form and not the load of the
-  /// place, of the place the load of the wide word and not the forming of the
-  /// base, and of the wide word or the key the decoding and not the rotation.
+  /// COFF::SiteFactThreadPointer values beyond what assembly states.
+  /// SecondStep says that a record chain's instruction is the second of the
+  /// two steps that read one value; FormFacts are the marker's
+  /// COFF::SiteFactForm values.
   struct FusedSiteForm {
     uint16_t Type;
     uint64_t IndexBits = 0;
     uint64_t ThreadPointerBits = 0;
     bool SecondStep = false;
+    SmallVector<uint64_t, 1> FormFacts;
   };
   /// Returns what \p Inst, which is emitted next for \p STI and reads the
   /// register of \p Site's pointer in its operand \p RegOp, states of the
@@ -185,17 +166,16 @@ protected:
     return {Site.Type};
   }
 
-  /// The instructions still to come of the site at a marker of code that the
-  /// linker may resize, and the instructions of a thread-local base's site.
+  /// The instructions still to come of a resizable site, and the number in a
+  /// thread-local base's site.
   unsigned SiteInsts = 0;
   unsigned TlsBaseInsts = 0;
   /// The sections with a site after which the linker moves the code, as
   /// COFF::relocationMovesCode says.
   SmallPtrSet<const MCSection *, 0> MovingSections;
-  /// Ends the current fragment as code the linker may resize, as an
-  /// instruction with a linker-relaxable fixup ends it, so that the assembler
-  /// resolves no distance across it. The fragments from \p From on hold the
-  /// code where padding came between.
+  /// Ends the current fragment as code the linker may resize, so that the
+  /// assembler resolves no distance across it; with padding between, the code
+  /// begins in \p From.
   void endResizableCode(MCFragment *From = nullptr);
   /// A target calls this once it has emitted an instruction, which began in
   /// \p From. \p Resizable says that the linker may resize it or the site it
@@ -203,22 +183,17 @@ protected:
   void finishInstruction(bool Resizable, MCFragment *From = nullptr);
 
   void reportMisplacedFusedSite();
-  /// Checks the fused relocation types against \p Inst, which is emitted
-  /// next for \p STI. \p Use says how it reads the register of its operand
-  /// \p RegOp in the form of a fused site, as the target describes one, which
-  /// the pending marker is to state. \p Load is the pointer it loads whole
-  /// into the register it writes, and \p IsRead says that it does as a fused
-  /// read. \p Tail says that the linker may delete a jump there once it has
-  /// made it direct, which makes a fused jump a FUSED_JUMP_TAIL.
-  /// Returns the label that is the pending marker where the site begins at
-  /// \p Inst, which a target may move with the site.
+  /// Checks the fused relocation types against \p Inst, emitted next, which
+  /// reads the register of operand \p RegOp as \p Use, loads \p Load whole
+  /// (as a fused read with \p IsRead), and with \p Tail is a jump the linker
+  /// may delete once direct. Returns the pending marker's label where the
+  /// site begins at \p Inst, which a target may move with the site.
   MCSymbol *checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
                        COFF::FusedUse Use, unsigned RegOp, const MCSymbol *Load,
                        bool IsRead, bool Tail = false);
-  /// Before checkFused, where a fused index is pending: the index of the
-  /// address of the TLS index is the access through it, and any other reads
-  /// the first or the second of the registers that \p Inst adds, as its
-  /// fact says.
+  /// Before checkFused: a pending fused index of the TLS index's address is
+  /// the access through it, and any other reads the register of the two that
+  /// \p Inst adds that its fact names.
   void selectFusedIndex(const MCInst &Inst, COFF::FusedUse &Use,
                         unsigned &RegOp) const;
 

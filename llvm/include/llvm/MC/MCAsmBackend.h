@@ -67,6 +67,10 @@ protected: // Can only create subclasses.
   // Temporary symbol used to check whether a PC-relative fixup is resolved.
   MCSymbol *PCRelTemp = nullptr;
 
+  /// A label difference the linker may change is a fixup, in DWARF line and
+  /// CFA programs and LEB128 values, for a target that states such spans.
+  bool StatesLayoutDeltas = false;
+
   /// Implement relaxDwarfLineAddr for a linker relaxation target: encode an
   /// address delta that is not an assemble-time constant with
   /// DW_LNS_fixed_advance_pc or DW_LNE_set_address and a data fixup.
@@ -188,16 +192,16 @@ public:
   // Return false to use default handling. Otherwise, set `Size` to the number
   // of padding bytes.
   virtual bool relaxAlign(MCFragment &F, unsigned &Size) { return false; }
-  virtual bool relaxDwarfLineAddr(MCFragment &) const { return false; }
-  virtual bool relaxDwarfCFA(MCFragment &) const { return false; }
+  virtual bool relaxDwarfLineAddr(MCFragment &F) const {
+    return StatesLayoutDeltas && relaxDwarfLineAddrWithFixup(F);
+  }
+  virtual bool relaxDwarfCFA(MCFragment &F) const;
   virtual bool relaxSFrameCFA(MCFragment &) const { return false; }
 
   // Defined by linker relaxation targets to possibly emit LEB128 relocations
   // and set Value at the relocated location.
-  virtual std::pair<bool, bool> relaxLEB128(MCFragment &,
-                                            int64_t &Value) const {
-    return std::make_pair(false, false);
-  }
+  virtual std::pair<bool, bool> relaxLEB128(MCFragment &F,
+                                            int64_t &Value) const;
 
   /// @}
 

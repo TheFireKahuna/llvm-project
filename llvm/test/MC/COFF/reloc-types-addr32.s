@@ -14,15 +14,14 @@
 // MSVC: IMAGE_REL_AMD64_ADDR32 g
 
 // An instruction that takes the address into a register, or compares or
-// tests it against one, is ADDR32_REG, 0xE000: the register, plus 128 times
-// a code of the operation and its encoding. A mov to 32 bits in its short
-// form is 11, a mov that sign-extends to 64 bits 10, a cmp 7, a test 8, and
-// the lea of the address alone 21.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58242)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58371)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58753)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58634)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (60038)
+// tests it against one, is ADDR32_REG, 0xE000: the register, 64 where it
+// overwrites every flag, 128 where it writes the whole register, and 256
+// times the bytes before the field. Its load form is a SiteForm.
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57922)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57923)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57729)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58250)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58246)
   cmpl $g, %edx
   testl $g, %ebx
   movl $g, %ecx
@@ -31,7 +30,7 @@
 
 // Its number says, with 64, that the instruction after it overwrites every
 // flag.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58817)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57793)
   movl $g, %ecx
   testl %eax, %eax
 

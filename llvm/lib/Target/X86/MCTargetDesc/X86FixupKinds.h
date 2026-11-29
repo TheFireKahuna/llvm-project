@@ -42,9 +42,6 @@ enum Fixups {
   reloc_riprel_4byte_imm4,                   // on COFF
   // On Windows Itanium and NT-POSIX, whose relocation types state the form of
   // the instruction:
-  reloc_riprel_4byte_call,   // call *sym(%rip), after any prefixes
-  reloc_riprel_4byte_test,   // cmpq $0, sym@FUSED(%rip)
-  reloc_tail_4byte_pcrel,    // 32-bit jmp that no unwind frame covers
   // Marker
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind,

@@ -84,6 +84,14 @@ bool is32BitMemOperand(const MCInst &MI, unsigned Op);
 /// through the operand, or 0 where the operand states no size.
 unsigned getMemOperandBytes(unsigned Opcode, unsigned Op);
 
+/// An instruction that takes a 32-bit absolute address into or against a
+/// register, a lea of it among them, and the one reading it from memory.
+struct Addr32Op {
+  uint16_t Opcode, Load;
+  bool Lea, SetsFlags, RegFree;
+};
+const Addr32Op *getAddr32Op(unsigned Opcode);
+
 /// \param Op operand # of the memory operand.
 ///
 /// \returns true if the specified instruction has a 64-bit memory operand.
@@ -91,15 +99,7 @@ unsigned getMemOperandBytes(unsigned Opcode, unsigned Op);
 bool is64BitMemOperand(const MCInst &MI, unsigned Op);
 #endif
 
-/// X86 can reduce the bytes of NOP by padding instructions with prefixes to
-/// get a better peformance in some cases. Here, we determine which prefix is
-/// the most suitable.
-///
-/// If the instruction has a segment override prefix, use the existing one.
-/// If the target is 64-bit, use the CS.
-/// If the target is 32-bit,
-///   - If the instruction has a ESP/EBP base register, use SS.
-///   - Otherwise use DS.
+/// The prefix that pads \p Inst without changing what it does.
 uint8_t determinePaddingPrefix(const MCInst &Inst, const MCInstrInfo &MCII,
                                const MCSubtargetInfo &STI);
 

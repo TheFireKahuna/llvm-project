@@ -3678,12 +3678,13 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   // repz repnz <insn>    ; GAS errors for the use of two similar prefixes
   // lock addq %rax, %rbx ; Destination operand must be of memory type
   // xacquire <insn>      ; xacquire must be accompanied by 'lock'
-  bool IsPrefix = StringSwitch<bool>(Name)
-                      .Cases({"cs", "ds", "es", "fs", "gs", "ss"}, true)
-                      .Cases({"data32", "data16", "addr32", "addr16"}, true)
-                      .Cases({"xacquire", "xrelease"}, true)
-                      .Cases({"acquire", "release"}, isParsingIntelSyntax())
-                      .Default(false);
+  bool IsPrefix =
+      StringSwitch<bool>(Name)
+          .Cases({"cs", "ds", "es", "fs", "gs", "ss"}, true)
+          .Cases({"data32", "data16", "addr32", "addr16"}, true)
+          .Cases({"xacquire", "xrelease"}, true)
+          .Cases({"acquire", "release"}, isParsingIntelSyntax())
+          .Default(false);
 
   // As GNU as does, rex64 before an instruction sets REX.W in the
   // instruction's own REX prefix rather than being a byte of its own, which a

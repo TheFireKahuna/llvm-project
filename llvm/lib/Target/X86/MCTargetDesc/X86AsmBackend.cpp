@@ -170,7 +170,8 @@ public:
   bool relaxAlign(MCFragment &F, unsigned &Size) override;
   bool keepLoop(MCFragment &F, bool Moves, unsigned &Size);
   void stateAlign(MCFragment &F, Align Alignment, unsigned Mode) const;
-  bool compacts(const MCSection &Sec) const;
+  bool stateSpan(const MCFragment &F, const MCFixup &Fixup, bool States,
+                 bool IsJump);
 
   bool padInstructionViaRelaxation(MCFragment &RF, MCCodeEmitter &Emitter,
                                    unsigned &RemainingSize) const;
@@ -263,6 +264,69 @@ static bool isFirstMacroFusibleInst(const MCInst &Inst,
   X86::FirstMacroFusionInstKind FIK =
       X86::classifyFirstOpcodeInMacroFusion(Inst.getOpcode());
   return FIK != X86::FirstMacroFusionInstKind::Invalid;
+}
+
+/// X86 can reduce the bytes of NOP by padding instructions with prefixes to
+/// get a better peformance in some cases. Here, we determine which prefix is
+/// the most suitable.
+///
+/// If the instruction has a segment override prefix, use the existing one.
+/// If the target is 64-bit, use the CS.
+/// If the target is 32-bit,
+///   - If the instruction has a ESP/EBP base register, use SS.
+///   - Otherwise use DS.
+uint8_t X86_MC::determinePaddingPrefix(const MCInst &Inst,
+                                       const MCInstrInfo &MCII,
+                                       const MCSubtargetInfo &STI) {
+  assert((STI.hasFeature(X86::Is32Bit) || STI.hasFeature(X86::Is64Bit)) &&
+         "Prefixes can be added only in 32-bit or 64-bit mode.");
+  const MCInstrDesc &Desc = MCII.get(Inst.getOpcode());
+  uint64_t TSFlags = Desc.TSFlags;
+
+  // Determine where the memory operand starts, if present.
+  int MemoryOperand = X86II::getMemoryOperandIdx(Desc);
+
+  MCRegister SegmentReg;
+  if (MemoryOperand >= 0) {
+    // Check for explicit segment override on memory operand.
+    SegmentReg = Inst.getOperand(MemoryOperand + X86::AddrSegmentReg).getReg();
+  }
+
+  switch (TSFlags & X86II::FormMask) {
+  default:
+    break;
+  case X86II::RawFrmDstSrc: {
+    // Check segment override opcode prefix as needed (not for %ds).
+    if (Inst.getOperand(2).getReg() != X86::DS)
+      SegmentReg = Inst.getOperand(2).getReg();
+    break;
+  }
+  case X86II::RawFrmSrc: {
+    // Check segment override opcode prefix as needed (not for %ds).
+    if (Inst.getOperand(1).getReg() != X86::DS)
+      SegmentReg = Inst.getOperand(1).getReg();
+    break;
+  }
+  case X86II::RawFrmMemOffs: {
+    // Check segment override opcode prefix as needed.
+    SegmentReg = Inst.getOperand(1).getReg();
+    break;
+  }
+  }
+
+  if (SegmentReg)
+    return X86::getSegmentOverridePrefixForReg(SegmentReg);
+
+  if (STI.hasFeature(X86::Is64Bit))
+    return X86::CS_Encoding;
+
+  if (MemoryOperand >= 0) {
+    unsigned BaseRegNum = MemoryOperand + X86::AddrBaseReg;
+    MCRegister BaseReg = Inst.getOperand(BaseRegNum).getReg();
+    if (BaseReg == X86::ESP || BaseReg == X86::EBP)
+      return X86::SS_Encoding;
+  }
+  return X86::DS_Encoding;
 }
 
 /// Check if the two instructions will be macro-fused on the target cpu.
@@ -407,10 +471,8 @@ void X86_MC::emitInstruction(MCObjectStreamer &S, const MCInst &Inst,
   Backend.emitInstructionEnd(S, Inst, Part);
 }
 
-/// Begin an instruction of a fused site. The linker rewrites the site in
-/// place, so no padding enters it and none lengthens one of its
-/// instructions: a BoundaryAlignFragment for its call or jmp goes before the
-/// whole site, and \p Marker, where the site has one, follows it.
+/// Begins an instruction of a fused site, which no padding enters: a
+/// BoundaryAlign for its branch goes before the whole site and \p Marker.
 void X86AsmBackend::emitFusedSiteBegin(MCObjectStreamer &OS, const MCInst &Inst,
                                        const MCSubtargetInfo &STI,
                                        unsigned Part, MCSymbol *Marker) {
@@ -418,9 +480,8 @@ void X86AsmBackend::emitFusedSiteBegin(MCObjectStreamer &OS, const MCInst &Inst,
   if (!(Part & X86_MC::FSP_First))
     return;
   PendingBA = nullptr;
-  // A site that begins with the load of its target is a call's. One that
-  // begins with a test ends with a jcc, which fuses with the test of a
-  // register and not with the compare of a pointer in memory.
+  // A site's branch is a call after a load, and a jcc after a test or a
+  // compare, of which only the register test fuses.
   unsigned Type = 0;
   switch (Inst.getOpcode()) {
   case X86::MOV64rm:
@@ -631,6 +692,8 @@ std::optional<MCFixupKind> X86AsmBackend::getFixupKind(StringRef Name) const {
   return MCAsmBackend::getFixupKind(Name);
 }
 
+static unsigned getFixupKindSize(unsigned Kind);
+
 MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
   const static MCFixupKindInfo Infos[X86::NumTargetFixupKinds] = {
       // clang-format off
@@ -648,9 +711,6 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"reloc_riprel_4byte_imm1", 0, 32, 0},
       {"reloc_riprel_4byte_imm2", 0, 32, 0},
       {"reloc_riprel_4byte_imm4", 0, 32, 0},
-      {"reloc_riprel_4byte_call", 0, 32, 0},
-      {"reloc_riprel_4byte_test", 0, 32, 0},
-      {"reloc_tail_4byte_pcrel", 0, 32, 0},
       // clang-format on
   };
 
@@ -661,14 +721,8 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 
   if (Kind < FirstTargetFixupKind)
     return MCAsmBackend::getFixupKindInfo(Kind);
-  // A kind that states its instruction's form has a field of 32 bits, but a
-  // jump that the assembler left at 8 and a mov of a 64-bit address.
-  if (uint16_t Family = X86::getSiteFamily(Kind))
-    return {"reloc_site", 0,
-            uint8_t(Family == COFF::IMAGE_REL_LLVM_JUMP8        ? 8
-                    : Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? 64
-                                                                : 32),
-            0};
+  if (X86::getSiteFamily(Kind))
+    return {"reloc_site", 0, uint8_t(8 * getFixupKindSize(Kind)), 0};
 
   assert(unsigned(Kind - FirstTargetFixupKind) < X86::NumTargetFixupKinds &&
          "Invalid kind!");
@@ -677,6 +731,7 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 }
 
 static unsigned getFixupKindSize(unsigned Kind) {
+  // 32 bits but for a short jump and a 64-bit address.
   if (uint16_t Family = X86::getSiteFamily(Kind))
     return Family == COFF::IMAGE_REL_LLVM_JUMP8        ? 1
            : Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? 8
@@ -697,9 +752,6 @@ static unsigned getFixupKindSize(unsigned Kind) {
   case X86::reloc_riprel_4byte_imm1:
   case X86::reloc_riprel_4byte_imm2:
   case X86::reloc_riprel_4byte_imm4:
-  case X86::reloc_riprel_4byte_call:
-  case X86::reloc_riprel_4byte_test:
-  case X86::reloc_tail_4byte_pcrel:
   case X86::reloc_riprel_4byte_relax:
   case X86::reloc_riprel_4byte_relax_rex:
   case X86::reloc_riprel_4byte_relax_rex2:
@@ -727,10 +779,8 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
                                                  MCFixup &Fixup,
                                                  MCValue &Target, uint64_t &) {
   if (Fixup.isPCRel()) {
-    // The variable part of a relaxable fragment holds a jump whose width the
-    // assembler chooses. On Windows Itanium and NT-POSIX its relocation states
-    // that width, which the linker may change, and whether it is a jmp or a
-    // jcc and of which condition.
+    // A relaxable jump's type states its width, which the linker may change,
+    // and the jmp or jcc and condition.
     if (F.getKind() == MCFragment::FT_Relaxable &&
         Fixup.getOffset() >= F.getFixedSize() && STI.hasFeature(X86::Is64Bit) &&
         STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
@@ -775,6 +825,32 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
   return {};
 }
 
+// States \p Fixup's 8- or 32-bit field as a span where its section states
+// spans; a jump whose width is the linker's states its op.
+bool X86AsmBackend::stateSpan(const MCFragment &F, const MCFixup &Fixup,
+                              bool States, bool IsJump) {
+  unsigned Size = getFixupKindSize(Fixup.getKind());
+  if (!States || (Size != 1 && Size != 4))
+    return false;
+  uint16_t Family = X86::getSiteFamily(Fixup.getKind());
+  unsigned After = Fixup.getKind() == X86::reloc_riprel_4byte_imm1   ? 1
+                   : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
+                   : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
+                   : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
+                       ? COFF::getRel32Insn(X86::getSiteType(Fixup.getKind()))
+                             .After
+                       : 0;
+  static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
+      .addSpan(F, Fixup, *F.getParent(),
+               IsJump      ? COFF::SpanJump32
+               : Size == 1 ? COFF::SpanRel8
+                           : COFF::SpanRel32 + After,
+               IsJump && Family == COFF::IMAGE_REL_LLVM_JUMP32
+                   ? X86::getSiteType(Fixup.getKind()) - Family
+                   : 0);
+  return true;
+}
+
 void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                const MCValue &Target, uint8_t *Data,
                                uint64_t Value, bool IsResolved) {
@@ -782,10 +858,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // - GAS doesn't emit a relocation for call local@plt; local:.
   if (Target.getSpecifier())
     IsResolved = false;
-  // The field of a load of a pointer holds no offset, and its fixup is of the
-  // pointer less the four bytes of the field. What the assembler added to
-  // that states the load to the linker, which reads it only from a
-  // relocation.
+  // A pointer load's field holds no offset: what was added to it states the
+  // load, which the linker reads only from the relocation.
   uint16_t Family = X86::getSiteFamily(Fixup.getKind());
   if (int64_t States = Target.getConstant() + 4;
       IsResolved && States &&
@@ -795,69 +869,36 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     return applyFixup(F, Fixup,
                       MCValue::get(Target.getAddSym(), Target.getSubSym(), -4),
                       Data, Value - States, IsResolved);
-  // The linker may change a distance the assembler resolved across code that
-  // it resizes, so the object states the field. A jump of a width the
-  // assembler chose keeps its relocation. An 8-bit field is the span from a
-  // label at the end of its instruction, so that no opcode need be read. Any
-  // other field keeps its value under a marker that names a label at its
-  // target.
-  // In a section the linker only compacts, a span states the field instead:
-  // its instruction ends with it, or with the immediate after it. There a
-  // jump in a fragment that is the linker's to resize is one whose width the
-  // linker chooses, whatever its distance spans: the fragment of a jmp that
-  // may be deleted is the linker's too, but that jmp is in no such section.
+  // A distance across code the linker resizes is stated: a jump of the
+  // assembler's width keeps its relocation, an 8-bit field is a span from a
+  // label at its instruction's end, any other a marker naming its target. In
+  // a compacted section a span states it, and a jump in the linker's
+  // fragment is one whose width it chooses.
   bool States = F.getParent()->isLinkerRelaxable() &&
                 static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
                     .statesSpans(*F.getParent());
   bool IsJump = States && F.isLinkerRelaxable() &&
                 F.getKind() == MCFragment::FT_Relaxable &&
                 (Family == COFF::IMAGE_REL_LLVM_JUMP32 ||
-                 Fixup.getKind() == X86::reloc_tail_4byte_pcrel);
-  // The je or jne that reads a fused test keeps its relocation, by which the
-  // linker finds it and from which it has its width and condition.
+                 Family == COFF::IMAGE_REL_LLVM_BRANCH_TAIL);
+  // The jcc reading a fused test keeps its relocation, for the linker.
   bool IsTestJump = F.getKind() == MCFragment::FT_Relaxable &&
                     (F.getInst().getFlags() & X86::IP_TEST_JUMP);
-  auto StatesSpan = [&] {
-    auto &W = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
-    unsigned Size = getFixupKindSize(Fixup.getKind());
-    if (!States || (Size != 1 && Size != 4))
-      return false;
-    unsigned After = Fixup.getKind() == X86::reloc_riprel_4byte_imm1   ? 1
-                     : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
-                     : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
-                     : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
-                         ? COFF::getRel32Insn(X86::getSiteType(Fixup.getKind()))
-                               .After
-                         : 0;
-    // A jump whose width is the linker's states whether it is a jmp or a
-    // jcc and of which condition; one through a pointer is a jmp.
-    W.addSpan(F, Fixup, *F.getParent(),
-              IsJump      ? COFF::SpanJump32
-              : Size == 1 ? COFF::SpanRel8
-                          : COFF::SpanRel32 + After,
-              IsJump && Family == COFF::IMAGE_REL_LLVM_JUMP32
-                  ? X86::getSiteType(Fixup.getKind()) - Family
-                  : 0);
-    return true;
-  };
-  // A jump to another section whose width is the linker's keeps its
-  // relocation beside the span, as does one through a pointer that the
-  // linker may write as such a jump.
+  // So does one to another section whose width is the linker's, and one
+  // through a pointer the linker may make such a jump.
   if (!IsResolved && States && F.isLinkerRelaxable() &&
       (IsJump || Family == COFF::IMAGE_REL_LLVM_MEM_JUMP ||
-       Family == COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL)) {
-    IsJump = true;
-    StatesSpan();
-  }
+       Family == COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL))
+    stateSpan(F, Fixup, States, true);
   if (IsResolved && Fixup.isPCRel() &&
       (IsJump || IsTestJump || !isPCRelFixupResolved(Target.getAddSym(), F)) &&
-      !StatesSpan()) {
+      !stateSpan(F, Fixup, States, IsJump)) {
     unsigned Kind = Fixup.getKind();
     if (Family == COFF::IMAGE_REL_LLVM_JUMP8 ||
-        Family == COFF::IMAGE_REL_LLVM_JUMP32)
-      Kind = X86::reloc_tail_4byte_pcrel;
+        Family == COFF::IMAGE_REL_LLVM_JUMP32 ||
+        Family == COFF::IMAGE_REL_LLVM_BRANCH_TAIL)
+      Kind = FK_Data_2;
     switch (Kind) {
-    case X86::reloc_tail_4byte_pcrel:
     case FK_Data_2:
       IsResolved = false;
       break;
@@ -914,15 +955,6 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     Data[i] = uint8_t(Value >> (i * 8));
 }
 
-// Whether Sec is one whose code a Windows Itanium or NT-POSIX linker only
-// compacts, whose object may state spans of it.
-bool X86AsmBackend::compacts(const MCSection &Sec) const {
-  return STI.hasFeature(X86::Is64Bit) &&
-         STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
-         static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
-             .Spans.count({&Sec, &Sec});
-}
-
 bool X86AsmBackend::mayNeedRelaxation(unsigned Opcode,
                                       ArrayRef<MCOperand> Operands,
                                       const MCSubtargetInfo &STI) const {
@@ -932,13 +964,10 @@ bool X86AsmBackend::mayNeedRelaxation(unsigned Opcode,
           Operands[Operands.size() - 1 - SkipOperands].isExpr());
 }
 
-// The size of the loop whose alignment F is, from the last alignment stated
-// for it to its end, or 0 where a cache line cannot keep it: one of more than
-// half a line, or one that holds other than instructions whose length is the
-// assembler's or a jump's, or with Compacts the linker's to take from only,
-// as the load of a pointer for a call is in a section that states spans. A
-// loop that ends within it and states its own end is not padded where this
-// one is kept.
+// The size of F's loop from its last alignment to its end, or 0 where a line
+// cannot keep it: over 32 bytes, or holding other than instructions of the
+// assembler's or a jump's length (with Compacts, of the linker's to shorten
+// only). A loop ending within it is not padded where this one is kept.
 static unsigned getLoopSize(const MCFragment &F, bool Compacts) {
   const MCSymbol &End = *F.getAlignLoopEnd();
   const MCFragment *I = F.getNext();
@@ -986,12 +1015,9 @@ bool X86AsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &F,
                         ? Asm->getBundleAlign().value()
                         : 0;
     // In a section that states spans, a jump within it is short where it
-    // reaches in every link: the linker redoes the padding of an ALIGN
-    // relocation where bytes before it went, which may add what the padding
-    // lacks of its most to a distance across it. One that reaches in some
-    // link is long and the linker's to narrow: between it and its target the
-    // linker may take all padding, five bytes at the load of a pointer for a
-    // call, and four at such a jump.
+    // reaches in every link, which redone ALIGN padding may lengthen, and
+    // long and the linker's to narrow where it reaches in some, the linker
+    // taking all padding, five bytes at a call's load and four at a jump.
     const MCSymbol *To = Target.getAddSym();
     MCSection *Sec = F.getParent();
     bool States =
@@ -1004,8 +1030,7 @@ bool X86AsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &F,
       bool Back = To->getFragment()->getLayoutOrder() <= F.getLayoutOrder();
       const MCFragment *I = Back ? To->getFragment() : F.getNext(),
                        *E = Back ? &F : To->getFragment();
-      // The bytes that stay between the two in every link put the target out
-      // of reach once they are more than a short jump spans.
+      // Stop once the bytes that stay put the target out of reach.
       for (int64_t Stay = Back ? -int64_t(To->getOffset()) : To->getOffset();
            I != E && Stay <= 128; I = I->getNext()) {
         int64_t Goes = 0;
@@ -1056,9 +1081,8 @@ void X86AsmBackend::relaxInstruction(MCInst &Inst,
   Inst.setOpcode(RelaxedOp);
 }
 
-// States padding that is the linker's to redo: an ALIGN relocation at the
-// padding, the variable part of F, packs the alignment, the longest
-// no-operation and, from bit 9, the mode into its index.
+// States padding for the linker to redo: an ALIGN whose index packs the
+// alignment, the longest nop and, from bit 9, the mode.
 void X86AsmBackend::stateAlign(MCFragment &F, Align Alignment,
                                unsigned Mode) const {
   F.setVarFixups({MCFixup::create(
@@ -1071,33 +1095,29 @@ void X86AsmBackend::stateAlign(MCFragment &F, Align Alignment,
   F.setLinkerRelaxable();
 }
 
-// Keeps the loop whose alignment F is within a cache line where a line can
-// keep it, in a Windows Itanium or NT-POSIX object. Its section stays 16-byte
-// aligned and is barred from the places 16 bytes apart within a line at which
-// the loop would cross one; the linker places it. Before the first site the
-// linker may resize the assembler bars, and pads only where no place is left,
-// by the least that leaves one. Behind it the linker bars, by the loops the
-// object lists while they leave a place in every link: one of at most 17
-// bytes bars one place and a larger one two. Every later loop takes an ALIGN
-// in line mode, bit 18 of the mode above the loop's size less one: padding of
-// that size, which the linker cuts to the least that leaves a place.
+// Keeps F's loop within a cache line where one can. Its section stays 16-byte
+// aligned and barred from the 16-byte places where the loop would cross a
+// line, for the linker to place. Before the first resizable site the
+// assembler bars and pads by the least that leaves a place; after it the
+// linker bars by the loops listed while each link keeps a place (one place
+// for 17 bytes or fewer, else two), and each later loop takes a line-mode
+// ALIGN (bit 18 above its size less one) that the linker cuts to fit.
 bool X86AsmBackend::keepLoop(MCFragment &F, bool Moves, unsigned &Size) {
   MCSection &Sec = *F.getParent();
   if (!STI.hasFeature(X86::Is64Bit) ||
       !STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
     return false;
-  WinCOFFObjectWriter::LinePlace &P =
-      static_cast<WinCOFFObjectWriter &>(Asm->getWriter()).LinePlaces[&Sec];
+  auto &W = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
+  WinCOFFObjectWriter::LinePlace &P = W.LinePlaces[&Sec];
   // A layout pass comes to the alignments of a section in their order.
   if (F.getLayoutOrder() <= P.Order)
     P = {};
   P.Order = F.getLayoutOrder();
-  unsigned Loop = getLoopSize(F, compacts(Sec));
+  unsigned Loop = getLoopSize(F, W.Spans.count({&Sec, &Sec}));
   if (!Loop)
     return false;
   Size = 0;
-  // The last alignment of a loop places it, and a loop within one that is
-  // kept is kept with it.
+  // A loop's last alignment places it; a loop within a kept one is kept.
   uint64_t At = Asm->getFragmentOffset(F) + F.getFixedSize();
   const MCFragment *Next = F.getNext();
   if ((Next->getKind() == MCFragment::FT_Align && !Next->getFixedSize() &&
@@ -1132,9 +1152,8 @@ bool X86AsmBackend::keepLoop(MCFragment &F, bool Moves, unsigned &Size) {
   return true;
 }
 
-// In a section the linker resizes, alignment after the first instruction it
-// may resize is the linker's to redo, but one of a byte, which pads nothing.
-// The mode is the most bytes to skip, 0 for any number.
+// Alignment after the first resizable instruction is the linker's to redo,
+// but a byte's; the mode is the most bytes to skip, 0 for any.
 bool X86AsmBackend::relaxAlign(MCFragment &F, unsigned &Size) {
   bool Moves = F.getLayoutOrder() > F.getParent()->firstLinkerRelaxable();
   // A layout pass decides a loop's padding anew, as its own ALIGN or none.
@@ -1374,9 +1393,8 @@ bool X86AsmBackend::finishLayout() const {
   if (Asm->isBundlingEnabled())
     return TargetPrefixMax != 0 && optimizeBundleNops(*Asm);
 
-  // In a section the linker resizes, padding that keeps a branch within a
-  // boundary is the linker's to redo. The mode is bit 12 and, above it, the
-  // length of the instructions that follow the padding, which fits 5 bits.
+  // Branch-boundary padding in a resized section is the linker's to redo:
+  // mode bit 12, above it the 5-bit length of what follows the padding.
   for (MCSection &Sec : *Asm) {
     if (!Sec.isLinkerRelaxable())
       continue;
@@ -1617,7 +1635,10 @@ class WindowsX86AsmBackend : public X86AsmBackend {
 public:
   WindowsX86AsmBackend(const X86MCOptions &CLOpts, const Target &T,
                        bool is64Bit, const MCSubtargetInfo &STI)
-      : X86AsmBackend(CLOpts, T, STI), Is64Bit(is64Bit) {}
+      : X86AsmBackend(CLOpts, T, STI), Is64Bit(is64Bit) {
+    StatesLayoutDeltas =
+        STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
+  }
 
   std::optional<MCFixupKind> getFixupKind(StringRef Name) const override {
     // On x86-64 .reloc also states the native types that mark a place and
@@ -1639,38 +1660,6 @@ public:
         .Case("secrel32", FK_SecRel_4)
         .Case("secidx", FK_SecRel_2)
         .Default(MCAsmBackend::getFixupKind(Name));
-  }
-
-  // On Windows Itanium and NT-POSIX a label difference the linker may change
-  // is a fixup, which the object writer records as a span.
-  bool relaxDwarfLineAddr(MCFragment &F) const override {
-    return getContext()
-               .getTargetTriple()
-               .isWindowsItaniumOrNTPOSIXEnvironment() &&
-           relaxDwarfLineAddrWithFixup(F);
-  }
-  bool relaxDwarfCFA(MCFragment &F) const override {
-    return getContext()
-               .getTargetTriple()
-               .isWindowsItaniumOrNTPOSIXEnvironment() &&
-           relaxDwarfCFAWithFixups(
-               F, 8,
-               [&](unsigned Bits, unsigned Offset,
-                   SmallVectorImpl<MCFixup> &Fixups) {
-                 Fixups.push_back(
-                     MCFixup::create(Offset, &F.getDwarfAddrDelta(),
-                                     MCFixup::getDataKindForSize(Bits / 8)));
-               });
-  }
-  std::pair<bool, bool> relaxLEB128(MCFragment &F,
-                                    int64_t &Value) const override {
-    if (!getContext()
-             .getTargetTriple()
-             .isWindowsItaniumOrNTPOSIXEnvironment() ||
-        !F.getLEBValue().evaluateKnownAbsolute(Value, *Asm))
-      return {false, false};
-    F.setVarFixups({MCFixup::create(0, &F.getLEBValue(), FK_Data_leb128)});
-    return {true, false};
   }
 
   std::unique_ptr<MCObjectTargetWriter>

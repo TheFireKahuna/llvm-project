@@ -9,16 +9,6 @@
 // Every relocation type of an ARM64 object, in AMD64.def's form. A site is one
 // instruction, of four bytes, but where After says otherwise.
 //
-// What the numbers of a family state, M being a number less the family's
-// first:
-//   FUSED_READ: nothing; M is 0.
-//   FUSED_ACCESS: getArm64AccessKind in bits 0 to 2 of M, and bit 3 where the
-//     instruction directly before it is a fused read of the same pointer into
-//     the register it reads.
-//   FUSED_INDEX: getArm64IndexKind.
-//   FUSED_WORD: 0 to 2 for the words at 0, 8 and 12, plus 3 where only fused
-//     indexes read the word.
-//
 //===----------------------------------------------------------------------===//
 
 #ifndef COFF_RELOC
@@ -95,6 +85,7 @@ COFF_LLVM_ROW(TPOFF_HIGH12A_FOLD,      Imm12,    TpOff,  Hi12,  0, None,   Resiz
 COFF_LLVM_ROW(TPOFF_LOW12A_NC_FOLD,    Imm12,    TpOff,  Lo12,  0, None,   Resizes | Wraps, Field, 0, 8)
 COFF_LLVM_ROW(DTPOFF_LOW12A_FOLD,      Imm12,    SecRel, Whole, 0, None,   Resizes, Field, 0, 8)
 COFF_LLVM_ROW(TPOFF_LOW12A_FOLD,       Imm12,    TpOff,  Whole, 0, None,   Resizes, Field, 0, 8)
+COFF_LLVM_ROW(LDR_LITERAL,             Br19,     PC,     Whole, 0, None,   Address, Field, 0, 4)
 COFF_LLVM_FAMILY_ROW(FUSED_READ,   1,  Imm12Ldr, RVA,    Lo12,  0, None,   Resizes | Moves | Fused | Wraps, Read, 0, 4)
 COFF_LLVM_FAMILY_ROW(FUSED_WORD,   6,  None,     None,   Whole, 0, Access, Resizes | Fused, Use, 0, 4)
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS, 16, None,     None,   Whole, 0, Access, Fused, Use, 0, 4)

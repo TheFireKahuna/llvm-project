@@ -2567,6 +2567,7 @@ constexpr EnumStringDef<COFF::LinkRecordKind> LinkRecordKindDefs[] = {
     {{"Sections"}, COFF::LinkRecordSections},
     {{"Contracts"}, COFF::LinkRecordContracts},
     {{"Spans"}, COFF::LinkRecordSpans},
+    {{"SiteForms"}, COFF::LinkRecordSiteForms},
     {{"Images"}, COFF::LinkRecordImages},
     {{"Overrides"}, COFF::LinkRecordOverrides},
     {{"ImageCode"}, COFF::LinkRecordImageCode},
@@ -2687,6 +2688,28 @@ void COFFDumper::printCOFFLinkRecords() {
                     else
                       OS << (SpanKind ? " REL32\n" : " REL8\n");
                   }
+                }
+                return C.takeError();
+              }
+              if (Kind == COFF::LinkRecordSiteForms) {
+                DataExtractor Data(Payload, /*IsLittleEndian=*/true);
+                DataExtractor::Cursor C(0);
+                for (uint64_t N = Data.getULEB128(C); C && N; --N) {
+                  raw_ostream &OS = W.startLine();
+                  for (uint64_t P = Data.getULEB128(C); C && P; --P) {
+                    uint64_t Tag = Data.getULEB128(C);
+                    if (Tag == COFF::SiteFormBytes)
+                      for (uint8_t Byte : Data.getBytes(C, Data.getULEB128(C)))
+                        OS << format("%02x ", Byte);
+                    else if (Tag == COFF::SiteFormTail)
+                      OS << "tail " << Data.getULEB128(C) << ' ';
+                    else
+                      OS << (Tag == COFF::SiteFormPCRel32       ? "pc"
+                             : Tag == COFF::SiteFormWordPCRel32 ? "word"
+                                                                : "abs")
+                         << '(' << Data.getSLEB128(C) << ") ";
+                  }
+                  OS << "\n";
                 }
                 return C.takeError();
               }

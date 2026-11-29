@@ -13,13 +13,13 @@
 // of a thread-local's offset word which of the two it is and its register;
 // and the test of a register for zero that REX2 makes four bytes.
 
-// LEA is 0x8200, MEM_LOAD 0x8280 and MEM_LOAD_OFF 0x8380.
+// LEA is 0x8200, MEM_LOAD 0xF000 and MEM_LOAD_OFF 0x8380.
 // CHECK:      Section ({{[0-9]+}}) .text {
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33281)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33289)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33329)
-// CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (33408)
-// CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (33456)
+// CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (61440)
+// CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (61488)
 // CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33666)
   leaq g(%rip), %rcx
   leaq g(%rip), %r9
@@ -66,7 +66,7 @@
 
 // The test of r16 is four bytes, and the je after a fused test keeps its
 // relocation.
-// CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (33456)
+// CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD (61488)
 // CHECK:      Type: IMAGE_REL_LLVM_FUSED_TEST_P1 (32830)
 // CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33861)
   movq __imp_f(%rip), %r16
@@ -85,7 +85,7 @@
 // CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33734)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA_NARROW (34114)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (33472)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (61696)
 // CHECK:      }
   .section .text$m,"xr"
   leaq g+16(%rip), %rbx

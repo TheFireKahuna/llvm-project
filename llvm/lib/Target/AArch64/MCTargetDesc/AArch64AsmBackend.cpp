@@ -470,7 +470,8 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
       !isPCRelFixupResolved(Target.getAddSym(), F))
     IsResolved = false;
   // A distance in instructions: a compressed jump table's entry, or the low
-  // 18 bits of an unwind record's word.
+  // 18 bits of an unwind record's word, which is written as assembled where
+  // the assembler folded it.
   bool IsWordSpan =
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN8_W) ||
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN16_W) ||
@@ -496,11 +497,8 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     if (IsAdd ? !isUInt<12>(Value) : !isInt<12>(Target.getConstant()))
       getContext().reportError(Fixup.getLoc(), "fixup value out of range");
   } else if (!Target.isAbsolute() || !IsWordSpan) {
-    // A distance in instructions that the assembler folded has no relocation.
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   }
-  // A distance in instructions that the assembler folded is written as
-  // assembled.
   if (IsWordSpan) {
     COFF::RelocField F = COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64,
                                            getCOFFRelocType(Kind))
@@ -872,38 +870,13 @@ namespace {
 class COFFAArch64AsmBackend : public AArch64AsmBackend {
 public:
   COFFAArch64AsmBackend(const Target &T, const Triple &TheTriple)
-      : AArch64AsmBackend(T, TheTriple, /*IsLittleEndian*/ true) {}
-
-  // On Windows Itanium and NT-POSIX a label difference the linker may change
-  // is a fixup, which the object writer records as a span.
-  bool relaxDwarfLineAddr(MCFragment &F) const override {
-    return TheTriple.isWindowsItaniumOrNTPOSIXEnvironment() &&
-           relaxDwarfLineAddrWithFixup(F);
-  }
-  bool relaxDwarfCFA(MCFragment &F) const override {
-    return TheTriple.isWindowsItaniumOrNTPOSIXEnvironment() &&
-           relaxDwarfCFAWithFixups(
-               F, 8,
-               [&](unsigned Bits, unsigned Offset,
-                   SmallVectorImpl<MCFixup> &Fixups) {
-                 Fixups.push_back(
-                     MCFixup::create(Offset, &F.getDwarfAddrDelta(),
-                                     MCFixup::getDataKindForSize(Bits / 8)));
-               });
-  }
-  std::pair<bool, bool> relaxLEB128(MCFragment &F,
-                                    int64_t &Value) const override {
-    if (!TheTriple.isWindowsItaniumOrNTPOSIXEnvironment() ||
-        !F.getLEBValue().evaluateKnownAbsolute(Value, *Asm))
-      return {false, false};
-    F.setVarFixups({MCFixup::create(0, &F.getLEBValue(), FK_Data_leb128)});
-    return {true, false};
+      : AArch64AsmBackend(T, TheTriple, /*IsLittleEndian*/ true) {
+    StatesLayoutDeltas = TheTriple.isWindowsItaniumOrNTPOSIXEnvironment();
   }
 
   // A PC-relative field that the assembler resolves across an instruction the
   // linker may resize, and that COFF has no relocation type for, keeps its
-  // section's size. The object writer decides which sections the linker may
-  // resize once layout is done, before it records a relocation.
+  // section's size: the object writer reads FixedSizeSections after layout.
   bool finishLayout() const override {
     auto &Writer = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
     for (MCSection &Sec : *Asm) {

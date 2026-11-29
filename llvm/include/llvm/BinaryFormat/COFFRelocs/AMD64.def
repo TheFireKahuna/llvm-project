@@ -9,35 +9,12 @@
 // Every relocation type of an AMD64 object, one row each:
 //   COFF_RELOC(Name, Value, Field, Expr, Part, K, Use, Flags, Site, Before,
 //     After) for a native type, IMAGE_REL_AMD64_##Name;
-//   COFF_LLVM_ROW(Name, ...) for one of RelocationTypesLLVM,
-//     IMAGE_REL_LLVM_##Name, whose number LLVM.def gives;
+//   COFF_LLVM_ROW(Name, ...) for an LLVM type, whose number LLVM.def gives;
 //   COFF_LLVM_FAMILY_ROW(Name, Members, ...) for a family, Members being how
 //     many of its numbers the machine has.
-// Field is a RelocField, Expr a RelocExpr, Part the RelocPart of the value the
-// field holds, K the bytes between the end of the field
-// and the point a PC-relative value counts from, Use the FusedUse of a fused
-// site's marker, Flags RelocFlags and Site a RelocSite. Before and After are
-// the bytes of the site's instructions before the field and from the field,
-// or from a marker, to their end, where the type fixes them; getSiteExtent
-// gives them for every type.
-//
-// What the numbers of a family state, M being a number less the family's
-// first:
-//   MEM_JUMP, MEM_JUMP_TAIL: the prefix bytes before the opcode, which a
-//     direct jump may drop.
-//   LEA, MEM_LOAD_OFF, ADDR64_REG: the register in bits 0 to 4 of M, bit 5
-//     where the prefix is REX2, and bit 6 where the instruction directly
-//     after overwrites every flag.
-//   LEA_NARROW: the same, and bit 7 where the lea writes 16 bits, not 32.
-//   MEM_LOAD, FUSED_READ: the register in bits 0 to 4 and bit 5 for REX2.
-//   MEM_LOAD_CALL: the register, one of the first sixteen.
-//   GOTTPOFF32: the register in bits 0 to 3, and bit 4 for an add where it
-//     is clear for a mov.
-//   BRANCH32, JUMP32, JUMP8: 0 for jmp, 1 plus the condition for jcc, and 33
-//     for call.
-//   REL32_INSN, ADDR32_INSN: getRel32Insn. ADDR32_IMM: getAddr32Imm.
-//   ADDR32_REG: getAddr32Reg. FUSED_WORD: getFusedWord. FUSED_ACCESS,
-//     FUSED_INDEX: getX86MemSite.
+// The columns are RelocRow's fields. Before and After are the extent of the
+// site where the type fixes it; getSiteExtent adds what a family's number
+// states.
 //
 //===----------------------------------------------------------------------===//
 
@@ -89,6 +66,7 @@ COFF_LLVM_ROW(FUSED_TEST_P1,   None, None, Whole,  0, Test, Resizes | Moves | Fu
 COFF_LLVM_ROW(FUSED_ADD,       None, None, Whole,  0, Add, NoSymbol | Resizes | Moves | Fused, Use, 0, 0)
 COFF_LLVM_ROW(FUSED_TEST,      None, None, Whole,  0, Test, Resizes | Moves | Fused, Test, 0, 3)
 COFF_LLVM_ROW(TPOFF32,         S32,  TpOff, Whole, 0, None, 0, Field, 0, 4)
+COFF_LLVM_ROW(ADDR32_PUSH,     S32,  VA, Whole,    0, None, Address | Wraps | Based, Field, 1, 4)
 COFF_LLVM_ROW(TLS_BASE,        None, None, Whole,  0, None, NoSymbol | Resizes | Moves, None, 0, 22)
 COFF_LLVM_FAMILY_ROW(MEM_JUMP,      4,    S32, PCEnd, Whole, 0, None, Resizes, Jump, 2, 4)
 COFF_LLVM_FAMILY_ROW(MEM_JUMP_TAIL, 4,    S32, PCEnd, Whole, 0, None, Resizes | NoAddend, Jump, 2, 4)
@@ -109,7 +87,8 @@ COFF_LLVM_FAMILY_ROW(FUSED_WORD,    512,  None, None, Whole, 0, Access, Resizes 
 COFF_LLVM_FAMILY_ROW(ADDR32_INSN,   2048, S32, VA, Whole, 0, None, Address | Wraps | Based, Field, 0, 4)
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS,  8192, None, None, Whole, 0, Access, Resizes | Moves | Fused, Use, 0, 0)
 COFF_LLVM_FAMILY_ROW(FUSED_INDEX,   8192, None, None, Whole, 0, Index, Moves | Fused, Use, 0, 0)
-COFF_LLVM_FAMILY_ROW(ADDR32_REG,    2944, S32, VA, Whole, 0, None, Address | Wraps | Based, Field, 1, 4)
+COFF_LLVM_FAMILY_ROW(ADDR32_REG,    4096, S32, VA, Whole, 0, None, Address | Wraps | Based, Field, 1, 4)
+COFF_LLVM_FAMILY_ROW(ADDR64_MOFFS,  16,   S64, VA, Whole, 0, None, Address | Wraps | Based, Field, 1, 8)
 // clang-format on
 
 #undef COFF_RELOC

@@ -110,6 +110,37 @@ unsigned X86_MC::getMemOperandBytes(unsigned Opcode, unsigned Op) {
   return X86::getMemOperandSize(X86::getOperandType(Opcode, Op)) / 8;
 }
 
+const X86_MC::Addr32Op *X86_MC::getAddr32Op(unsigned Opcode) {
+  static constexpr Addr32Op Ops[] = {
+      {X86::ADD32ri, X86::ADD32rm, 0, 1, 0},
+      {X86::ADD32i32, X86::ADD32rm, 0, 1, 0},
+      {X86::OR32ri, X86::OR32rm, 0, 1, 0},
+      {X86::OR32i32, X86::OR32rm, 0, 1, 0},
+      {X86::ADC32ri, X86::ADC32rm, 0, 0, 0},
+      {X86::ADC32i32, X86::ADC32rm, 0, 0, 0},
+      {X86::SBB32ri, X86::SBB32rm, 0, 0, 0},
+      {X86::SBB32i32, X86::SBB32rm, 0, 0, 0},
+      {X86::AND32ri, X86::AND32rm, 0, 1, 0},
+      {X86::AND32i32, X86::AND32rm, 0, 1, 0},
+      {X86::SUB32ri, X86::SUB32rm, 0, 1, 0},
+      {X86::SUB32i32, X86::SUB32rm, 0, 1, 0},
+      {X86::XOR32ri, X86::XOR32rm, 0, 1, 0},
+      {X86::XOR32i32, X86::XOR32rm, 0, 1, 0},
+      {X86::CMP32ri, X86::CMP32rm, 0, 1, 0},
+      {X86::CMP32i32, X86::CMP32rm, 0, 1, 0},
+      {X86::TEST32ri, X86::TEST32mr, 0, 1, 0},
+      {X86::TEST32i32, X86::TEST32mr, 0, 1, 0},
+      {X86::MOV32ri_alt, X86::MOV32rm, 0, 0, 1},
+      {X86::MOV32ri, X86::MOV32rm, 0, 0, 1},
+      {X86::MOV64ri32, X86::MOVSX64rm32, 0, 0, 1},
+      {X86::LEA64_32r, X86::MOV32rm, 1, 0, 1},
+      {X86::LEA64r, X86::MOVSX64rm32, 1, 0, 1}};
+  for (const Addr32Op &Op : Ops)
+    if (Op.Opcode == Opcode)
+      return &Op;
+  return nullptr;
+}
+
 bool X86_MC::is32BitMemOperand(const MCInst &MI, unsigned Op) {
   const MCOperand &Base = MI.getOperand(Op + X86::AddrBaseReg);
   const MCOperand &Index = MI.getOperand(Op + X86::AddrIndexReg);
@@ -127,60 +158,6 @@ bool X86_MC::is64BitMemOperand(const MCInst &MI, unsigned Op) {
   return isMemOperand(MI, Op, X86::GR64RegClassID);
 }
 #endif
-
-uint8_t X86_MC::determinePaddingPrefix(const MCInst &Inst,
-                                       const MCInstrInfo &MCII,
-                                       const MCSubtargetInfo &STI) {
-  assert((STI.hasFeature(X86::Is32Bit) || STI.hasFeature(X86::Is64Bit)) &&
-         "Prefixes can be added only in 32-bit or 64-bit mode.");
-  const MCInstrDesc &Desc = MCII.get(Inst.getOpcode());
-  uint64_t TSFlags = Desc.TSFlags;
-
-  // Determine where the memory operand starts, if present.
-  int MemoryOperand = X86II::getMemoryOperandIdx(Desc);
-
-  MCRegister SegmentReg;
-  if (MemoryOperand >= 0) {
-    // Check for explicit segment override on memory operand.
-    SegmentReg = Inst.getOperand(MemoryOperand + X86::AddrSegmentReg).getReg();
-  }
-
-  switch (TSFlags & X86II::FormMask) {
-  default:
-    break;
-  case X86II::RawFrmDstSrc: {
-    // Check segment override opcode prefix as needed (not for %ds).
-    if (Inst.getOperand(2).getReg() != X86::DS)
-      SegmentReg = Inst.getOperand(2).getReg();
-    break;
-  }
-  case X86II::RawFrmSrc: {
-    // Check segment override opcode prefix as needed (not for %ds).
-    if (Inst.getOperand(1).getReg() != X86::DS)
-      SegmentReg = Inst.getOperand(1).getReg();
-    break;
-  }
-  case X86II::RawFrmMemOffs: {
-    // Check segment override opcode prefix as needed.
-    SegmentReg = Inst.getOperand(1).getReg();
-    break;
-  }
-  }
-
-  if (SegmentReg)
-    return X86::getSegmentOverridePrefixForReg(SegmentReg);
-
-  if (STI.hasFeature(X86::Is64Bit))
-    return X86::CS_Encoding;
-
-  if (MemoryOperand >= 0) {
-    unsigned BaseRegNum = MemoryOperand + X86::AddrBaseReg;
-    MCRegister BaseReg = Inst.getOperand(BaseRegNum).getReg();
-    if (BaseReg == X86::ESP || BaseReg == X86::EBP)
-      return X86::SS_Encoding;
-  }
-  return X86::DS_Encoding;
-}
 
 bool X86_MC::needsAddressSizeOverride(const MCInst &MI,
                                       const MCSubtargetInfo &STI,

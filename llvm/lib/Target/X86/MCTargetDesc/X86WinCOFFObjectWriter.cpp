@@ -101,51 +101,47 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     bool IsLoad = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD;
     bool IsLoadOff = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF;
     unsigned Member = Type - Family;
-    // A fused read is the load of a pointer that MEM_LOAD would state, and a
-    // fused test its 64-bit compare with an 8-bit zero.
-    if (Spec == X86::S_COFF_FUSED) {
+    // A fused read is a load that MEM_LOAD would state, and a fused test its
+    // compare with an 8-bit zero. A load for the call after it, and a mov or
+    // add of the word relative to rip that holds a thread-local's offset from
+    // the thread pointer, which the linker makes and may write as the
+    // immediate, are into one of the first sixteen registers. The offset
+    // itself is a displacement or an immediate.
+    const char *Misplaced = nullptr;
+    switch (Spec) {
+    case X86::S_COFF_FUSED:
       if (IsLoad)
         return COFF::IMAGE_REL_LLVM_FUSED_READ + Member;
-      if (FixupKind == X86::reloc_riprel_4byte_test)
-        return COFF::IMAGE_REL_LLVM_FUSED_COMPARE;
-      Ctx.reportError(Fixup.getLoc(),
-                      "@FUSED is on neither a 64-bit mov of a pointer nor "
-                      "its 64-bit compare with zero");
-      return COFF::IMAGE_REL_AMD64_ABSOLUTE;
-    }
-    // The load of a pointer directly before the call through its register is
-    // one that MEM_LOAD would state, into one of the first sixteen registers.
-    if (Spec == X86::S_COFF_LOAD_CALL) {
+      if (Type == COFF::IMAGE_REL_LLVM_FUSED_COMPARE)
+        return Type;
+      Misplaced = "@FUSED is on neither a 64-bit mov of a pointer nor its "
+                  "64-bit compare with zero";
+      break;
+    case X86::S_COFF_LOAD_CALL:
       if (IsLoad && Member < 16)
         return COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL + Member;
-      Ctx.reportError(Fixup.getLoc(),
-                      "@LOAD_CALL is not on a 64-bit mov of a pointer into "
-                      "one of the first sixteen registers");
-      return COFF::IMAGE_REL_AMD64_ABSOLUTE;
-    }
-    // A thread-local's offset from the thread pointer is a displacement or
-    // an immediate.
-    if (Spec == X86::S_TPOFF) {
+      Misplaced = "@LOAD_CALL is not on a 64-bit mov of a pointer into one of "
+                  "the first sixteen registers";
+      break;
+    case X86::S_TPOFF:
       if (!PCRel &&
           (FixupKind == FK_Data_4 || FixupKind == X86::reloc_signed_4byte ||
            FixupKind == X86::reloc_signed_4byte_relax))
         return COFF::IMAGE_REL_LLVM_TPOFF32;
-      Ctx.reportError(Fixup.getLoc(), "@TPOFF is not a 32-bit absolute field");
-      return COFF::IMAGE_REL_AMD64_ABSOLUTE;
-    }
-    // The word that holds it, which the linker makes, is relative to rip. A
-    // linker that knows the offset writes it as the immediate of the mov or
-    // add that read the word, into one of the first sixteen registers. The
-    // code emitter states such an add as one.
-    if (Spec == X86::S_GOTTPOFF) {
+      Misplaced = "@TPOFF is not a 32-bit absolute field";
+      break;
+    case X86::S_GOTTPOFF:
       if ((IsLoad || IsLoadOff) && (Member & 63) < 16)
         return COFF::IMAGE_REL_LLVM_GOTTPOFF32 + (Member & 15);
       if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
         return Type;
-      Ctx.reportError(Fixup.getLoc(),
-                      "@GOTTPOFF is on neither a 64-bit mov nor a 64-bit add "
-                      "of a field relative to rip into one of the first "
-                      "sixteen registers");
+      Misplaced = "@GOTTPOFF is on neither a 64-bit mov nor a 64-bit add of a "
+                  "field relative to rip into one of the first sixteen "
+                  "registers";
+      break;
+    }
+    if (Misplaced) {
+      Ctx.reportError(Fixup.getLoc(), Misplaced);
       return COFF::IMAGE_REL_AMD64_ABSOLUTE;
     }
     // An add of anything but that word is an instruction of three bytes
@@ -161,18 +157,14 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_REL32_2;
     case X86::reloc_riprel_4byte_imm4:
       return COFF::IMAGE_REL_AMD64_REL32_4;
-    case X86::reloc_riprel_4byte_call:
-      return COFF::IMAGE_REL_LLVM_MEM_CALL;
-    case X86::reloc_tail_4byte_pcrel:
-      return COFF::IMAGE_REL_LLVM_BRANCH_TAIL;
+    case X86::reloc_riprel_4byte:
     case X86::reloc_riprel_4byte_movq_load:
     case X86::reloc_riprel_4byte_movq_load_rex2:
-    case X86::reloc_branch_4byte_pcrel:
-    case X86::reloc_riprel_4byte:
     case X86::reloc_riprel_4byte_relax:
     case X86::reloc_riprel_4byte_relax_rex:
     case X86::reloc_riprel_4byte_relax_rex2:
     case X86::reloc_riprel_4byte_relax_evex:
+    case X86::reloc_branch_4byte_pcrel:
       return COFF::IMAGE_REL_AMD64_REL32;
     case FK_Data_4:
       if (PCRel || Spec == X86::S_COFF_REL32_CALL)

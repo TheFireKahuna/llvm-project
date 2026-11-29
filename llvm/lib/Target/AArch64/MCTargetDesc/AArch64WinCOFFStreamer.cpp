@@ -35,12 +35,10 @@ namespace {
 
 class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
   Win64EH::ARM64UnwindEmitter EHStreamer;
-  // An adrp, or the add of a part of a thread-local's offset, that its
-  // section's last instruction is, which the linker may fold or delete with
-  // the next: its fragment, word and relocation type, where its field is in
-  // the fragment and where the next instruction begins, the symbol and
-  // offset the add names, and whether assembly states that the next
-  // instruction alone reads what the add writes.
+  // The last instruction where it is an adrp, or the add of a part of an
+  // offset, which the linker may fold with the next or delete: where its
+  // field is and where the next begins, what the add names, and whether
+  // assembly states that the next alone reads what the add writes.
   struct {
     MCFragment *Frag = nullptr;
     uint32_t Word = 0;
@@ -51,8 +49,8 @@ class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
     const MCExpr *Part = nullptr;
     bool OnlyNextReads = false;
   } First;
-  // The fused read that the last instruction is: where the next instruction
-  // begins, the pointer it loads and the register it writes.
+  // The last instruction where it is a fused read: where the next begins,
+  // the pointer it loads and the register it writes.
   struct {
     const MCFragment *Frag = nullptr;
     size_t Offset = 0;
@@ -100,15 +98,21 @@ public:
   void finishImpl() override;
 };
 
-// Whether \p Next, the instruction directly after the add \p Add of a part
-// of a thread-local's offset whose relocation type is \p Type, reads the
-// register the add writes as its base and alone reads what the add wrote,
-// so that a linker may delete the add of a part that is zero: an add or a
-// load into that register, or with \p OnlyNextReads any add or access that
-// neither stores the register nor indexes by it. After a high part it is an
-// add, or a load or store at an unsigned offset; after a low part a load or
-// store at an unsigned or a register offset, or, where the offset has no
-// high part, an add.
+// The specifier of the add of each part of an offset that the linker may fold
+// with the next instruction, and its relocation type.
+static constexpr std::pair<uint16_t, uint16_t> FoldableParts[] = {
+    {AArch64::S_SECREL_HI12, COFF::IMAGE_REL_ARM64_SECREL_HIGH12A},
+    {AArch64::S_SECREL_LO12, COFF::IMAGE_REL_ARM64_SECREL_LOW12A},
+    {AArch64::S_TPREL_HI12, COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A},
+    {AArch64::S_TPREL_LO12_NC, COFF::IMAGE_REL_LLVM_TPOFF_LOW12A_NC},
+    {AArch64::S_DTPREL_LO12, COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A},
+    {AArch64::S_TPREL_LO12, COFF::IMAGE_REL_LLVM_TPOFF_LOW12A}};
+
+// Whether \p Next, directly after the add \p Add of a part of an offset of
+// type \p Type, reads the add's register as its base and alone reads what
+// the add wrote, as COFF::getFoldType states: an add or a load into that
+// register, or with \p OnlyNextReads any add or access that neither stores
+// the register nor indexes by it.
 static bool readsPartAlone(uint16_t Type, uint32_t Add, uint32_t Next,
                            bool OnlyNextReads) {
   bool High = Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A ||
@@ -135,11 +139,10 @@ static bool readsPartAlone(uint16_t Type, uint32_t Add, uint32_t Next,
   return ((IsAdd || Load) && (Next & 31) == Reg) || OnlyNextReads;
 }
 
-// The marker of an access states how the instruction holds its offset, of a
-// record's word which word it loads, of a test whether it is cbz or cbnz, and
-// of an index the instruction's form, each read from the word the code
-// emitter writes where an opcode does not tell. An access or an add directly
-// after the fused read of its pointer into the register it reads states so.
+// The marker states of an access how it holds its offset, of a record's word
+// which word it loads, of a test cbz or cbnz, and of an index its form, read
+// from the emitted word where the opcode does not tell; and of an access or
+// an add whether it directly follows the fused read of its register.
 MCWinCOFFStreamer::FusedSiteForm
 AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
                                          const MCSubtargetInfo &STI,
@@ -242,12 +245,9 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // A section that holds an instruction is aligned as one, wherever the
   // linker lays it.
   getCurrentSectionOnly()->ensureMinAlignment(Align(4));
-  // The code emitter states the instructions that the linker may resize but
-  // a pair, which the list states by its two words; a fused jump that
-  // the linker may delete has no relocation of the emitter's.
+  // The code emitter states the instructions the linker may resize but a
+  // pair and a fused jump that it may delete, which this does.
   bool Tail = false;
-  // What assembly stated of this instruction, and the pointer it loads as a
-  // fused read.
   bool OnlyNext = std::exchange(OnlyNextReads, false);
   const MCSymbol *ReadOf = nullptr;
   scope_exit Emitted([&] {
@@ -257,8 +257,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     ArrayRef<char> Code = F->getContents();
     uint32_t Word =
         Code.size() < 4 ? 0 : support::endian::read32le(Code.end() - 4);
-    // The part of an offset that the instruction holds: its specifier and
-    // the symbol and offset it names.
+    // The part of an offset that the instruction holds.
     const MCSpecifierExpr *Part = nullptr;
     for (const MCOperand &MO : Inst)
       if (MO.isExpr() && !Part)
@@ -300,28 +299,9 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     if (Inst.getOpcode() == AArch64::ADRP)
       Type = COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
     else if (Inst.getOpcode() == AArch64::ADDXri && Part)
-      switch (Part->getSpecifier()) {
-      case AArch64::S_SECREL_HI12:
-        Type = COFF::IMAGE_REL_ARM64_SECREL_HIGH12A;
-        break;
-      case AArch64::S_SECREL_LO12:
-        Type = COFF::IMAGE_REL_ARM64_SECREL_LOW12A;
-        break;
-      case AArch64::S_TPREL_HI12:
-        Type = COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A;
-        break;
-      case AArch64::S_TPREL_LO12_NC:
-        Type = COFF::IMAGE_REL_LLVM_TPOFF_LOW12A_NC;
-        break;
-      case AArch64::S_DTPREL_LO12:
-        Type = COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A;
-        break;
-      case AArch64::S_TPREL_LO12:
-        Type = COFF::IMAGE_REL_LLVM_TPOFF_LOW12A;
-        break;
-      default:
-        break;
-      }
+      for (auto [Spec, PartType] : FoldableParts)
+        if (Part->getSpecifier() == Spec)
+          Type = PartType;
     if (Type && !F->getFixups().empty())
       First = {F,
                Word,
@@ -375,12 +355,10 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
 
 void AArch64WinCOFFStreamer::emitValueImpl(const MCExpr *Value, unsigned Size,
                                            SMLoc Loc) {
-  // The entry of a compressed jump table is a distance in instructions, in
-  // one or two bytes. On Windows Itanium and NT-POSIX one that the assembler
-  // cannot fold, as across an instruction the linker may resize, is a
-  // relocation that states the distance and the shift. The distance is not
-  // negative, so either shift states it; the assembler parses the arithmetic
-  // one.
+  // A compressed jump table's entry is a distance in instructions of one or
+  // two bytes. One the assembler cannot fold, across an instruction the
+  // linker may resize, is a relocation of the distance and the shift; the
+  // distance is not negative, so either shift states it.
   auto *Shift = dyn_cast<MCBinaryExpr>(Value);
   auto *By = Shift ? dyn_cast<MCConstantExpr>(Shift->getRHS()) : nullptr;
   int64_t Folded;

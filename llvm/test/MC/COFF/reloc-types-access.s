@@ -1,30 +1,38 @@
 // RUN: llvm-mc -triple x86_64-unknown-windows-itanium -filetype=obj %s -o %t.o
 // RUN: llvm-readobj -r --expand-relocs %t.o | FileCheck %s
+// RUN: llvm-readobj --coff-link-records %t.o | FileCheck %s --check-prefix=HEADS
 // RUN: llvm-mc -triple x86_64-pc-windows-ntposix -filetype=obj %s -o %t.n.o
 // RUN: llvm-readobj -r --expand-relocs %t.n.o | FileCheck %s
 
 // On Windows Itanium and NT-POSIX the marker of a fused access is one of
-// 8192 numbers from 0xA000, which states where the bytes of its instruction
-// lie and what its extension prefix becomes once its memory is addressed
-// relative to the instruction pointer, so that a linker rewrites it without
-// decoding it. The number less 0xA000 is the bytes after the displacement, 4
-// times the displacement's kind (1 for a byte, 2 for four), 16 for a SIB
-// byte, 32 times the head code and 2048 times the form.
+// 8192 numbers from 0xA000: the instruction's length, plus 16 times the entry
+// of the object's SiteForms group that is its direct form, the emitter's
+// encoding of the access relative to rip, so that a linker rewrites it
+// without decoding it.
 
-// mov 4(%rax), %ecx: no prefix, a one-byte opcode, a one-byte displacement.
+// mov 4(%rax), %ecx: 8b 0d, entry 0.
 // CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40964)
-// The same with an immediate after the displacement.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40965)
-// Through the register's low half: one legacy byte, which stays.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41060)
-// mov (%r9), %edx: head code 15 for REX, which only named the base and
-// goes, form 1.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (43488)
-// mov 8(%r9), %rdx: REX stays for its W bit, form 0.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41444)
-// vmovsd (%r9), %xmm0: head code 42 for three VEX bytes, which become two.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (44352)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40963)
+// The same with an immediate after the displacement: 83 3d, entry 1.
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40980)
+// Through the register's low half: 67 8b 0d, entry 2.
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40996)
+// mov (%r9), %edx: the REX byte that only named the base goes, entry 3.
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41011)
+// mov 8(%r9), %rdx: REX stays for its W bit, entry 4.
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41028)
+// vmovsd (%r9), %xmm0: three VEX bytes become two, entry 5.
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41045)
+
+// Each entry is the bytes up to the 32-bit field, the field relative to rip
+// with the displacement it adds, and the access's last bytes, copied.
+// HEADS:      Kind: SiteForms
+// HEADS-NEXT: 8b 0d pc(4)
+// HEADS-NEXT: 83 3d pc(4) tail 1
+// HEADS-NEXT: 67 8b 0d pc(4)
+// HEADS-NEXT: 8b 15 pc(0)
+// HEADS-NEXT: 48 8b 15 pc(8)
+// HEADS-NEXT: c5 fb 10 05 pc(0)
   movq __imp_v@FUSED(%rip), %rax
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   movl 4(%rax), %ecx
