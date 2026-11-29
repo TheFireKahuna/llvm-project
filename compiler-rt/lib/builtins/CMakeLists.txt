@@ -903,7 +903,7 @@ if (MINGW OR WIN32_ITANIUM OR WIN32_NTPOSIX)
   )
 endif()
 if (WINDOWS_FILL)
-  list(APPEND aarch64_SOURCES aarch64/fill_entry.S)
+  list(APPEND aarch64_SOURCES aarch64/delay_ensure.S aarch64/fill_entry.S)
 endif()
 
 # Don't build enable_execute_stack on arm64 darwin.
