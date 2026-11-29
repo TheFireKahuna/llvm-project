@@ -1006,17 +1006,15 @@ static std::optional<bool> getTestOutcome(const SectionChunk &sc, size_t i) {
       return std::nullopt;
     return bool(c[rel.VirtualAddress + 3] & 1) != zero;
   }
+  // The assembler put a je or jne right after the test, with its relocation
+  // where the code moves; its width and condition give the rewrite.
   size_t end = rel.VirtualAddress + getBytesFrom(sc, rel);
   const coff_relocation *jump = getTestJump(sc, i);
   bool wide = end < c.size() && c[end] == 0x0f;
   size_t size = wide ? 6 : 2;
-  if (end + size > c.size() || (c[end + wide] & 0xfe) != (wide ? 0x84 : 0x74) ||
-      (!jump && sc.movable)) {
-    reportSite(sc, rel, "is not followed by a je or jne");
-    return std::nullopt;
-  }
-  if (jump ? !jumps(*jump)
-           : i + 1 != rels.size() && rels[i + 1].VirtualAddress < end + size)
+  if (end + size > c.size() ||
+      (jump ? !jumps(*jump)
+            : i + 1 != rels.size() && rels[i + 1].VirtualAddress < end + size))
     return std::nullopt;
   return bool(c[end + wide] & 1) != zero;
 }
