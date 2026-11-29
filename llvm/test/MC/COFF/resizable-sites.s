@@ -77,6 +77,7 @@
 // X64-NEXT: Section ({{[0-9]+}}) .text$align {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT:   0x7 IMAGE_REL_LLVM_ALIGN -
+// X64-NEXT:   0xC IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$call {
 // X64-NEXT:   0x1 IMAGE_REL_LLVM_BRANCH32 ext
@@ -293,7 +294,7 @@
   .section .text$align,"xr"
   movq __imp_f@FUSED(%rip), %rdx
 .Lalign:
-  .reloc ., IMAGE_REL_LLVM_ALIGN, 100
+  .p2align 2
   nop
   leaq .Lalign(%rip), %rcx
 

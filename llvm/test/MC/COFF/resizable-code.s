@@ -69,7 +69,6 @@
 // CHECK-NEXT:   }
 // CHECK-NEXT:   Section ({{[0-9]+}}) .text$n {
 // CHECK-NEXT:     0x1 IMAGE_REL_LLVM_BRANCH32 ext
-// CHECK-NEXT:     0x6 IMAGE_REL_LLVM_ALIGN - (100)
 // CHECK-NEXT:     0x6 IMAGE_REL_AMD64_SREL32 $L{{[0-9a-f]+}}
 // CHECK-NEXT:     0x6 IMAGE_REL_AMD64_ABSOLUTE - (0)
 // CHECK-NEXT:     0xA IMAGE_REL_LLVM_FUSED_READ __imp_g
@@ -303,13 +302,12 @@ last:
   retq
   moves
 
-// .reloc states a type that marks a place: ALIGN with its index, SREL32 with
-// its target and ABSOLUTE.
+// .reloc states a native type that marks a place: SREL32 with its target and
+// ABSOLUTE.
   .section .text$n,"xr"
 n:
   callq ext
   retq
-  .reloc ., IMAGE_REL_LLVM_ALIGN, 100
   .reloc ., IMAGE_REL_AMD64_SREL32, n
   .reloc ., IMAGE_REL_AMD64_ABSOLUTE
   nop

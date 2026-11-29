@@ -660,13 +660,35 @@ uint32_t WinCOFFWriter::writeSectionContents(const MCSection &MCSec) {
   raw_svector_ostream VecOS(Buf);
   Asm->writeSectionData(VecOS, &MCSec);
 
+  // A thread-local base site, which the linker rewrites trusting its type,
+  // has the form the type states.
+  ArrayRef<uint8_t> Bytes(reinterpret_cast<uint8_t *>(Buf.data()), Buf.size());
+  if (const COFFSection *Sec = SectionMap.lookup(&MCSec))
+    for (const COFFRelocation &R : Sec->Relocations) {
+      uint32_t At = R.Data.VirtualAddress;
+      if (R.Data.Type == COFF::IMAGE_REL_LLVM_TLS_BASE &&
+          !COFF::isTlsBaseSite(
+              Header.Machine, Bytes.drop_front(std::min<size_t>(At, Buf.size())),
+              [&](uint32_t Off, uint16_t Type) {
+                return any_of(Sec->Relocations, [&](const COFFRelocation &S) {
+                  return S.Data.VirtualAddress == At + Off &&
+                         S.Data.Type == Type;
+                });
+              }))
+        getContext().reportError(
+            SMLoc(), "the thread-local base site at " + MCSec.getName() +
+                         "+0x" + Twine::utohexstr(At) +
+                         " does not have the instructions IMAGE_REL_LLVM_TLS_BASE "
+                         "states");
+    }
+
   // Write the section contents to the object file.
   W.OS << Buf;
 
   // Calculate our CRC with an initial value of '0', this is not how
   // JamCRC is specified but it aligns with the expected output.
   JamCRC JC(/*Init=*/0);
-  JC.update(ArrayRef(reinterpret_cast<uint8_t *>(Buf.data()), Buf.size()));
+  JC.update(Bytes);
   return JC.getCRC();
 }
 

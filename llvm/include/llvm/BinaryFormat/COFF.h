@@ -653,6 +653,17 @@ inline FusedUse getFusedMarkerUse(uint16_t Machine, uint16_t Type) {
   return R ? R->Use : FusedUse::None;
 }
 
+/// Returns true if \p Bytes begin with a thread-local base site of
+/// \p Machine in the wide DLL's form, which TLS_BASE states and the linker
+/// rewrites trusting it: AMD64 mov t, [rip+P]; mov t, [tp+t] (base and index
+/// either way, a zero displacement where the base is rbp or r13); ror t, 17;
+/// xor t, [rip+K]. ARM64 adrp and ldr of P into t, ldr t, [tp, t], adrp and
+/// ldr of K into k, eor t, k, t, ror #17, each adrp and ldr with the
+/// relocations \p HasRelocation finds at their offsets from the site.
+LLVM_ABI bool
+isTlsBaseSite(uint16_t Machine, ArrayRef<uint8_t> Bytes,
+              function_ref<bool(uint32_t, uint16_t)> HasRelocation);
+
 /// Returns the relocation type that marks a fused site whose instruction
 /// reads its register as \p Use.
 constexpr uint16_t getFusedMarker(FusedUse Use) {

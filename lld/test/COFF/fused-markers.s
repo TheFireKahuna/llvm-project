@@ -132,29 +132,6 @@
 # UNCHECKED-NEXT:    cmpq $0x0, {{.*}}(%rip)
 # UNCHECKED-NEXT:    jne
 
-## Reported: leas whose index states another constant, register or length or
-## that follow a load without a relocation; an access that reads its register
-## again; a test turned into a copy, one followed by jb, and a compare with one.
-# RUN: %{mc} -triple=x86_64-windows-itanium bad.s -o - | obj2yaml | \
-# RUN:   sed -e 's/Index: 132/Index: 164/' -e 's/488D4008/488D4908/' \
-# RUN:     -e 's/Index: 388/Index: 389/' \
-# RUN:     -e 's/488D4014488B0500000000/488B0500000000488D4014/' \
-# RUN:     -e 's/VirtualAddress:  40$/VirtualAddress:  47/' \
-# RUN:     -e 's/8B4804/894004/' -e 's/4885D2/4889D1/' \
-# RUN:     -e 's/4885C974/4885C972/' -e 's/3D0000000000/3D0000000001/' | \
-# RUN:   yaml2obj -o bad.obj
-# RUN: not %{link} -out:bad.exe bad.obj defs-x64.obj 2>&1 | \
-# RUN:   FileCheck --check-prefix=BAD --implicit-check-not=error: %s
-
-# BAD:      error: bad.obj: .text+0x7: IMAGE_REL_LLVM_FUSED_ADD
-# BAD-NEXT: error: bad.obj: .text+0x12: IMAGE_REL_LLVM_FUSED_ADD
-# BAD-NEXT: error: bad.obj: .text+0x1d: IMAGE_REL_LLVM_FUSED_ADD
-# BAD-NEXT: error: bad.obj: .text+0x2f: IMAGE_REL_LLVM_FUSED_ADD
-# BAD-NEXT: error: bad.obj: .text+0x3a: IMAGE_REL_LLVM_FUSED_ACCESS
-# BAD-NEXT: error: bad.obj: .text+0x44: IMAGE_REL_LLVM_FUSED_TEST
-# BAD-NEXT: error: bad.obj: .text+0x50: IMAGE_REL_LLVM_FUSED_TEST
-# BAD-NEXT: error: bad.obj: .text+0x58: IMAGE_REL_LLVM_FUSED_COMPARE
-
 # RUN: %{mc} -triple=aarch64-windows-itanium a64.s -o a64.obj
 # RUN: %{mc} -triple=aarch64-windows-itanium defs.s -o defs-a64.obj
 # RUN: lld-link -dll -noentry -export:f -export:v,data -export:u,data \
@@ -241,17 +218,6 @@
 # A64-IMP-LABEL: <test>:
 # A64-IMP-NEXT:    b 0x[[#%x,]] <main>
 # A64-IMP-NEXT:    ret
-
-## Reported: a 32-bit add, a load writing its base back, a 32-bit cbz.
-# RUN: %{mc} -triple=aarch64-windows-itanium bad-a64.s -o - | obj2yaml | \
-# RUN:   sed -e 's/00110091/00110011/' -e 's/090140B9/090C40B8/' \
-# RUN:     -e 's/080000B4/08000034/' | yaml2obj -o bad-a64.obj
-# RUN: not %{link} -out:bad-a64.exe bad-a64.obj defs-a64.obj 2>&1 | \
-# RUN:   FileCheck --check-prefix=BAD-A64 --implicit-check-not=error: %s
-
-# BAD-A64:      error: bad-a64.obj: .text+0x8: IMAGE_REL_LLVM_FUSED_ADD
-# BAD-A64-NEXT: error: bad-a64.obj: .text+0xc: IMAGE_REL_LLVM_FUSED_ACCESS
-# BAD-A64-NEXT: error: bad-a64.obj: .text+0x10: IMAGE_REL_LLVM_FUSED_TEST
 
 #--- x64.s
   .text
@@ -418,39 +384,6 @@ fn b
 fn c
   .addrsig
 
-#--- bad.s
-  .text
-  .globl main
-main:
-  movq __imp_v(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 4(%rax), %rax
-  movq __imp_v(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 8(%rax), %rax
-  movq __imp_v(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 12(%rax), %rax
-  movq __imp_v(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 20(%rax), %rax
-  movq 0(%rip), %rax
-  movq __imp_v@FUSED(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
-  movl 4(%rax), %ecx
-  movq __imp_v@FUSED(%rip), %rdx
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
-  testq %rdx, %rdx
-  je 1f
-1:
-  movq __imp_v@FUSED(%rip), %rcx
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
-  testq %rcx, %rcx
-  je 1f
-1:
-  cmpq $0, __imp_v@FUSED(%rip)
-  je 1b
-
 #--- a64.s
 .macro fn name, sect
   .section \sect,"xr"
@@ -572,19 +505,6 @@ main:
   cbnz x10, main
   ret
   .weak w
-
-#--- bad-a64.s
-  .text
-  .globl main
-main:
-  adrp x8, __imp_u
-  ldr x8, [x8, :fused_lo12:__imp_u]
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_u
-  add x0, x8, #4
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_u
-  ldr w9, [x8]
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_u
-  cbz x8, .
 
 #--- defs.s
   .text

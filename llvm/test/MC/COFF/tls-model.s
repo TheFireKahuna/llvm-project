@@ -8,8 +8,7 @@
 ## is GOTTPOFF32, its addend in the field, and on AArch64 :gottprel: on an adrp
 ## and :gottprel_lo12: on a 64-bit load are GOTTPOFF_PAGE21 and
 ## GOTTPOFF_LOW12L, each a relocation against the thread-local whose offset the
-## word the linker makes holds, as on ELF. .reloc marks the instructions that form an image's thread-local base
-## with TLS_BASE, which names no symbol. Each error is one row under ERR.
+## word the linker makes holds, as on ELF. Each error is one row under ERR.
 
 # REQUIRES: aarch64-registered-target
 # RUN: llvm-mc -filetype=obj -triple=x86_64-windows-ntposix %s -o %t.obj
@@ -34,7 +33,6 @@
 # X64:      0x3 IMAGE_REL_LLVM_TPOFF32 tv
 # X64-NEXT: 0xA IMAGE_REL_LLVM_TPOFF32 tv
 # X64-NEXT: 0x11 IMAGE_REL_LLVM_TPOFF32 tv
-# X64-NEXT: 0x15 IMAGE_REL_LLVM_TLS_BASE - (0)
 # X64-NEXT: 0x1F IMAGE_REL_LLVM_REL32_INSN place
 # X64-NEXT: 0x23 IMAGE_REL_LLVM_TPOFF32 tv
 # X64-NEXT: 0x2A IMAGE_REL_LLVM_GOTTPOFF32 tv
@@ -59,7 +57,6 @@
 # A64-NEXT: 0x14 IMAGE_REL_LLVM_DTPOFF_LOW12A tv
 # A64-NEXT: 0x18 IMAGE_REL_LLVM_DTPOFF_LOW12L tv
 # A64-NEXT: 0x1C IMAGE_REL_ARM64_PAGEBASE_REL21 place
-# A64-NEXT: 0x1C IMAGE_REL_LLVM_TLS_BASE - (0)
 # A64-NEXT: 0x20 IMAGE_REL_ARM64_PAGEOFFSET_12L place
 # A64-NEXT: 0x2C IMAGE_REL_LLVM_GOTTPOFF_PAGE21 tv
 # A64-NEXT: 0x30 IMAGE_REL_LLVM_GOTTPOFF_LOW12L tv
@@ -71,7 +68,6 @@
 # A64-ERR:     error: relocation specifier :gottprel_lo12: unsupported on COFF targets
 # A64-ERR:     error: relocation specifier :gottprel: unsupported on COFF targets
 
-# MSVC-DAG:     error: unknown relocation name
 # MSVC-DAG:     error: relocation specifier {{@TPOFF|:tprel_hi12:}} unsupported on COFF targets
 # MSVC-DAG:     error: relocation specifier {{@GOTTPOFF|:gottprel:}} unsupported on COFF targets
 # A64-MSVC-DAG: error: relocation specifier :tprel_lo12: unsupported on COFF targets
@@ -82,7 +78,6 @@ f:
   movl tv@TPOFF(%r14), %eax
   leaq tv@TPOFF+4(%r14), %rcx
   addq $tv@TPOFF, %rcx
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
   imulq $128, %r14, %rdx
   addq place(%rip), %rdx
   .long tv@TPOFF
@@ -104,7 +99,6 @@ f:
   str x1, [x28, :tprel_lo12_nc:tv+8]
   add x0, x9, :dtprel_lo12:tv
   ldrh w1, [x9, :dtprel_lo12:tv+2]
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
   adrp x9, place
   ldr x9, [x9, :lo12:place]
   movz x10, #0

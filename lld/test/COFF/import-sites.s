@@ -94,22 +94,6 @@
 # A64-NEXT:  mov x2, #0x1234
 # A64:       {{ }}d [[#%.16x,D]] defs-a64.obj
 
-## Bytes that do not match the type are an error, with a pointer for each.
-# RUN: %{mc} -triple=x86_64-windows-itanium bad.s -o bad.obj
-# RUN: %{mc} -triple=x86_64-windows-itanium bytes.s -o bytes.obj
-# RUN: llvm-objcopy --dump-section=.text=bytes.bin bytes.obj
-# RUN: llvm-objcopy --update-section=.text=bytes.bin bad.obj
-# RUN: not %{link} -out:bad.exe bad.obj defs-x64.obj 2>&1 | \
-# RUN:   FileCheck --check-prefix=BAD %s
-
-# BAD:      error: bad.obj: .text+0x3: IMAGE_REL_LLVM_MEM_LOAD
-# BAD-NEXT: error: bad.obj: .text+0x9: IMAGE_REL_LLVM_MEM_CALL
-# BAD-NEXT: error: bad.obj: .text+0x10: IMAGE_REL_LLVM_MEM_JUMP_TAIL_P1
-# BAD-NEXT: error: bad.obj: .text+0x17: IMAGE_REL_LLVM_MEM_LOAD
-# BAD-NEXT: error: bad.obj: .text+0x1d: IMAGE_REL_LLVM_MEM_JUMP_TAIL
-# BAD-NEXT: error: bad.obj: .text+0x24: IMAGE_REL_LLVM_MEM_LOAD_CALL
-# BAD-NEXT: error: bad.obj: .text+0x2e: IMAGE_REL_LLVM_MEM_JUMP_TAIL
-
 #--- x64.s
 .globl main
 main:
@@ -210,29 +194,3 @@ d:
   .long 7
 .globl k
 k = 0x1234
-
-#--- bad.s
-.globl main
-main:
-  movq __imp_d(%rip), %rax
-  callq *__imp_f(%rip)
-  rex64 jmpq *__imp_f(%rip)
-  movq __imp_d(%rip), %rax
-  jmpq *__imp_f(%rip)
-  movq __imp_f@LOAD_CALL(%rip), %rax
-  callq *%rax
-  jne 1f
-  jmpq *__imp_f(%rip)
-1:
-  retq
-
-## Same lengths: lea, jmp for call, nop for prefix, an offset load, call for
-## jump, a call through another register, a jcc-over jmp after two nops.
-#--- bytes.s
-  .byte 0x48, 0x8d, 0x05, 0, 0, 0, 0
-  .byte 0xff, 0x25, 0, 0, 0, 0
-  .byte 0x90, 0xff, 0x25, 0, 0, 0, 0
-  .byte 0x48, 0x8b, 0x05, 8, 0, 0, 0
-  .byte 0xff, 0x15, 0, 0, 0, 0
-  .byte 0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xff, 0xd1
-  .byte 0x90, 0x90, 0xff, 0x25, 1, 0, 0, 0, 0xc3

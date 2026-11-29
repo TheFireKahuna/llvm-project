@@ -526,6 +526,13 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
       Kind && mc::isRelocRelocation(*Kind) ? getCOFFRelocType(*Kind) : 0;
   COFF::FusedUse Use =
       MCII ? COFF::getFusedMarkerUse(Machine, Type) : COFF::FusedUse::None;
+  // An instruction states its own type, which the linker then trusts; .reloc
+  // states a marker, whose instruction finishInstruction checks, or a
+  // thread-local base, whose form the writer checks.
+  if (MCII && Type >> 15 && Use == COFF::FusedUse::None &&
+      Type != COFF::IMAGE_REL_LLVM_TLS_BASE)
+    return getContext().reportError(
+        Loc, Name + " is stated by the instruction it is on, not by .reloc");
   // The type of a fused jump is that of its site, which records it, as it
   // does a marker whose index it gives.
   if (Use != COFF::FusedUse::Jump &&
@@ -534,12 +541,10 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
     MCObjectStreamer::emitRelocDirective(Offset, Name, Expr, Loc);
   if (COFF::relocationMovesCode(Type))
     MovingSections.insert(getCurrentSectionOnly());
-  // A marker of code that the linker may resize is at its site: padding ends
-  // where its marker is, and any other site with the instructions after the
-  // marker. A target finds the end of a fused site, which the check of its
+  // A thread-local base is at its site, whose instructions the linker may
+  // resize. A target finds the end of a fused site, which the check of its
   // form places.
-  if (MCII && Use == COFF::FusedUse::None &&
-      COFF::relocationMayResizeCode(Machine, Type)) {
+  if (MCII && Type == COFF::IMAGE_REL_LLVM_TLS_BASE) {
     MCValue Site;
     if (!Offset.evaluateAsRelocatable(Site, nullptr) || !Site.getAddSym() ||
         Site.getSubSym() ||
@@ -547,10 +552,8 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
         Site.getAddSym()->getOffset() + Site.getConstant() != getCurFragSize())
       getContext().reportError(Loc, Name + " marks code that the linker may "
                                            "resize and is not at that code");
-    else if (Type == COFF::IMAGE_REL_LLVM_ALIGN)
-      endResizableCode();
     else
-      SiteInsts = Type == COFF::IMAGE_REL_LLVM_TLS_BASE ? TlsBaseInsts : 1;
+      SiteInsts = TlsBaseInsts;
   }
   if (Use == COFF::FusedUse::None)
     return;

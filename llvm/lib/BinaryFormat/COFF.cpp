@@ -295,6 +295,42 @@ bool llvm::COFF::isGuardCFAddressTakingRelocation(uint16_t Machine,
   return !(Type >> 15) || !detail::getNativeRows(Machine);
 }
 
+bool llvm::COFF::isTlsBaseSite(
+    uint16_t Machine, ArrayRef<uint8_t> B,
+    function_ref<bool(uint32_t, uint16_t)> HasRelocation) {
+  if (Machine == IMAGE_FILE_MACHINE_AMD64) {
+    if (B.size() < 22)
+      return false;
+    unsigned R = (B[0] & 4) << 1 | (B[2] >> 3 & 7), D = B[9] >> 6 == 1;
+    unsigned Base = (B[7] & 1) << 3 | (B[10] & 7);
+    unsigned Index = (B[7] & 2) << 2 | (B[10] >> 3 & 7);
+    const uint8_t *E = &B[11 + D];
+    return B.size() >= 22u + D && (B[0] & 0xfb) == 0x48 && B[1] == 0x8b &&
+           (B[2] & 0xc7) == 0x05 && (B[7] & 0xfc) == (B[0] & 0xfc) &&
+           B[8] == 0x8b && (B[9] & 0xbf) == (0x04 | (B[2] & 0x38)) &&
+           ((Base & 7) == 5) == D && (Base == R) != (Index == R) &&
+           Index != 4 && (!D || B[11] == 0) && E[0] == (0x48 | R >> 3) &&
+           E[1] == 0xc1 && E[2] == (0xc8 | (R & 7)) && E[3] == TP_ROTATE &&
+           E[4] == B[0] && E[5] == 0x33 && E[6] == B[2];
+  }
+  if (B.size() < 24)
+    return false;
+  auto Word = [&](uint32_t At) { return support::endian::read32le(&B[At]); };
+  // adrp Xd and ldr Xd, [Xd, #lo12] of one symbol, Xd not register 31.
+  auto Pair = [&](uint32_t At) {
+    uint32_t Adrp = Word(At), Ldr = Word(At + 4), D = Adrp & 31;
+    return (Adrp & 0x9f000000) == 0x90000000 && D != 31 &&
+           (Ldr & 0xffc003ff) == (0xf9400000 | D << 5 | D) &&
+           HasRelocation(At, IMAGE_REL_ARM64_PAGEBASE_REL21) &&
+           HasRelocation(At + 4, IMAGE_REL_ARM64_PAGEOFFSET_12L);
+  };
+  uint32_t R = Word(0) & 31, Load = Word(8), TP = Load >> 5 & 31;
+  uint32_t K = Word(12) & 31;
+  return Pair(0) && Pair(12) && K != R && TP != R && TP != 31 &&
+         Load == (0xf8606800 | R << 16 | TP << 5 | R) &&
+         Word(20) == (0xcac00000 | R << 16 | TP_ROTATE << 10 | K << 5 | R);
+}
+
 llvm::StringRef llvm::COFF::getLLVMRelocName(uint16_t Machine, uint16_t Type) {
   const RelocRow *R = Type >> 15 ? getRelocRow(Machine, Type) : nullptr;
   return R ? R->Name : StringRef();

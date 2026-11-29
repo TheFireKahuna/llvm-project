@@ -72,17 +72,6 @@
 # REFPTR-NEXT:  : e8 {{.*}} callq {{.*}} <f>
 # REFPTR-NEXT:  retq
 
-## Bytes that do not match a fused type are an error.
-# RUN: %{mc} -triple=x86_64-windows-itanium bad.s -o bad.obj
-# RUN: %{mc} -triple=x86_64-windows-itanium bytes.s -o bytes.obj
-# RUN: llvm-objcopy --dump-section=.text=bytes.bin bytes.obj
-# RUN: llvm-objcopy --update-section=.text=bytes.bin bad.obj
-# RUN: not %{link} -out:bad.exe bad.obj defs-x64.obj 2>&1 | \
-# RUN:   FileCheck --check-prefix=BAD --implicit-check-not=error: %s
-
-# BAD:      error: bad.obj: .text+0x3: IMAGE_REL_LLVM_FUSED_READ
-# BAD-NEXT: error: bad.obj: .text+0xa: IMAGE_REL_LLVM_FUSED_READ
-
 ## A fixed section's dead read is disposed of through the relocations beside
 ## it, which must be in offset order.
 # RUN: %{mc} -triple=x86_64-windows-itanium order.s -o order.obj
@@ -167,17 +156,6 @@
 # FAR-NEXT:  add x16, x16, #0x0
 # FAR-NEXT:  br x16
 
-# RUN: %{mc} -triple=aarch64-windows-itanium bad-a64.s -o bad-a64.obj
-# RUN: %{mc} -triple=aarch64-windows-itanium bytes-a64.s -o bytes-a64.obj
-# RUN: llvm-objcopy --dump-section=.text=bytes-a64.bin bytes-a64.obj
-# RUN: llvm-objcopy --update-section=.text=bytes-a64.bin bad-a64.obj
-# RUN: not %{link} -out:bad-a64.exe bad-a64.obj defs-a64.obj 2>&1 | \
-# RUN:   FileCheck --check-prefix=BAD-A64 --implicit-check-not=error: %s
-
-# BAD-A64:      error: bad-a64.obj: .text+0x8: IMAGE_REL_LLVM_FUSED_CALL
-# BAD-A64-NEXT: error: bad-a64.obj: .text+0x14: IMAGE_REL_LLVM_FUSED_JUMP_TAIL
-# BAD-A64-NEXT: error: bad-a64.obj: .text+0x4: IMAGE_REL_LLVM_FUSED_READ
-
 #--- x64.s
 .globl main
 main:
@@ -260,20 +238,6 @@ main:
 .refptr.f:
   .quad f
 
-#--- bad.s
-.globl main
-main:
-  movq __imp_f@FUSED(%rip), %rsi
-  movq __imp_f@FUSED(%rip), %rax
-  retq
-
-## The same lengths: lea, and a load whose field is more than twice an
-## instruction's length.
-#--- bytes.s
-  .byte 0x48, 0x8d, 0x35, 0, 0, 0, 0
-  .byte 0x48, 0x8b, 0x05, 0x40, 0, 0, 0
-  .byte 0xc3
-
 #--- order.s
 .globl main
 main:
@@ -296,24 +260,3 @@ main:
   .globl far
 far:
   .zero 4
-
-#--- bad-a64.s
-.globl main
-main:
-  adrp x8, __imp_f
-  ldr x8, [x8, :fused_lo12:__imp_f]
-  .reloc ., IMAGE_REL_LLVM_FUSED_CALL, __imp_f
-  blr x8
-  adrp x16, __imp_f
-  ldr x16, [x16, :fused_lo12:__imp_f]
-  .reloc ., IMAGE_REL_LLVM_FUSED_JUMP, __imp_f
-  br x16
-
-## A 32-bit load, a br for the call and a blr for the jump.
-#--- bytes-a64.s
-  adrp x8, main
-  ldr w8, [x8]
-  br x8
-  adrp x16, main
-  ldr x16, [x16]
-  blr x16

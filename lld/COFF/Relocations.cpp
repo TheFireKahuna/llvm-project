@@ -84,67 +84,38 @@ FusedUse lld::coff::getUse(const SectionChunk &sc, uint16_t type) {
   return getFusedMarkerUse(sc.getMachine(), type);
 }
 
-namespace {
-// The instructions a type states: on x86-64 the bytes before its field and
-// those from it on, the bytes before having mask and value, the first in the
-// low byte, and its field holding no addend but the bits of field; on ARM64
-// the instruction at the field having mask and value. A mask of zero is
-// checked apart. A counted type's form is its first's, from its opcode on,
-// its row giving the prefix bytes before.
-struct SiteForm {
+// The bytes of an x86-64 site's instruction before its field, prefixes aside,
+// and from its field on, by type; a counted type's are its first's.
+static constexpr struct {
   uint16_t type;
-  bool x64;
   uint8_t before, from;
-  uint32_t mask, value, field;
+} siteBytes[] = {
+    {IMAGE_REL_LLVM_MEM_LOAD, 2, 4},      {IMAGE_REL_LLVM_FUSED_READ, 2, 4},
+    {IMAGE_REL_LLVM_LEA, 2, 4},           {IMAGE_REL_LLVM_MEM_LOAD_CALL, 3, 6},
+    {IMAGE_REL_LLVM_MEM_CALL, 2, 4},      {IMAGE_REL_LLVM_MEM_JUMP, 2, 4},
+    {IMAGE_REL_LLVM_MEM_JUMP_TAIL, 2, 4}, {IMAGE_REL_LLVM_FUSED_COMPARE, 3, 5},
+    {IMAGE_REL_LLVM_BRANCH_TAIL, 1, 4},   {IMAGE_REL_LLVM_JUMP8, 1, 1},
+    {IMAGE_REL_LLVM_FUSED_ADD, 0, 0},     {IMAGE_REL_LLVM_FUSED_TEST, 0, 3},
+    {IMAGE_REL_LLVM_FUSED_ACCESS, 0, 4},  {IMAGE_REL_LLVM_FUSED_INDEX, 0, 4},
 };
-} // namespace
 
-// clang-format off
-static constexpr SiteForm siteForms[] = {
-  // mov or lea r64, [rip+P] behind REX.W or REX2; the call through it after
-  // the load.
-  {IMAGE_REL_LLVM_MEM_LOAD,        1, 2, 4, 0xc7ff,     0x058b,     LoadFlagsDead},
-  {IMAGE_REL_LLVM_FUSED_READ,      1, 2, 4, 0xc7ff,     0x058b,     0x3f},
-  {IMAGE_REL_LLVM_LEA,             1, 2, 4, 0xc7ff,     0x058d,     ~0u},
-  {IMAGE_REL_LLVM_MEM_LOAD_CALL,   1, 3, 6, 0xc7fffb,   0x058b48,   0},
-  // call or jmp [rip+P]; cmp qword [rip+P], 0.
-  {IMAGE_REL_LLVM_MEM_CALL,        1, 2, 4, 0xffff,     0x15ff,     0},
-  {IMAGE_REL_LLVM_MEM_JUMP,        1, 2, 4, 0xffff,     0x25ff,     0},
-  {IMAGE_REL_LLVM_MEM_JUMP_TAIL,   1, 2, 4, 0xffff,     0x25ff,     JumpOverJcc},
-  {IMAGE_REL_LLVM_FUSED_COMPARE,   1, 3, 5, 0xffffff,   0x3d8348,   0},
-  {IMAGE_REL_LLVM_BRANCH_TAIL,     1, 1, 4, 0xff,       0xe9,       ~0u},
-  // A jump of either form, and the instructions a decoder reads.
-  {IMAGE_REL_LLVM_JUMP8,           1, 1, 1, 0, 0, 0},
-  {IMAGE_REL_LLVM_FUSED_ADD,       1, 0, 0, 0, 0, 0},
-  {IMAGE_REL_LLVM_FUSED_TEST,      1, 0, 3, 0, 0, 0},
-  {IMAGE_REL_LLVM_FUSED_ACCESS,    1, 0, 4, 0, 0, 0},
-  {IMAGE_REL_LLVM_FUSED_INDEX,     1, 0, 4, 0, 0, 0},
-  // blr, br, b, cbz or cbnz, add xd, xn, #imm.
-  {IMAGE_REL_LLVM_FUSED_CALL,      0, 0, 4, 0xfffffc1f, 0xd63f0000, 0},
-  {IMAGE_REL_LLVM_FUSED_JUMP,      0, 0, 4, 0xfffffc1f, 0xd61f0000, 0},
-  {IMAGE_REL_LLVM_FUSED_JUMP_TAIL, 0, 0, 4, 0xfffffc1f, 0xd61f0000, 0},
-  {IMAGE_REL_LLVM_BRANCH_TAIL,     0, 0, 4, 0xfc000000, 0x14000000, 0},
-  {IMAGE_REL_LLVM_FUSED_TEST,      0, 0, 4, 0xfe000000, 0xb4000000, 0},
-  {IMAGE_REL_LLVM_FUSED_ADD,       0, 0, 4, 0xffc00000, 0x91000000, 0},
-};
-// clang-format on
-
-static const SiteForm *getSiteForm(bool x64, uint16_t type) {
+static const auto *getSiteBytes(uint16_t type) {
   static constexpr auto index = [] {
-    std::array<uint8_t, 256> a{};
-    for (size_t i = 0; i != std::size(siteForms); ++i)
-      a[(siteForms[i].type & 0x7f) | siteForms[i].x64 << 7] = i + 1;
+    std::array<uint8_t, 128> a{};
+    for (size_t i = 0; i != std::size(siteBytes); ++i)
+      a[siteBytes[i].type & 0x7f] = i + 1;
     return a;
   }();
-  uint8_t i = (type & 0xff80) == 0x8000 ? index[(type & 0x7f) | x64 << 7] : 0;
-  return i ? &siteForms[i - 1] : nullptr;
+  type = getCountedForm(type);
+  uint8_t i = (type & 0xff80) == 0x8000 ? index[type & 0x7f] : 0;
+  return i ? &siteBytes[i - 1] : nullptr;
 }
 
 // The bytes of an x86-64 site before its relocation and from it on, as its
 // type states them; a fused add's lea has the length its index states, and a
 // call follows a load through r8 to r11 a byte later.
 unsigned lld::coff::getBytesBefore(uint16_t type) {
-  const SiteForm *f = getSiteForm(true, getCountedForm(type));
+  const auto *f = getSiteBytes(type);
   return f                   ? f->before + getRelocRow(AMD64, type)->Prefixes
          : isRel32Insn(type) ? type >> 4 & 15
                              : 2;
@@ -153,7 +124,7 @@ unsigned lld::coff::getBytesFrom(const SectionChunk &sc,
                                  const coff_relocation &rel) {
   if (rel.Type == IMAGE_REL_LLVM_FUSED_ADD)
     return rel.SymbolTableIndex & 15;
-  const SiteForm *f = getSiteForm(true, getCountedForm(rel.Type));
+  const auto *f = getSiteBytes(rel.Type);
   return !f ? 4 + (isRel32Insn(rel.Type) ? rel.Type & 15 : 0)
          : rel.Type == IMAGE_REL_LLVM_MEM_LOAD_CALL
              ? 6 + bool(sc.getContents()[rel.VirtualAddress - 3] & 4)
@@ -174,13 +145,11 @@ unsigned lld::coff::getLoadRegister(const SectionChunk &sc, uint32_t o,
          (rex2 ? (c[o - 3] & 0x40) >> 2 : 0);
 }
 
-static bool isLdr64(uint32_t insn, aarch64::Ldr &l) {
-  return aarch64::parseLdr(insn, l) && l.p2Size == 3 && !l.isFloat &&
-         l.extendType == aarch64::ZeroExtend;
-}
+// An ARM64 load of a whole 64-bit register with no offset.
 static bool isPointerLdr(uint32_t insn) {
   aarch64::Ldr l;
-  return isLdr64(insn, l) && !l.offset;
+  return aarch64::parseLdr(insn, l) && l.p2Size == 3 && !l.isFloat &&
+         l.extendType == aarch64::ZeroExtend && !l.offset;
 }
 
 // The padding ALIGN's index asks for at pos, in a section aligned to at
@@ -216,221 +185,51 @@ static void reportSite(const SectionChunk &sc, const coff_relocation &rel,
       << problem;
 }
 
-// Whether an x86-64 site is read through the decoder: a marker's.
-static bool decodes(const SectionChunk &sc, uint16_t t) {
-  return isX64(sc) && getUse(sc, t) != FusedUse::None;
-}
-
-// Whether the prefix bytes that a counted x86-64 type t states end at o, the
-// opcode's offset: a load's or lea's REX.W, or REX2 with W set, which holds
-// its register's high bits, or a jump's prefixes. stays says that a jump has
-// one that its direct form could not drop, which leaves it as compiled.
-static bool hasPrefixes(ArrayRef<uint8_t> c, size_t o, uint16_t t,
-                        bool &stays) {
-  unsigned n = getRelocRow(AMD64, t)->Prefixes;
-  if (o > c.size() || o < n)
-    return false;
-  if (isMemJump(t)) {
-    for (uint8_t p : c.slice(o - n, n)) {
-      if ((p & 0xf0) == 0x40 || StringRef("\x26\x2e\x36\x3e\xf2").contains(p))
-        continue;
-      stays = StringRef("\x64\x65\x66\x67\xf0\xf3").contains(p);
-      return false;
-    }
-    return true;
-  }
-  return n == 1   ? (c[o - 1] & 0xf8) == 0x48
-         : n == 2 ? c[o - 2] == 0xd5 && (c[o - 1] & 0x88) == 0x08
-                  : false;
-}
-
-// Whether the instructions at rel have the form its type states; stays says
-// that a fused site has it but no rewrite of it fits, and stays as compiled.
-static bool hasForm(const SectionChunk &sc, const coff_relocation &rel,
-                    X86Decoder *dec, bool &stays) {
-  ArrayRef<uint8_t> c = sc.getContents();
-  size_t o = rel.VirtualAddress;
-  uint16_t t = rel.Type;
-  bool x64 = isX64(sc);
-  ArrayRef<uint8_t> b = c.drop_front(o);
-  if (b.size() < 4 && t != IMAGE_REL_LLVM_ALIGN &&
-      !(x64 && t == IMAGE_REL_LLVM_JUMP8) && !decodes(sc, t))
-    return false;
-  uint32_t w = b.size() >= 4 ? read32le(b.data()) : 0;
-  uint8_t p = o >= 3 ? c[o - 3] : 0, op = o >= 2 ? c[o - 2] : 0,
-          modRm = o ? c[o - 1] : 0;
-  // A fork type of the other machine states no site of this one.
-  if (t >> 15 && !getRelocRow(sc.getMachine(), t))
-    return false;
-  uint16_t form = getCountedForm(t);
-  if (x64 && hasRelocFlag(AMD64, t, RelocFlag::Counted) &&
-      !hasPrefixes(c, o - 2, t, stays))
-    return false;
-  if (const SiteForm *f = getSiteForm(x64, form);
-      f && f->mask &&
-      (x64 ? o < f->before ||
-                 (read32le(&c[o - f->before]) & f->mask) != f->value ||
-                 (w & ~f->field)
-           : (w & f->mask) != f->value))
-    return false;
-  switch (form) {
-  // The wide DLL's form of a base site, which names t and the thread
-  // pointer, tp, and on ARM64 the key's register k (spec section 15.1):
-  // x86-64 mov t, [rip+P]; mov t, [tp+t] (base and index either way, a zero
-  // displacement where the base is rbp or r13); ror t, 17; xor t, [rip+K].
-  // ARM64 adrp and ldr of P into t with their relocations; ldr t, [tp, t];
-  // adrp and ldr of K into k; eor t, k, t, ror #17.
-  case IMAGE_REL_LLVM_TLS_BASE: {
-    if (x64) {
-      if (b.size() < 22)
-        return false;
-      unsigned r = (b[0] & 4) << 1 | (b[2] >> 3 & 7), d = b[9] >> 6 == 1;
-      unsigned base = (b[7] & 1) << 3 | (b[10] & 7);
-      unsigned index = (b[7] & 2) << 2 | (b[10] >> 3 & 7);
-      const uint8_t *e = &b[11 + d];
-      return b.size() >= 22u + d && (b[0] & 0xfb) == 0x48 && b[1] == 0x8b &&
-             (b[2] & 0xc7) == 0x05 && (b[7] & 0xfc) == (b[0] & 0xfc) &&
-             b[8] == 0x8b && (b[9] & 0xbf) == (0x04 | (b[2] & 0x38)) &&
-             ((base & 7) == 5) == d && (base == r) != (index == r) &&
-             index != 4 && (!d || b[11] == 0) && e[0] == (0x48 | r >> 3) &&
-             e[1] == 0xc1 && e[2] == (0xc8 | (r & 7)) && e[3] == TP_ROTATE &&
-             e[4] == b[0] && e[5] == 0x33 && e[6] == b[2];
-    }
-    if (b.size() < 24)
-      return false;
-    aarch64::Adrp a, ak;
-    aarch64::Ldr l, lk;
-    uint32_t r = w & 31, load = read32le(&b[8]), eor = read32le(&b[20]);
-    uint32_t tp = load >> 5 & 31, k = read32le(&b[12]) & 31;
-    auto has = [&](uint32_t at, uint16_t type) {
-      return llvm::any_of(sc.getRelocs(), [&](const coff_relocation &r) {
-        return r.VirtualAddress == at && r.Type == type;
-      });
-    };
-    auto pair = [&](uint32_t at, aarch64::Adrp &p, aarch64::Ldr &q) {
-      return aarch64::parseAdrp(read32le(&b[at]), p) &&
-             isLdr64(read32le(&b[at + 4]), q) && p.destRegister != 31 &&
-             q.baseRegister == p.destRegister &&
-             q.destRegister == p.destRegister &&
-             has(o + at, IMAGE_REL_ARM64_PAGEBASE_REL21) &&
-             has(o + at + 4, IMAGE_REL_ARM64_PAGEOFFSET_12L);
-    };
-    return pair(0, a, l) && pair(12, ak, lk) && k != r && tp != r && tp != 31 &&
-           load == (0xf8606800 | r << 16 | tp << 5 | r) &&
-           eor == (0xcac00000 | r << 16 | TP_ROTATE << 10 | k << 5 | r);
-  }
-  // Padding the link redoes is no-operations.
-  case IMAGE_REL_LLVM_ALIGN: {
-    uint32_t pad = getAlignPadding(rel.SymbolTableIndex, o);
-    if ((1u << (rel.SymbolTableIndex & 31)) > sc.getAlignment() ||
-        (rel.SymbolTableIndex >> 27 & 1 && !sc.file->lineLoops.count(&sc)) ||
-        pad > b.size() || (!x64 && pad & 3))
-      return false;
-    for (ArrayRef<uint8_t> n = b.take_front(pad); !n.empty();) {
-      unsigned len = x64                                ? x86::getNopLength(n)
-                     : read32le(n.data()) == 0xd503201f ? 4
-                                                        : 0;
-      if (!len)
-        return false;
-      n = n.drop_front(len);
-    }
-    return true;
-  }
-  // A load whose next instruction is a call through its register; a tail
-  // jump after a jcc over it, which only a section whose code moves may
-  // hold over a jump of any length; a jump after one prefix byte.
-  case IMAGE_REL_LLVM_MEM_LOAD_CALL: {
-    bool rex = p & 4;
-    return o + 6 + rex <= c.size() && (!rex || c[o + 4] == 0x41) &&
-           c[o + 4 + rex] == 0xff &&
-           c[o + 5 + rex] == (0xd0 | (modRm >> 3 & 7));
-  }
-  case IMAGE_REL_LLVM_MEM_JUMP_TAIL: {
-    size_t at = o - getBytesBefore(t);
-    return !(w & JumpOverJcc) || (at >= 2 && (c[at - 2] & 0xf0) == 0x70 &&
-                                  (sc.movable || c[at - 1] == o + 4 - at));
-  }
-  case IMAGE_REL_LLVM_FUSED_READ:
-    return x64 || isPointerLdr(w);
-  case IMAGE_REL_LLVM_JUMP32:
-    return modRm == 0xe9 || (o > 1 && op == 0x0f && (modRm & 0xf0) == 0x80);
-  case IMAGE_REL_LLVM_JUMP8:
-    return !b.empty() && (modRm == 0xeb || (modRm & 0xf0) == 0x70);
-  case IMAGE_REL_LLVM_FUSED_COMPARE:
-    return b.size() >= 5 && !b[4];
-  case IMAGE_REL_LLVM_FUSED_TEST: {
-    if (!x64)
-      return true;
-    FusedInsn insn;
-    stays = dec->decodeFused(b, insn) && insn.use == FusedUse::Test;
-    return stays && insn.size == 3;
-  }
-  // An access through the register alone, whose form relative to rip is at
-  // most fifteen bytes. An index reads the record word its fact states: the
-  // TLS index's address as an access, on ARM64 ldr or ldrsw, an offset added
-  // unscaled to another register.
-  case IMAGE_REL_LLVM_FUSED_ACCESS:
-  case IMAGE_REL_LLVM_FUSED_INDEX: {
-    bool index = t == IMAGE_REL_LLVM_FUSED_INDEX;
-    size_t i = &rel - sc.getRelocs().data();
-    std::optional<uint64_t> fact = sc.file->getSiteFact(&sc, i, SiteFactIndex);
-    uint64_t f = fact.value_or(0), word = f & ~uint64_t(SiteFactViaFirst);
-    if (index && getChainSite(sc, i) != ChainSite::None)
-      return true;
-    if (index && (!fact || !getTlsRecordWordSize(word)))
-      return false;
-    if (!x64)
-      return !index  ? (w & 0x3b000000) == 0x39000000 ||
-                           (w & 0x3b800000) == 0x29000000
-             : !word ? (w & 0xfffffc00) == 0xb9400000 ||
-                           (w & 0xfffffc00) == 0xb9800000
-                     : (w & 0xffe0fc00) == 0x8b000000 ||
-                           (w & 0x3b20fc00) == 0x38206800;
-    FusedInsn insn;
-    SmallString<16> direct;
-    unsigned field;
-    stays =
-        dec->decodeFused(b, insn, &direct, &field, !(f & SiteFactViaFirst)) &&
-        insn.use == (index && word ? FusedUse::Index : FusedUse::Access);
-    return stays && !direct.empty() && direct.size() <= 15;
-  }
-  // lea a(r), r of the stated length and constant, after a load into r;
-  // ARM64 add xd, xn, #imm.
-  case IMAGE_REL_LLVM_FUSED_ADD: {
-    if (!x64)
-      return true;
-    const coff_relocation *load = &rel - 1;
-    FusedInsn insn;
-    return &rel != sc.getRelocs().begin() && o >= 7 &&
-           getCountedForm(load->Type) == IMAGE_REL_LLVM_MEM_LOAD &&
-           load->VirtualAddress + 4 == o && dec->decodeFused(b, insn) &&
-           insn.use == FusedUse::Add && insn.size == getBytesFrom(sc, rel) &&
-           insn.disp == getFusedAddend(rel) &&
-           insn.reg == getLoadRegister(sc, o - 4, isRex2(load->Type));
-  }
-  default:
-    return true;
-  }
-}
-
-// Returns whether rel's instructions have the form its type states, and
-// reports them otherwise. Without a decoder an x86-64 fused site stays.
+// Whether the link can rewrite rel's site as its type states. The assembler
+// guarantees the form, so what is left is what the rewrite itself needs: the
+// site's bytes inside its section, an x86-64 access's form relative to rip,
+// which only the decoder gives and which must fit fifteen bytes, and a jump
+// free of a prefix its direct form could not drop. A base site needs the
+// object's owned thread-local model.
 static bool checkSite(const SectionChunk &sc, const coff_relocation &rel) {
-  X86Decoder *dec = X86Decoder::get();
-  if (rel.VirtualAddress > sc.getContents().size() ||
-      (!dec && decodes(sc, rel.Type)))
+  ArrayRef<uint8_t> c = sc.getContents();
+  uint16_t t = rel.Type;
+  uint32_t o = rel.VirtualAddress;
+  bool x64 = isX64(sc);
+  FusedUse use = getUse(sc, t);
+  size_t need = t == IMAGE_REL_LLVM_TLS_BASE ? (x64 ? 22 : 24)
+                : t == IMAGE_REL_LLVM_ALIGN
+                    ? getAlignPadding(rel.SymbolTableIndex, o)
+                : x64 && (use != FusedUse::None || t == IMAGE_REL_LLVM_JUMP8)
+                    ? 1
+                    : 4;
+  if (o > c.size() || c.size() - o < need ||
+      (x64 && getSiteBytes(t) && o < getBytesBefore(t)))
     return false;
-  if (rel.Type == IMAGE_REL_LLVM_TLS_BASE && !sc.file->tlsModel) {
+  if (t == IMAGE_REL_LLVM_TLS_BASE && !sc.file->tlsModel) {
     reportSite(sc, rel,
                "in an object that does not state the owned thread-local model");
     return false;
   }
-  bool stays = false;
-  if (hasForm(sc, rel, dec, stays))
+  if (!x64)
     return true;
-  if (!stays)
-    reportSite(sc, rel, "does not have the instructions its type states");
-  return false;
+  if (isMemJump(t))
+    return llvm::none_of(
+        c.slice(o - getBytesBefore(t), getRelocRow(AMD64, t)->Prefixes),
+        [](uint8_t p) { return StringRef("\x64\x65\x66\x67\xf0\xf3").contains(p); });
+  size_t i = &rel - sc.getRelocs().data();
+  if (use != FusedUse::Access &&
+      (use != FusedUse::Index || getChainSite(sc, i) != ChainSite::None))
+    return true;
+  X86Decoder *dec = X86Decoder::get();
+  uint64_t f = sc.file->getSiteFact(&sc, i, SiteFactIndex).value_or(0);
+  FusedInsn insn;
+  SmallString<16> direct;
+  unsigned field;
+  return dec &&
+         dec->decodeFused(c.drop_front(o), insn, &direct, &field,
+                          !(f & SiteFactViaFirst)) &&
+         !direct.empty() && direct.size() <= 15;
 }
 
 //===----------------------------------------------------------------------===//

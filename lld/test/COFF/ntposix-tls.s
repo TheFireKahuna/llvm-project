@@ -234,9 +234,7 @@
 # RUN: not %{exe} x64-bad.obj small.obj \
 # RUN:   -out:bad.exe 2>&1 | FileCheck --check-prefix=X64-BAD %s
 
-# X64-BAD:      error: x64-bad.obj: .text+0x7: IMAGE_REL_LLVM_TLS_BASE does not have the instructions its type states
-# X64-BAD-NEXT: error: x64-bad.obj: .text+0x1d: IMAGE_REL_LLVM_TLS_BASE does not have the instructions its type states
-# X64-BAD-NEXT: error: x64-bad.obj: IMAGE_REL_LLVM_TPOFF32 relocation against main, which is not a thread-local
+# X64-BAD:      error: x64-bad.obj: IMAGE_REL_LLVM_TPOFF32 relocation against main, which is not a thread-local
 # X64-BAD-NOT:  error:
 
 ## On ARM64 the link-time place is one add and a wide executable's word one
@@ -346,9 +344,7 @@
 # RUN: not %{dlla64} a64-bad.obj small-a64.obj -out:bad-a64.dll 2>&1 | \
 # RUN:   FileCheck --check-prefix=A64-BAD %s
 
-# A64-BAD:      error: a64-bad.obj: .text+0x4: IMAGE_REL_LLVM_TLS_BASE does not have the instructions its type states
-# A64-BAD-NEXT: error: a64-bad.obj: .text+0x1c: IMAGE_REL_LLVM_TLS_BASE does not have the instructions its type states
-# A64-BAD-NEXT: error: a64-bad.obj: IMAGE_REL_LLVM_TPOFF_LOW12L relocation against tv needs an image whose thread-local place the link knows
+# A64-BAD:      error: a64-bad.obj: IMAGE_REL_LLVM_TPOFF_LOW12L relocation against tv needs an image whose thread-local place the link knows
 # A64-BAD-NOT:  error:
 
 ## :tprel_lo12: and :dtprel_lo12:, which -mtls-size=12 writes, are checked to
@@ -423,22 +419,6 @@ read:
   .globl main
 main:
   movl main@TPOFF(%r14), %eax
-## The rotate is of another register than the base.
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
-  movq __imp___tp_register$init(%rip), %rdx
-  movq (%r14,%rdx), %rdx
-  rorq $17, %rcx
-  xorq __imp___tp_register$init+16(%rip), %rdx
-## The site ends the section.
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
-  movq __imp___tp_register$init(%rip), %rdx
-## Code that is not live is not checked.
-  .section .text$dead,"xr",discard,dead
-  .globl dead
-dead:
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
-  movq __imp___tp_register$init(%rip), %rdx
-
 #--- a64.s
   .text
   .globl main
@@ -483,23 +463,6 @@ site:
   .globl main
 main:
   ldr w1, [x28, :tprel_lo12:tv]
-## The eor rotates the key, not the word.
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
-  adrp x9, __imp___tp_register$init
-  ldr x9, [x9, :lo12:__imp___tp_register$init]
-  ldr x9, [x28, x9]
-  adrp x10, __imp___tp_register$init+16
-  ldr x10, [x10, :lo12:__imp___tp_register$init+16]
-  eor x9, x9, x10, ror #17
-## The key's register is the base's.
-  .reloc ., IMAGE_REL_LLVM_TLS_BASE
-  adrp x9, __imp___tp_register$init
-  ldr x9, [x9, :lo12:__imp___tp_register$init]
-  ldr x9, [x28, x9]
-  adrp x9, __imp___tp_register$init+16
-  ldr x9, [x9, :lo12:__imp___tp_register$init+16]
-  eor x9, x9, x9, ror #17
-
 #--- small.s
   .section .tls$,"dw"
   .p2align 5
