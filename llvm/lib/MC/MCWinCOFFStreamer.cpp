@@ -526,13 +526,6 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
       Kind && mc::isRelocRelocation(*Kind) ? getCOFFRelocType(*Kind) : 0;
   COFF::FusedUse Use =
       MCII ? COFF::getFusedMarkerUse(Machine, Type) : COFF::FusedUse::None;
-  // An instruction states its own type, which the linker then trusts; .reloc
-  // states a marker, whose instruction finishInstruction checks, or a
-  // thread-local base, whose form the writer checks.
-  if (MCII && Type >> 15 && Use == COFF::FusedUse::None &&
-      Type != COFF::IMAGE_REL_LLVM_TLS_BASE)
-    return getContext().reportError(
-        Loc, Name + " is stated by the instruction it is on, not by .reloc");
   // The type of a fused jump is that of its site, which records it, as it
   // does a marker whose index it gives.
   if (Use != COFF::FusedUse::Jump &&

@@ -1605,25 +1605,20 @@ public:
       : X86AsmBackend(CLOpts, T, STI), Is64Bit(is64Bit) {}
 
   std::optional<MCFixupKind> getFixupKind(StringRef Name) const override {
-    // On x86-64 .reloc also states the types that mark a place and encode no
-    // field.
+    // On x86-64 .reloc also states the native types that mark a place and
+    // encode no field, and in a Windows Itanium or NT-POSIX object a marker.
     unsigned Type =
         StringSwitch<unsigned>(Name)
             .Case("IMAGE_REL_AMD64_ABSOLUTE", COFF::IMAGE_REL_AMD64_ABSOLUTE)
             .Case("IMAGE_REL_AMD64_SREL32", COFF::IMAGE_REL_AMD64_SREL32)
-            .Case("IMAGE_REL_LLVM_ALIGN", COFF::IMAGE_REL_LLVM_ALIGN)
             .Default(-1u);
-    // A Windows Itanium or NT-POSIX object marks its fused sites, and the
-    // sequence that forms an image's thread-local base.
-    if (getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-      if (uint16_t T =
-              COFF::getLLVMRelocType(COFF::IMAGE_FILE_MACHINE_AMD64, Name);
-          T == COFF::IMAGE_REL_LLVM_TLS_BASE ||
-          COFF::getFusedMarkerUse(COFF::IMAGE_FILE_MACHINE_AMD64, T) !=
-              COFF::FusedUse::None)
-        Type = T;
     if (Is64Bit && Type != -1u)
       return getCOFFRelocFixupKind(Type);
+    if (Is64Bit &&
+        getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      if (auto Kind =
+              getCOFFMarkerFixupKind(COFF::IMAGE_FILE_MACHINE_AMD64, Name))
+        return Kind;
     return StringSwitch<std::optional<MCFixupKind>>(Name)
         .Case("dir32", FK_Data_4)
         .Case("secrel32", FK_SecRel_4)

@@ -11,6 +11,7 @@
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCFixup.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include <memory>
@@ -36,6 +37,19 @@ constexpr MCFixupKind getCOFFRelocFixupKind(unsigned Type) {
 constexpr unsigned getCOFFRelocType(MCFixupKind Kind) {
   return Kind >= FK_NONE - 0x100 ? 0x8000 | (Kind - (FK_NONE - 0x100))
                                  : Kind - FirstLiteralRelocationKind;
+}
+
+/// The fixup kind of the fork type that .reloc names as \p Name in an object
+/// for \p Machine: a marker, whose instruction the assembler checks, or a
+/// thread-local base, whose form the writer checks. The instruction states
+/// every other fork type, which .reloc does not name.
+inline std::optional<MCFixupKind> getCOFFMarkerFixupKind(uint16_t Machine,
+                                                         StringRef Name) {
+  uint16_t Type = COFF::getLLVMRelocType(Machine, Name);
+  if (Type == COFF::IMAGE_REL_LLVM_TLS_BASE ||
+      COFF::getFusedMarkerUse(Machine, Type) != COFF::FusedUse::None)
+    return getCOFFRelocFixupKind(Type);
+  return std::nullopt;
 }
 
 class MCWinCOFFObjectTargetWriter : public MCObjectTargetWriter {

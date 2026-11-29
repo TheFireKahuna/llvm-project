@@ -365,16 +365,9 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, const MCValue &Target,
 
 std::optional<MCFixupKind>
 AArch64AsmBackend::getFixupKind(StringRef Name) const {
-  // A Windows Itanium or NT-POSIX object marks its fused sites, the test of
-  // an import pointer, and the sequence that forms an image's thread-local
-  // base.
   if (TheTriple.isWindowsItaniumOrNTPOSIXEnvironment())
-    if (uint16_t T =
-            COFF::getLLVMRelocType(COFF::IMAGE_FILE_MACHINE_ARM64, Name);
-        T == COFF::IMAGE_REL_LLVM_TLS_BASE ||
-        COFF::getFusedMarkerUse(COFF::IMAGE_FILE_MACHINE_ARM64, T) !=
-            COFF::FusedUse::None)
-      return getCOFFRelocFixupKind(T);
+    if (auto Kind = getCOFFMarkerFixupKind(COFF::IMAGE_FILE_MACHINE_ARM64, Name))
+      return Kind;
   if (!TheTriple.isOSBinFormatELF())
     return std::nullopt;
 
