@@ -143,7 +143,7 @@ using COFF::detail::RelocRows;
 
 // A row of table Table of T: Members numbers from Type.
 #define COFF_ROW(Table, Index, Type, Name, Members, Field, Expr, Part, K, Use, \
-                 Flags, Site, Before, After)                                   \
+                 Flags, Site, Before, After, Form)                             \
   T.Table[Index] = {Type,                                                      \
                     COFF::RelocField::Field,                                   \
                     COFF::RelocExpr::Expr,                                     \
@@ -155,14 +155,15 @@ using COFF::detail::RelocRows;
                     After,                                                     \
                     Members,                                                   \
                     Flags,                                                     \
-                    Name};
+                    Name,                                                      \
+                    COFF::FormClass::Form};
 // The native types of the machine whose names begin with MachinePrefix; a
 // machine other than AMD64 and ARM64 states no sites.
 #define COFF_NATIVE_SITED(Name, Value, ...)                                    \
   COFF_ROW(Native.R, Value, Value, MachinePrefix #Name, 1, __VA_ARGS__)
 #define COFF_NATIVE(Name, Value, F, Expr, Part, K, Use, Flags)                 \
   COFF_ROW(R, Value, Value, MachinePrefix #Name, 1, F, Expr, Part, K, Use,     \
-           Flags, Field, 0, 0)
+           Flags, Field, 0, 0, None)
 #define COFF_LLVM_SINGLE(Name, ...)                                            \
   COFF_ROW(LLVM, COFF::IMAGE_REL_LLVM_##Name & 0x7f,                           \
            COFF::IMAGE_REL_LLVM_##Name, "IMAGE_REL_LLVM_" #Name, 1,            \

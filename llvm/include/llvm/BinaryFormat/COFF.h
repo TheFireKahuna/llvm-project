@@ -598,6 +598,7 @@ namespace RelocFlag {
 enum : uint16_t {
   NoSymbol = 1,       ///< Its index names no symbol (relocationNamesNoSymbol).
   Resizes = 2,        ///< The linker may resize code at it.
+  Forms = 4,          ///< Its site's forms are those its object states.
   Address = 8,        ///< It may take its function's address, for CFG.
   Fused = 16,         ///< A fused site or read, bound only where checked.
   NoAddend = 32,      ///< Its field holds site facts or bits the linker writes.
@@ -613,6 +614,42 @@ enum : uint16_t {
 };
 } // namespace RelocFlag
 
+/// What a linker's form is a form of. A site is of the class its type's row
+/// states: its RelocSite, or one of those after them where the type says
+/// more than the kind of site does. The rest are code that a linker makes.
+namespace FormClass {
+// clang-format off
+enum : uint8_t {
+  Field, Word, Address, Load, Read, Call, Jump, Branch, CallField, Test, Use,
+  Page, Opaque,
+  /// A site whose code its object states; the base of the image's
+  /// thread-locals; a place before an instruction; a load and the call
+  /// through its register; a LEB128 that is not signed, and one that is.
+  Stated = 14, Tls, Insert, LoadCall, Uleb, Sleb,
+  /// An AMD64 jump: a jmp; a jcc; a jcc over a jmp, direct or through a
+  /// pointer; an instruction with a distance of one byte only; and that
+  /// where the flags are dead after it, by how it counts.
+  Jmp, Jcc, Over, JumpOver, Loop, Dec64, Test64, Test32, Dec32,
+  /// An ARM64 page with the instruction after it, by that instruction; a
+  /// site that reads a load's register, by its use; a branch of a short
+  /// reach, by its field.
+  PairAdd, PairW, PairX, PairSW, UseCall, UseJump, UseOffset, Span19, Span14,
+  /// A gate's test: where the flags are dead or the register is the site's
+  /// own; out of a branch's reach; where the flags are live; and the call
+  /// that one then takes out of line.
+  GateTest, GateFar, GateLive, GateCall,
+  /// A guard: of a site that loads into a register it overwrites, with the
+  /// flags dead or live; of any other instruction; of a place. One gate's
+  /// part of a guard that has parts.
+  Guard, GuardValue, GuardInsn, GuardWait, GuardPart,
+  /// The unwind information of each guard that has its own, and a function
+  /// table entry: with its information apart, or packed in it.
+  InfoValue, InfoInsn, InfoWait, Entry, EntryPacked,
+  None = 63
+};
+// clang-format on
+} // namespace FormClass
+
 /// What a relocation type is on one machine.
 struct RelocRow {
   uint16_t Type = 0;
@@ -626,6 +663,7 @@ struct RelocRow {
   uint16_t Members = 1;          ///< A family's numbers on the machine.
   uint16_t Flags = 0;
   const char *Name = nullptr;
+  uint8_t Form = FormClass::None;
 
   bool has(uint16_t Flag) const { return Flags & Flag; }
 };

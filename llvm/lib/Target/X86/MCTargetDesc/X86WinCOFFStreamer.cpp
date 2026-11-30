@@ -272,7 +272,9 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   uint16_t Family = Site.Use == COFF::FusedUse::Access
                         ? COFF::IMAGE_REL_LLVM_FUSED_ACCESS
                         : COFF::IMAGE_REL_LLVM_FUSED_INDEX;
-  Form.Type = COFF::makeX86FusedSite(Family, Code.size(), COFF::NoSiteForm);
+  Form.Type =
+      COFF::makeSite(Family, {{COFF::SiteField::Length, unsigned(Code.size())},
+                              {COFF::SiteField::Form, COFF::NoSiteForm}});
   int Mem = X86II::getMemoryOperandIdx(MCII->get(Opcode));
   if (Mem < 0)
     return Form;
@@ -316,8 +318,10 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   // An entry past the number's room is the marker's SiteFactForm.
   unsigned Entry = addSiteForm(
       Direct, Index ? COFF::SiteFormAbs32 : COFF::SiteFormPCRel32, Disp, STI);
-  Form.Type = COFF::makeX86FusedSite(
-      Family, Code.size(), std::min(Entry, unsigned(COFF::NoSiteForm)));
+  Form.Type = COFF::makeSite(
+      Family, {{COFF::SiteField::Length, unsigned(Code.size())},
+               {COFF::SiteField::Form,
+                std::min(Entry, unsigned(COFF::NoSiteForm))}});
   if (Entry != ~0u && Entry >= COFF::NoSiteForm)
     Form.FormFacts.push_back(Entry);
   if (Index && Site.ThreadPointer >= 0) {
@@ -395,7 +399,7 @@ void X86WinCOFFStreamer::stateAbsoluteForms(const MCInst &Inst, MCFragment &F,
                                  ? X86::AddrIndexReg
                                  : X86::AddrBaseReg))
           .setReg(Temp);
-      Tail = COFF::getRel32Insn(Type).After;
+      Tail = COFF::getSiteField(Type, COFF::SiteField::After);
     }
     Then.getOperand(X86II::getMemoryOperandIdx(MCII->get(Then.getOpcode())) +
                     X86::AddrDisp) = MCOperand::createImm(Target.getConstant());
@@ -517,9 +521,7 @@ void X86WinCOFFStreamer::finishScan(const Scan &S) {
     Field = MCFixup::create(
         Field.getOffset(), Field.getValue(),
         X86::getSiteFixupKind(
-            Type | (Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS
-                        ? unsigned(COFF::MoffsFlagsDead)
-                        : unsigned(COFF::SiteFlagsDead))),
+            COFF::withSiteField(Type, COFF::SiteField::FlagsDead, 1)),
         Field.isPCRel());
   // The stack pointer moves, and is no register to load.
   unsigned Free = S.Dead & ~(1u << 4);
@@ -830,11 +832,7 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // An instruction that holds a symbol's field and uses the stack pointer
   // runs nowhere but where it is. The place before it is stated, so that
   // the linker may put there the call of what the instruction waits for.
-  bool Stack = Family == COFF::IMAGE_REL_LLVM_ADDR32_IMM
-                   ? COFF::getAddr32Imm(Type).Stack
-                   : (COFF::isRel32Insn(Type) ||
-                      Family == COFF::IMAGE_REL_LLVM_ADDR32_INSN) &&
-                         COFF::getRel32Insn(Type).Stack;
+  bool Stack = COFF::getSiteField(Type, COFF::SiteField::Stack);
   if (Stack) {
     MCSymbol *At = Ctx.createTempSymbol();
     getAssembler().registerSymbol(*At);

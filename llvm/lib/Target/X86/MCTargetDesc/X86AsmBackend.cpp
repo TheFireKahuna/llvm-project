@@ -870,7 +870,8 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
           : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
           : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
           : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
-              ? COFF::getRel32Insn(X86::getSiteType(Fixup.getKind())).After
+              ? COFF::getSiteField(X86::getSiteType(Fixup.getKind()),
+                                   COFF::SiteField::After)
               : 0;
       if (Op >= 0 && Size == 1)
         W.addSpan(F, Fixup, *F.getParent(), COFF::SpanJump32,

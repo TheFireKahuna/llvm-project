@@ -205,7 +205,8 @@ TEST(COFFRelocTest, SiteSizes) {
 // A family is one type of many numbers: each has the family's row and name,
 // and the number less the family's first states operands of the site.
 TEST(COFFRelocTest, Families) {
-  uint16_t Load = IMAGE_REL_LLVM_MEM_LOAD + (SiteRex2 | 17);
+  uint16_t Load =
+      withSiteField(IMAGE_REL_LLVM_MEM_LOAD, SiteField::Rex2, 1);
   const RelocRow *Row = getRelocRow(IMAGE_FILE_MACHINE_AMD64, Load);
   ASSERT_TRUE(Row);
   EXPECT_EQ(Row->Type, IMAGE_REL_LLVM_MEM_LOAD);
@@ -213,28 +214,36 @@ TEST(COFFRelocTest, Families) {
   EXPECT_EQ(getRelocFamily(Load), IMAGE_REL_LLVM_MEM_LOAD);
   EXPECT_EQ(getLLVMRelocName(IMAGE_FILE_MACHINE_AMD64, Load),
             "IMAGE_REL_LLVM_MEM_LOAD");
-  EXPECT_EQ(getSiteReg(Load), 17u);
-  EXPECT_TRUE(isSiteRex2(Load));
+  EXPECT_TRUE(getSiteField(Load, SiteField::Rex2));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Load).Before, 4);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Load).After, 4);
+  // The register is read from the site: mov x(%rip), %r17 behind REX2, and
+  // mov x(%rip), %r9 behind REX.
+  const uint8_t R17[] = {0xd5, 0x48, 0x8b, 0x0d}, R9[] = {0x4c, 0x8b, 0x0d};
+  EXPECT_EQ(getSiteReg(Load, R17), 17u);
+  EXPECT_EQ(getSiteReg(IMAGE_REL_LLVM_MEM_LOAD, R9), 9u);
+  // A field is set whatever it held, and a family states only its own.
+  EXPECT_EQ(withSiteField(Load, SiteField::Rex2, 0), IMAGE_REL_LLVM_MEM_LOAD);
+  EXPECT_EQ(withSiteField(Load, SiteField::Stack, 1), Load);
+  EXPECT_EQ(getSiteField(Load, SiteField::Stack), 0u);
   // A number past a family's last is no type, and ARM64 has the families
   // its rows name.
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_AMD64,
-                           IMAGE_REL_LLVM_MEM_LOAD_CALL + 16));
+                           IMAGE_REL_LLVM_MEM_LOAD_CALL + 4));
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_MEM_LOAD));
   EXPECT_TRUE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_FUSED_READ));
   EXPECT_FALSE(
       getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_FUSED_READ + 1));
-  // The call through one of r8 to r11 is a byte longer.
+  // The call through one of r8 to r15 is a byte longer.
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64,
-                          IMAGE_REL_LLVM_MEM_LOAD_CALL + 9)
+                          withSiteField(IMAGE_REL_LLVM_MEM_LOAD_CALL,
+                                        SiteField::High, 1))
                 .After,
             7);
   // A lea's number may say that the flags are dead after it.
-  uint16_t Lea = IMAGE_REL_LLVM_LEA + (SiteFlagsDead | 3);
-  EXPECT_TRUE(isSiteFlagsDead(Lea));
-  EXPECT_FALSE(isSiteRex2(Lea));
-  EXPECT_EQ(getSiteReg(Lea), 3u);
+  uint16_t Lea = withSiteField(IMAGE_REL_LLVM_LEA, SiteField::FlagsDead, 1);
+  EXPECT_TRUE(getSiteField(Lea, SiteField::FlagsDead));
+  EXPECT_FALSE(getSiteField(Lea, SiteField::Rex2));
   EXPECT_TRUE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Lea));
   EXPECT_FALSE(
       relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_LEA));
@@ -253,19 +262,18 @@ TEST(COFFRelocTest, Families) {
   EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_JUMP8).IsJcc);
   // REL32_INSN: the bytes before and after, the read and the stack pointer.
   uint16_t Insn = makeRel32Insn(4, 4, getRel32ReadCode(16), true);
-  Rel32Insn R = getRel32Insn(Insn);
-  EXPECT_EQ(R.Before, 4);
-  EXPECT_EQ(R.After, 4);
-  EXPECT_TRUE(R.Reads);
-  EXPECT_EQ(R.Width, 16);
-  EXPECT_TRUE(R.Stack);
+  EXPECT_EQ(getSiteField(Insn, SiteField::Before), 4u);
+  EXPECT_EQ(getSiteField(Insn, SiteField::After), 4u);
+  EXPECT_EQ(getRel32ReadBytes(getSiteField(Insn, SiteField::Read)), 16u);
+  EXPECT_TRUE(getSiteField(Insn, SiteField::Stack));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Insn).After, 8);
-  EXPECT_FALSE(getRel32Insn(makeRel32Insn(2, 0, 0, false)).Reads);
-  R = getRel32Insn(makeRel32Insn(2, 0, getRel32ReadCode(0), false));
-  EXPECT_TRUE(R.Reads);
-  EXPECT_EQ(R.Width, 0);
-  R = getRel32Insn(makeRel32Insn(2, 0, getRel32ReadCode(10), false));
-  EXPECT_EQ(R.Width, 10);
+  EXPECT_FALSE(
+      getSiteField(makeRel32Insn(2, 0, 0, false), SiteField::Read));
+  unsigned Read = getSiteField(
+      makeRel32Insn(2, 0, getRel32ReadCode(0), false), SiteField::Read);
+  EXPECT_TRUE(Read);
+  EXPECT_EQ(getRel32ReadBytes(Read), 0u);
+  EXPECT_EQ(getRel32ReadBytes(getRel32ReadCode(10)), 10u);
   // The index of a base site states its registers.
   TlsBaseSite Base = getTlsBaseSite(IMAGE_FILE_MACHINE_AMD64,
                                     makeTlsBaseIndex(3, 14, 1));
@@ -281,17 +289,13 @@ TEST(COFFRelocTest, Families) {
                 .Key,
             9);
   // The load of a record's word.
-  FusedWord Word =
-      getFusedWord(IMAGE_FILE_MACHINE_AMD64,
-                   makeFusedWord(IMAGE_FILE_MACHINE_AMD64, 12, true, 9, 4));
-  EXPECT_EQ(Word.Word, 12);
-  EXPECT_TRUE(Word.Indexed);
-  EXPECT_EQ(Word.Dest, 9);
-  EXPECT_EQ(Word.Length, 4);
-  Word = getFusedWord(IMAGE_FILE_MACHINE_ARM64,
-                      makeFusedWord(IMAGE_FILE_MACHINE_ARM64, 8, true));
-  EXPECT_EQ(Word.Word, 8);
-  EXPECT_TRUE(Word.Indexed);
+  uint16_t Word = makeFusedWord(IMAGE_FILE_MACHINE_AMD64, 12, true, 9, 4);
+  EXPECT_EQ(getSiteField(Word, SiteField::Word), 12u);
+  EXPECT_TRUE(getSiteField(Word, SiteField::Indexed));
+  EXPECT_EQ(getSiteField(Word, SiteField::Dest), 9u);
+  EXPECT_EQ(getSiteField(Word, SiteField::Length), 4u);
+  EXPECT_EQ(makeFusedWord(IMAGE_FILE_MACHINE_ARM64, 8, true),
+            IMAGE_REL_LLVM_FUSED_WORD + 4);
   EXPECT_TRUE(getRelocRow(
       IMAGE_FILE_MACHINE_ARM64,
       makeFusedWord(IMAGE_FILE_MACHINE_ARM64, 12, true)));
@@ -330,47 +334,52 @@ TEST(COFFRelocTest, IndexFacts) {
 
 // A fused access's number states its length and its direct form's entry.
 TEST(COFFRelocTest, X86FusedSites) {
-  uint16_t Type = makeX86FusedSite(IMAGE_REL_LLVM_FUSED_ACCESS, 4, 3);
-  EXPECT_EQ(getX86FusedSite(Type).Length, 4);
-  EXPECT_EQ(getX86FusedSite(Type).Form, 3);
+  uint16_t Type = makeSite(IMAGE_REL_LLVM_FUSED_ACCESS,
+                           {{SiteField::Length, 4}, {SiteField::Form, 3}});
+  EXPECT_EQ(getSiteField(Type, SiteField::Length), 4u);
+  EXPECT_EQ(getSiteField(Type, SiteField::Form), 3u);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Type).After, 4);
-  Type = makeX86FusedSite(IMAGE_REL_LLVM_FUSED_INDEX, 15, NoSiteForm);
-  EXPECT_EQ(getX86FusedSite(Type).Form, NoSiteForm);
+  Type = makeSite(IMAGE_REL_LLVM_FUSED_INDEX,
+                  {{SiteField::Length, 15}, {SiteField::Form, NoSiteForm}});
+  EXPECT_EQ(getSiteField(Type, SiteField::Form), NoSiteForm);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Type).After, 15);
 }
 
-// A lea of 16 or 32 bits states what a 64-bit lea does and its width.
+// A lea of 16 or 32 bits states its width and the bytes of its prefix.
 TEST(COFFRelocTest, NarrowLea) {
   // lea x(%rip), %r9w behind an operand-size prefix and REX.
-  uint16_t Lea = IMAGE_REL_LLVM_LEA_NARROW + (SiteNarrow16 | SiteFlagsDead | 9);
+  uint16_t Lea32 = makeSite(IMAGE_REL_LLVM_LEA_NARROW,
+                            {{SiteField::FlagsDead, 1}}),
+           Lea = makeSite(Lea32,
+                          {{SiteField::Narrow16, 1}, {SiteField::Prefix, 1}});
+  const uint8_t R9w[] = {0x66, 0x44, 0x8d, 0x0d}, Eax[] = {0x8d, 0x05};
   const RelocRow *Row = getRelocRow(IMAGE_FILE_MACHINE_AMD64, Lea);
   ASSERT_TRUE(Row);
   EXPECT_EQ(Row->Site, RelocSite::Address);
-  EXPECT_EQ(getSiteReg(Lea), 9u);
-  EXPECT_EQ(getNarrowLeaBytes(Lea), 2u);
-  EXPECT_TRUE(isSiteFlagsDead(Lea));
+  EXPECT_EQ(getSiteReg(Lea, R9w), 9u);
+  EXPECT_TRUE(getSiteField(Lea, SiteField::FlagsDead));
   EXPECT_FALSE(isSiteRegFree(Lea));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Lea).Before, 4);
   // lea x(%rip), %eax is two bytes before its field, and behind REX2 four.
+  EXPECT_EQ(getSiteReg(IMAGE_REL_LLVM_LEA_NARROW, Eax), 0u);
   EXPECT_EQ(
       getSiteExtent(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_LEA_NARROW).Before,
       2);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64,
-                          IMAGE_REL_LLVM_LEA_NARROW + (SiteRex2 | 17))
+                          withSiteField(IMAGE_REL_LLVM_LEA_NARROW,
+                                        SiteField::Prefix, 2))
                 .Before,
             4);
-  EXPECT_EQ(getNarrowLeaBytes(IMAGE_REL_LLVM_LEA_NARROW), 4u);
   // The flags are stated in any section. Code goes before a lea of 32 bits
   // where the linker moves its section's code, and before none of 16, which
   // leaves the rest of its register as it was.
   EXPECT_FALSE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Lea));
-  uint16_t Lea32 = IMAGE_REL_LLVM_LEA_NARROW + (SiteFlagsDead | 2);
   EXPECT_TRUE(isSiteRegFree(Lea32));
   EXPECT_TRUE(mayPutCodeBefore(Lea32, 0));
   EXPECT_FALSE(mayPutCodeBefore(Lea, 0));
   // A load states the flags in its field, which holds no addend.
-  EXPECT_TRUE(mayPutCodeBefore(IMAGE_REL_LLVM_MEM_LOAD + 3, LoadFlagsDead));
-  EXPECT_FALSE(mayPutCodeBefore(IMAGE_REL_LLVM_MEM_LOAD + 3, 0));
+  EXPECT_TRUE(mayPutCodeBefore(IMAGE_REL_LLVM_MEM_LOAD, LoadFlagsDead));
+  EXPECT_FALSE(mayPutCodeBefore(IMAGE_REL_LLVM_MEM_LOAD, 0));
   EXPECT_TRUE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Lea32));
   EXPECT_FALSE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64,
                                        IMAGE_REL_LLVM_LEA_NARROW));
@@ -384,66 +393,68 @@ TEST(COFFRelocTest, Addr32Sites) {
   EXPECT_EQ(getRelocFamily(Insn), IMAGE_REL_LLVM_ADDR32_INSN);
   EXPECT_TRUE(isAbsoluteSite(Insn));
   EXPECT_FALSE(isRel32Insn(Insn));
-  Rel32Insn R = getRel32Insn(Insn);
-  EXPECT_EQ(R.Before, 3);
-  EXPECT_EQ(R.After, 4);
-  EXPECT_EQ(R.Width, 4);
+  EXPECT_EQ(getSiteField(Insn, SiteField::Before), 3u);
+  EXPECT_EQ(getSiteField(Insn, SiteField::After), 4u);
+  EXPECT_EQ(getRel32ReadBytes(getSiteField(Insn, SiteField::Read)), 4u);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Insn).After, 8);
   const RelocRow *Row = getRelocRow(IMAGE_FILE_MACHINE_AMD64, Insn);
   ASSERT_TRUE(Row);
   EXPECT_EQ(Row->Expr, RelocExpr::VA);
   EXPECT_EQ(getRelocK(*Row, Insn), 0u);
   // An immediate.
-  uint16_t Imm = makeAddr32Imm(1, true);
-  EXPECT_EQ(getRelocFamily(Imm), IMAGE_REL_LLVM_ADDR32_IMM);
-  EXPECT_EQ(getAddr32Imm(Imm).Before, 1);
-  EXPECT_TRUE(getAddr32Imm(Imm).Stack);
+  uint16_t Imm = makeSite(IMAGE_REL_LLVM_ADDR32_IMM,
+                          {{SiteField::Before, 1}, {SiteField::Stack, 1}});
+  EXPECT_TRUE(getSiteField(Imm, SiteField::Stack));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Imm).Before, 1);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Imm).After, 4);
   // mov $x, %ecx states its register, that it writes all of it, and the
   // byte before its field; its load form is a SiteForm.
-  uint16_t Mov = makeAddr32Reg(1, false, false, true, 1);
-  Addr32Reg S = getAddr32Reg(Mov);
-  EXPECT_EQ(S.Reg, 1);
-  EXPECT_EQ(S.Before, 1);
-  EXPECT_FALSE(S.FlagsDead);
-  EXPECT_TRUE(getAddr32Reg(Mov | SiteFlagsDead).FlagsDead);
+  uint16_t Mov = makeSite(IMAGE_REL_LLVM_ADDR32_REG,
+                          {{SiteField::Reg, 1},
+                           {SiteField::RegFree, 1},
+                           {SiteField::Before, 1}});
+  EXPECT_EQ(getSiteReg(Mov, {}), 1u);
   EXPECT_TRUE(isSiteRegFree(Mov));
-  EXPECT_FALSE(isSiteRegFree(makeAddr32Reg(2, false, true, false, 2)));
+  EXPECT_FALSE(isSiteRegFree(
+      withSiteField(IMAGE_REL_LLVM_ADDR32_REG, SiteField::Before, 2)));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Mov).Before, 1);
-  // add $x, %r17d behind REX2: four bytes before the field.
-  S = getAddr32Reg(makeAddr32Reg(17, true, true, false, 4));
-  EXPECT_TRUE(S.Rex2);
-  EXPECT_EQ(S.Before, 4);
   // It keeps its size in every section.
-  EXPECT_FALSE(
-      relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Mov | SiteFlagsDead));
+  uint16_t MovDead = withSiteField(Mov, SiteField::FlagsDead, 1);
+  EXPECT_FALSE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, MovDead));
+  EXPECT_FALSE(mayPutCodeBefore(MovDead, 0));
   // movabs $x, %r9, which the linker may write as a load or a lea.
-  uint16_t Abs = IMAGE_REL_LLVM_ADDR64_REG + 9;
+  uint16_t Abs = IMAGE_REL_LLVM_ADDR64_REG,
+           AbsDead = withSiteField(Abs, SiteField::FlagsDead, 1);
+  const uint8_t R9[] = {0x49, 0xb9};
   EXPECT_TRUE(isAbsoluteSite(Abs));
   EXPECT_TRUE(isSiteRegFree(Abs));
-  EXPECT_EQ(getSiteReg(Abs), 9u);
+  EXPECT_EQ(getSiteReg(Abs, R9), 9u);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Abs).Before, 2);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Abs).After, 8);
-  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Abs + SiteRex2).Before, 3);
-  EXPECT_TRUE(isSiteFlagsDead(Abs + SiteFlagsDead));
-  EXPECT_TRUE(mayPutCodeBefore(Abs + SiteFlagsDead, 0));
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64,
+                          withSiteField(Abs, SiteField::Rex2, 1))
+                .Before,
+            3);
+  EXPECT_TRUE(mayPutCodeBefore(AbsDead, 0));
   EXPECT_FALSE(mayPutCodeBefore(Abs, 0));
-  EXPECT_FALSE(mayPutCodeBefore(Mov | SiteFlagsDead, 0));
   EXPECT_TRUE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Abs));
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, Mov));
-  // push $x, and movabs %eax, x: a store, of four bytes, behind no prefix,
-  // whose flags bit is its own; that of rax has REX.W before its opcode.
+  // push $x, and movabs %eax, x: a store, of four bytes, behind no prefix;
+  // that of rax has REX.W before its opcode.
   uint16_t Push = IMAGE_REL_LLVM_ADDR32_PUSH;
   EXPECT_TRUE(isAbsoluteSite(Push));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Push).Before, 1);
-  uint16_t Moffs = IMAGE_REL_LLVM_ADDR64_MOFFS + (2 << 1 | MoffsStore);
+  uint16_t Moffs = makeSite(IMAGE_REL_LLVM_ADDR64_MOFFS,
+                            {{SiteField::Width, 2}, {SiteField::Store, 1}});
   EXPECT_TRUE(isAbsoluteSite(Moffs));
-  EXPECT_FALSE(isSiteFlagsDead(Moffs));
-  EXPECT_TRUE(isSiteFlagsDead(Moffs | MoffsFlagsDead));
-  EXPECT_FALSE(mayPutCodeBefore(Moffs | MoffsFlagsDead, 0));
+  EXPECT_FALSE(getSiteField(Moffs, SiteField::FlagsDead));
+  EXPECT_FALSE(
+      mayPutCodeBefore(withSiteField(Moffs, SiteField::FlagsDead, 1), 0));
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Moffs).Before, 1);
-  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Moffs + 2).Before, 2);
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64,
+                          withSiteField(Moffs, SiteField::Width, 3))
+                .Before,
+            2);
   EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Moffs).After, 8);
 }
 

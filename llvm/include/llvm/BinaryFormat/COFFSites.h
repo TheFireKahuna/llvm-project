@@ -22,6 +22,7 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/MathExtras.h"
+#include <initializer_list>
 #include <optional>
 
 namespace llvm {
@@ -31,68 +32,146 @@ constexpr bool isRel32Insn(uint16_t Type) {
   return getRelocFamily(Type) == IMAGE_REL_LLVM_REL32_INSN;
 }
 
-/// Bits of M beside the register of an AMD64 register family: a REX2 prefix;
-/// the flags are dead at the instruction (where the field does not state
-/// it); a 16-bit LEA_NARROW; a GOTTPOFF32 that is an add.
-enum : uint16_t {
-  SiteRex2 = 32,
-  SiteFlagsDead = 64,
-  SiteNarrow16 = 128,
-  GotTpoffAdd = 16
+/// What the number of an AMD64 family states of its instruction, each in
+/// bits of M. A register is not among them but for an ADDR32_REG, whose
+/// instructions hold theirs in no one place: any other is read from the
+/// site's bytes, at the place the family and these fix (getSiteReg).
+enum class SiteField : uint8_t {
+  Rex2,      ///< The prefix is REX2, a byte longer than REX.
+  Prefix,    ///< The bytes of the prefix before the opcode: 0, REX 1, REX2 2.
+  High,      ///< The register is r8 to r15, so a call through it has a prefix.
+  FlagsDead, ///< The flags are dead at the instruction.
+  Narrow16,  ///< A lea of 16 bits, behind its prefix, and not of 32.
+  Add,       ///< A GOTTPOFF32 that is an add, and no mov.
+  Reg,       ///< The register, by its encoding.
+  RegFree,   ///< The instruction writes all of its register and reads none.
+  Before,    ///< The bytes before the field, standalone prefixes included.
+  After,     ///< The bytes of the immediate after the field.
+  Stack,     ///< The stack pointer is used.
+  Read,      ///< What is read there, as getRel32ReadCode numbers it.
+  Store,     ///< A store, and no load.
+  Width,     ///< The log2 of the bytes of the accumulator moved.
+  Length,    ///< The instruction's bytes.
+  Dest,      ///< The register that the load of a record's word writes.
+  Word,      ///< The record's word: 0, 8 or 12.
+  Indexed,   ///< Only fused indexes read the register.
+  Form,      ///< The object's SiteForms entry that is the direct form.
 };
-
-namespace detail {
-/// An AMD64 family whose M holds a register under RegMask; Free where its
-/// instruction overwrites the whole register and reads none.
-struct RegFamily {
+struct SiteBits {
+  SiteField Field;
+  uint8_t Shift, Bits;
+};
+struct SiteLayout {
   uint16_t Family;
-  uint8_t RegMask;
-  bool Rex2, FlagsDead, Free;
+  SiteBits Fields[5];
 };
-inline constexpr RegFamily RegFamilies[] = {
-    {IMAGE_REL_LLVM_LEA, 31, true, true, true},
-    {IMAGE_REL_LLVM_MEM_LOAD, 31, true, false, true},
-    {IMAGE_REL_LLVM_FUSED_READ, 31, true, false, true},
-    {IMAGE_REL_LLVM_MEM_LOAD_OFF, 31, true, true, true},
-    {IMAGE_REL_LLVM_ADDR64_REG, 31, true, true, true},
-    {IMAGE_REL_LLVM_LEA_NARROW, 31, true, true, false},
-    {IMAGE_REL_LLVM_ADDR32_REG, 31, true, true, false},
-    {IMAGE_REL_LLVM_MEM_LOAD_CALL, 15, false, false, false},
-    {IMAGE_REL_LLVM_GOTTPOFF32, 15, false, false, false},
+/// A 64-bit lea, load or add relative to rip, and the mov of a 64-bit
+/// address, are a REX or REX2 prefix, an opcode and the byte that holds the
+/// register; a load for the call after it and a mov or add of a thread-local's
+/// offset word have REX. A lea of 16 or 32 bits has the prefixes its
+/// register needs. An ADDR32_REG takes the low 32 bits of its address, or in
+/// an image limited to the low 2 GB the whole of it, into or against a
+/// register and ends with its field; its SiteFactForm is the same operation
+/// reading the address from the linker's word, as an ADDR32_PUSH's is the
+/// push of that word. An ADDR64_MOFFS is a mov of al, ax, eax or rax from or
+/// to a 64-bit absolute address; its SiteFactForm is the mov through a
+/// register that the linker's word of the address is loaded into. A
+/// REL32_INSN is any other instruction with a field relative to rip, and an
+/// ADDR32_INSN one with a memory operand's absolute displacement, whose read
+/// is unstated where the address is moved; its SiteFactForm loads the
+/// linker's word of the address into a register free there, which the
+/// instruction then adds to its operand. An ADDR32_IMM's field is its last
+/// four bytes. A FUSED_WORD is the load of a record's word, of 64 bits for
+/// word 0 and 32 otherwise. A FUSED_ACCESS or FUSED_INDEX is at its
+/// instruction's first byte; its form is NoSiteForm for none, or for the
+/// entry of the marker's SiteFactForm.
+// clang-format off
+inline constexpr SiteLayout SiteLayouts[] = {
+    {IMAGE_REL_LLVM_LEA,           {{SiteField::Rex2, 0, 1}, {SiteField::FlagsDead, 1, 1}}},
+    {IMAGE_REL_LLVM_MEM_LOAD,      {{SiteField::Rex2, 0, 1}, {SiteField::High, 1, 1}}},
+    {IMAGE_REL_LLVM_FUSED_READ,    {{SiteField::Rex2, 0, 1}, {SiteField::High, 1, 1}}},
+    {IMAGE_REL_LLVM_MEM_LOAD_CALL, {{SiteField::Rex2, 0, 1}, {SiteField::High, 1, 1}}},
+    {IMAGE_REL_LLVM_MEM_LOAD_OFF,  {{SiteField::Rex2, 0, 1}, {SiteField::FlagsDead, 1, 1}}},
+    {IMAGE_REL_LLVM_ADDR64_REG,    {{SiteField::Rex2, 0, 1}, {SiteField::FlagsDead, 1, 1}}},
+    {IMAGE_REL_LLVM_GOTTPOFF32,    {{SiteField::Add, 0, 1}}},
+    {IMAGE_REL_LLVM_LEA_NARROW,    {{SiteField::Prefix, 0, 2}, {SiteField::FlagsDead, 2, 1}, {SiteField::Narrow16, 3, 1}}},
+    {IMAGE_REL_LLVM_ADDR32_REG,    {{SiteField::Reg, 0, 5}, {SiteField::Rex2, 5, 1}, {SiteField::FlagsDead, 6, 1}, {SiteField::RegFree, 7, 1}, {SiteField::Before, 8, 4}}},
+    {IMAGE_REL_LLVM_ADDR64_MOFFS,  {{SiteField::Store, 0, 1}, {SiteField::Width, 1, 2}, {SiteField::FlagsDead, 3, 1}}},
+    {IMAGE_REL_LLVM_REL32_INSN,    {{SiteField::Read, 0, 4}, {SiteField::Stack, 4, 1}, {SiteField::After, 5, 2}, {SiteField::Before, 7, 4}}},
+    {IMAGE_REL_LLVM_ADDR32_INSN,   {{SiteField::Read, 0, 4}, {SiteField::Stack, 4, 1}, {SiteField::After, 5, 2}, {SiteField::Before, 7, 4}}},
+    {IMAGE_REL_LLVM_ADDR32_IMM,    {{SiteField::Stack, 0, 1}, {SiteField::Before, 1, 4}}},
+    {IMAGE_REL_LLVM_FUSED_WORD,    {{SiteField::Length, 0, 2}, {SiteField::Dest, 2, 4}, {SiteField::Word, 6, 2}, {SiteField::Indexed, 8, 1}}},
+    {IMAGE_REL_LLVM_FUSED_ACCESS,  {{SiteField::Length, 0, 4}, {SiteField::Form, 4, 9}}},
+    {IMAGE_REL_LLVM_FUSED_INDEX,   {{SiteField::Length, 0, 4}, {SiteField::Form, 4, 9}}},
 };
-constexpr const RegFamily *getRegFamily(uint16_t Type) {
-  for (const RegFamily &F : RegFamilies)
-    if (F.Family == getRelocFamily(Type))
-      return &F;
-  return nullptr;
-}
-} // namespace detail
+// clang-format on
+enum : uint16_t { NoSiteForm = 511 };
 
-/// The register, by its encoding, that the instruction writes or compares.
-constexpr unsigned getSiteReg(uint16_t Type) {
-  const detail::RegFamily *F = detail::getRegFamily(Type);
-  return (Type - getRelocFamily(Type)) & (F ? F->RegMask : 31);
+/// How the bits of a field number its value: an immediate of 4 bytes is 3, a
+/// record's word its index, and the load of one has 2 bytes at the least.
+constexpr unsigned getSiteCode(uint16_t Family, SiteField F, unsigned V,
+                               bool Decode) {
+  if (F == SiteField::After)
+    return Decode ? (V == 3 ? 4 : V) : (V == 4 ? 3 : V);
+  if (F == SiteField::Word)
+    return Decode ? (V == 2 ? 12 : V * 8) : (V == 12 ? 2 : V / 8);
+  if (F == SiteField::Length && Family == IMAGE_REL_LLVM_FUSED_WORD)
+    return Decode ? V + 2 : V - 2;
+  return V;
 }
-constexpr bool isSiteRex2(uint16_t Type) {
-  const detail::RegFamily *F = detail::getRegFamily(Type);
-  return F && F->Rex2 && ((Type - F->Family) & SiteRex2);
+/// What the AMD64 type \p Type states of \p F, 0 where its family states
+/// none.
+constexpr unsigned getSiteField(uint16_t Type, SiteField F) {
+  uint16_t Family = getRelocFamily(Type);
+  for (const SiteLayout &L : SiteLayouts)
+    for (const SiteBits &B : L.Fields)
+      if (L.Family == Family && B.Bits && B.Field == F)
+        return getSiteCode(
+            Family, F, (Type - Family) >> B.Shift & ((1u << B.Bits) - 1), true);
+  return 0;
 }
-/// M of an ADDR64_MOFFS, a mov of al, ax, eax or rax from or to a 64-bit
-/// absolute address: bit 0 a store, bits 1-2 the width's log2, and
-/// MoffsFlagsDead. Its SiteFactForm is the mov through a register that the
-/// linker's word of the address is loaded into.
-enum : uint16_t { MoffsStore = 1, MoffsFlagsDead = 8 };
+/// \p Type stating \p V of \p F, or itself where its family states none.
+constexpr uint16_t withSiteField(uint16_t Type, SiteField F, unsigned V) {
+  uint16_t Family = getRelocFamily(Type);
+  for (const SiteLayout &L : SiteLayouts)
+    for (const SiteBits &B : L.Fields)
+      if (L.Family == Family && B.Bits && B.Field == F)
+        return Family +
+               (((Type - Family) & ~(((1u << B.Bits) - 1) << B.Shift)) |
+                getSiteCode(Family, F, V, false) << B.Shift);
+  return Type;
+}
+/// The type of \p Family that states each of \p Values.
+struct SiteValue {
+  SiteField Field;
+  unsigned Value;
+};
+constexpr uint16_t makeSite(uint16_t Family,
+                            std::initializer_list<SiteValue> Values) {
+  for (const SiteValue &V : Values)
+    Family = withSiteField(Family, V.Field, V.Value);
+  return Family;
+}
 
-/// Code that changes the flags may run before the instruction, in any section.
-constexpr bool isSiteFlagsDead(uint16_t Type) {
-  if (getRelocFamily(Type) == IMAGE_REL_LLVM_ADDR64_MOFFS)
-    return (Type - IMAGE_REL_LLVM_ADDR64_MOFFS) & MoffsFlagsDead;
-  const detail::RegFamily *F = detail::getRegFamily(Type);
-  return F && F->FlagsDead && ((Type - F->Family) & SiteFlagsDead);
-}
-/// The bytes, 2 or 4, of the register a LEA_NARROW's lea writes.
-constexpr unsigned getNarrowLeaBytes(uint16_t Type) {
-  return (Type - IMAGE_REL_LLVM_LEA_NARROW) & SiteNarrow16 ? 2 : 4;
+/// The register, by its encoding, that the AMD64 instruction of \p Type
+/// writes or compares, \p Before being the site's bytes up to its field. An
+/// ADDR32_REG states it. The mov of a 64-bit address has it in its opcode,
+/// the last of those bytes, and any other in the ModRM byte there, each with
+/// its high bits in the prefix before the opcode.
+inline unsigned getSiteReg(uint16_t Type, ArrayRef<uint8_t> Before) {
+  uint16_t Family = getRelocFamily(Type);
+  if (Family == IMAGE_REL_LLVM_ADDR32_REG)
+    return getSiteField(Type, SiteField::Reg);
+  bool InOpcode = Family == IMAGE_REL_LLVM_ADDR64_REG,
+       Rex2 = getSiteField(Type, SiteField::Rex2) ||
+              getSiteField(Type, SiteField::Prefix) == 2,
+       Rex = Family != IMAGE_REL_LLVM_LEA_NARROW ||
+             getSiteField(Type, SiteField::Prefix);
+  size_t N = Before.size();
+  unsigned Low = Before[N - 1], P = Rex ? Before[N - (InOpcode ? 2 : 3)] : 0;
+  return InOpcode ? (Low & 7) | (P & 1) << 3 | (Rex2 ? (P >> 4 & 1) << 4 : 0)
+                  : (Low >> 3 & 7) | (P >> 2 & 1) << 3 |
+                        (Rex2 ? (P >> 6 & 1) << 4 : 0);
 }
 
 /// M of a BRANCH32, JUMP32 or JUMP8: a jmp, a jcc plus its condition, or a
@@ -207,94 +286,50 @@ constexpr BranchOp getBranchOp(uint16_t Type) {
   return {Op == BranchOpCall, IsJcc, uint8_t(IsJcc ? Op - BranchOpJcc : 0)};
 }
 
-/// M of a REL32_INSN, or of an ADDR32_INSN, a memory operand's absolute
-/// displacement: bits 7-10 the bytes before the field, standalone prefixes
-/// included; 5-6 the immediate's bytes after it (3 for 4); 4 the stack
-/// pointer is used; 0-3 the read: 0 none, N < 8 of 1 << (N - 1) bytes, 8 of
-/// 10, 15 of a width not fixed or, for ADDR32_INSN, at a moved address. An
-/// ADDR32_INSN's SiteFactForm loads the linker's word of the address into a
-/// register free there, which the instruction then adds to its operand.
-struct Rel32Insn {
-  uint8_t Before, After;
-  bool Reads;
-  uint8_t Width;
-  bool Stack;
-};
+/// The code of a read of \p Bytes bytes, or of an unfixed width for 0: 0 is
+/// no read, N < 8 one of 1 << (N - 1) bytes, 8 one of 10, and 15 one of a
+/// width not fixed.
 enum : uint16_t { Rel32ReadsUnstated = 15, Rel32Reads10 = 8 };
-constexpr uint16_t makeRel32Insn(unsigned Before, unsigned After,
-                                 unsigned ReadCode, bool Stack,
-                                 uint16_t Family = IMAGE_REL_LLVM_REL32_INSN) {
-  return Family +
-         (Before << 7 | (After == 4 ? 3 : After) << 5 | Stack << 4 | ReadCode);
-}
-/// The code of a read of \p Bytes bytes, or of an unfixed width for 0.
 inline unsigned getRel32ReadCode(unsigned Bytes) {
   if (Bytes == 10)
     return Rel32Reads10;
   return isPowerOf2_32(Bytes) && Bytes <= 64 ? countr_zero(Bytes) + 1
                                              : Rel32ReadsUnstated;
 }
-constexpr Rel32Insn getRel32Insn(uint16_t Type) {
-  unsigned M = Type - getRelocFamily(Type), After = M >> 5 & 3, Code = M & 15;
-  return {uint8_t(M >> 7 & 15), uint8_t(After == 3 ? 4 : After), Code != 0,
-          uint8_t(Code == Rel32Reads10          ? 10
-                  : Code && Code < Rel32Reads10 ? 1u << (Code - 1)
-                                                : 0),
-          bool(M >> 4 & 1)};
+/// The type of an instruction with a field relative to rip, or of \p Family
+/// one with an absolute displacement, that has \p Before bytes before the
+/// field and an immediate of \p After after it.
+constexpr uint16_t makeRel32Insn(unsigned Before, unsigned After,
+                                 unsigned ReadCode, bool Stack,
+                                 uint16_t Family = IMAGE_REL_LLVM_REL32_INSN) {
+  return makeSite(Family, {{SiteField::Before, Before},
+                           {SiteField::After, After},
+                           {SiteField::Read, ReadCode},
+                           {SiteField::Stack, Stack}});
 }
-
-/// M of an ADDR32_IMM, whose field is its last four bytes: bits 1-4 the bytes
-/// before it, standalone prefixes included; bit 0 the stack pointer is used.
-struct Addr32Imm {
-  uint8_t Before;
-  bool Stack;
-};
-constexpr uint16_t makeAddr32Imm(unsigned Before, bool Stack) {
-  return IMAGE_REL_LLVM_ADDR32_IMM + (Before << 1 | Stack);
-}
-constexpr Addr32Imm getAddr32Imm(uint16_t Type) {
-  unsigned M = Type - IMAGE_REL_LLVM_ADDR32_IMM;
-  return {uint8_t(M >> 1 & 15), bool(M & 1)};
-}
-
-/// M of an ADDR32_REG, whose instruction takes the low 32 bits of its address,
-/// or in an image limited to the low 2 GB the whole of it, into or against a
-/// register and ends with its field: bits 0-4 the register, SiteRex2,
-/// SiteFlagsDead, SiteRegFree (it writes the whole register and reads none
-/// of it), bits 8-11 the bytes before the field. Its SiteFactForm is the same
-/// operation reading the address from the linker's word, as an ADDR32_PUSH's
-/// is the push of that word.
-enum : uint16_t { SiteRegFree = 128 };
-struct Addr32Reg {
-  uint8_t Reg;
-  bool Rex2;
-  uint8_t Before;
-  bool FlagsDead, RegFree;
-};
-constexpr uint16_t makeAddr32Reg(unsigned Reg, bool Rex2, bool FlagsDead,
-                                 bool RegFree, unsigned Before) {
-  return IMAGE_REL_LLVM_ADDR32_REG +
-         (Reg | Rex2 * SiteRex2 | FlagsDead * SiteFlagsDead |
-          RegFree * SiteRegFree | Before << 8);
-}
-constexpr Addr32Reg getAddr32Reg(uint16_t Type) {
-  unsigned M = Type - IMAGE_REL_LLVM_ADDR32_REG;
-  return {uint8_t(M & 31), bool(M & SiteRex2), uint8_t(M >> 8 & 15),
-          bool(M & SiteFlagsDead), bool(M & SiteRegFree)};
+/// The bytes that a read of \p Code reads, 0 where it fixes none.
+constexpr unsigned getRel32ReadBytes(unsigned Code) {
+  return Code == Rel32Reads10          ? 10
+         : Code && Code < Rel32Reads10 ? 1u << (Code - 1)
+                                       : 0;
 }
 
 /// The instruction overwrites all of its register and reads none of it, so
 /// code before it may use the register. A 16-bit lea keeps the rest, and an
 /// operation against a register reads it.
 constexpr bool isSiteRegFree(uint16_t Type) {
-  const detail::RegFamily *F = detail::getRegFamily(Type);
-  if (!F)
-    return false;
-  if (F->Family == IMAGE_REL_LLVM_LEA_NARROW)
-    return getNarrowLeaBytes(Type) == 4;
-  if (F->Family == IMAGE_REL_LLVM_ADDR32_REG)
-    return getAddr32Reg(Type).RegFree;
-  return F->Free;
+  switch (getRelocFamily(Type)) {
+  case IMAGE_REL_LLVM_LEA:
+  case IMAGE_REL_LLVM_MEM_LOAD:
+  case IMAGE_REL_LLVM_FUSED_READ:
+  case IMAGE_REL_LLVM_MEM_LOAD_OFF:
+  case IMAGE_REL_LLVM_ADDR64_REG:
+    return true;
+  case IMAGE_REL_LLVM_LEA_NARROW:
+    return !getSiteField(Type, SiteField::Narrow16);
+  default:
+    return getSiteField(Type, SiteField::RegFree);
+  }
 }
 
 /// An absolute address in an AMD64 instruction whose form the number states.
@@ -310,7 +345,7 @@ constexpr bool isAbsoluteSite(uint16_t Type) {
 
 /// The bytes from the field's end to where a PC-relative value counts from.
 constexpr unsigned getRelocK(const RelocRow &Row, uint16_t Type) {
-  return isRel32Insn(Type) ? getRel32Insn(Type).After : Row.K;
+  return isRel32Insn(Type) ? getSiteField(Type, SiteField::After) : Row.K;
 }
 
 /// The _FOLD type of the ARM64 add of a part of an offset at \p Type, or
@@ -343,13 +378,6 @@ constexpr bool isPairSite(uint16_t Machine, uint16_t Type) {
   return Machine == IMAGE_FILE_MACHINE_ARM64 &&
          getRelocFamily(Type) == IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD;
 }
-/// The adr or literal load of register 0 that is such a pair as one.
-constexpr uint32_t getFoldedWord(FoldKind Kind) {
-  constexpr uint32_t Words[] = {0x10000000, 0x18000000, 0x58000000,
-                                0x98000000};
-  return Words[size_t(Kind)];
-}
-
 /// A TLS_BASE's index: bits 0-4 the base, 5-9 the thread pointer; on AMD64
 /// bit 10 a displacement byte in the second load (23 bytes, not 22), on ARM64
 /// bits 10-14 the key's temporary.
@@ -376,47 +404,18 @@ LLVM_ABI std::optional<uint32_t> getTlsBaseIndex(uint16_t Machine,
                                                  ArrayRef<uint8_t> Bytes,
                                                  ArrayRef<relocation> Relocs);
 
-/// The load of a record's word at offset 0, 8 or 12 that a FUSED_WORD marks,
-/// 64 bits for 0 and 32 otherwise; Indexed: only fused indexes read its
-/// register. M on AMD64: bits 0-1 length less 2, 2-5 the register, 6-7 the
-/// word's index, 8 Indexed; on ARM64 the word's index, plus 3 where Indexed.
-struct FusedWord {
-  uint8_t Word;
-  bool Indexed;
-  uint8_t Dest, Length;
-};
+/// The type of the load of a record's word at offset \p Word that a
+/// FUSED_WORD marks. ARM64's M is the word's index, plus 3 where only fused
+/// indexes read its register.
 constexpr uint16_t makeFusedWord(uint16_t Machine, unsigned Word, bool Indexed,
                                  unsigned Dest = 0, unsigned Length = 4) {
-  unsigned W = Word == 12 ? 2 : Word == 8;
-  return IMAGE_REL_LLVM_FUSED_WORD +
-         (Machine == IMAGE_FILE_MACHINE_AMD64
-              ? Indexed << 8 | W << 6 | Dest << 2 | (Length - 2)
-              : W + 3 * Indexed);
-}
-constexpr FusedWord getFusedWord(uint16_t Machine, uint16_t Type) {
-  unsigned M = Type - IMAGE_REL_LLVM_FUSED_WORD;
-  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
-  unsigned W = AMD64 ? M >> 6 & 3 : M % 3;
-  return {uint8_t(W == 2 ? 12 : W * 8), AMD64 ? bool(M >> 8 & 1) : M >= 3,
-          uint8_t(AMD64 ? M >> 2 & 15 : 0), uint8_t(AMD64 ? 2 + (M & 3) : 4)};
-}
-
-/// M of an AMD64 FUSED_ACCESS or FUSED_INDEX, at its instruction's first
-/// byte: bits 0-3 the instruction's length; bits 4-12 the entry of the
-/// object's SiteForms group that is its direct form, or NoSiteForm: none, or
-/// the entry of the marker's SiteFactForm.
-enum : uint16_t { NoSiteForm = 511 };
-struct X86FusedSite {
-  uint8_t Length;
-  uint16_t Form;
-};
-constexpr uint16_t makeX86FusedSite(uint16_t Family, unsigned Length,
-                                    unsigned Form) {
-  return Family + (Length | Form << 4);
-}
-constexpr X86FusedSite getX86FusedSite(uint16_t Type) {
-  unsigned M = Type - getRelocFamily(Type);
-  return {uint8_t(M & 15), uint16_t(M >> 4)};
+  if (Machine != IMAGE_FILE_MACHINE_AMD64)
+    return IMAGE_REL_LLVM_FUSED_WORD + (Word == 12 ? 2 : Word == 8) +
+           3 * Indexed;
+  return makeSite(IMAGE_REL_LLVM_FUSED_WORD, {{SiteField::Word, Word},
+                                              {SiteField::Indexed, Indexed},
+                                              {SiteField::Dest, Dest},
+                                              {SiteField::Length, Length}});
 }
 
 /// How the access an ARM64 FUSED_ACCESS marks holds its offset, in M's low
@@ -478,6 +477,39 @@ constexpr unsigned getJumpOver(uint16_t Type) {
              : 0;
 }
 
+/// The class of the forms a linker gives a site of \p Type: what its row
+/// states; the member's, where the row states the first of several; and a
+/// jump's by its op, none where its section's spans state its width final.
+inline unsigned getFormClass(uint16_t Machine, uint16_t Type) {
+  const RelocRow *R = getRelocRow(Machine, Type);
+  if (!R)
+    return FormClass::None;
+  unsigned M = Type - R->Type;
+  bool Span = R->Type == IMAGE_REL_LLVM_SPAN_JUMP;
+  SpanJump J = Span ? getSpanJump(Machine, M) : SpanJump{uint8_t(M), true, false};
+  switch (R->Form) {
+  case FormClass::Uleb:
+  case FormClass::PairAdd:
+    return R->Form + M;
+  case FormClass::Jump:
+    return getJumpOver(Type) ? FormClass::JumpOver : FormClass::Jump;
+  case FormClass::Span19:
+    return !J.Stated                          ? FormClass::None
+           : J.Op % SpanOpPair < SpanOpTest ? FormClass::Span19
+                                            : FormClass::Span14;
+  case FormClass::Jmp:
+    return !J.Stated                  ? FormClass::None
+           : J.Op == BranchOpJmp      ? FormClass::Jmp
+           : J.Op < SpanOpJccOverJmp ? FormClass::Jcc
+           : J.Op < SpanOpLoop       ? FormClass::Over
+           : J.Op < SpanOpLoopDead
+               ? FormClass::Loop
+               : FormClass::Dec64 + (J.Op - SpanOpLoopDead);
+  default:
+    return R->Form;
+  }
+}
+
 /// The bytes of a site's instructions before its field, and from the field,
 /// or from a marker, to their end; and the fewest and the most bytes the site
 /// takes in any link, whatever mode the linker gives it.
@@ -517,8 +549,8 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
     }
     return E;
   }
-  if (const detail::RegFamily *F = detail::getRegFamily(Type); F && F->Free)
-    E.Before += isSiteRex2(Type);
+  if (getRelocFamily(Type) != IMAGE_REL_LLVM_ADDR32_REG)
+    E.Before += getSiteField(Type, SiteField::Rex2);
   unsigned Shortest = ~0u, Longest = 0;
   switch (getRelocFamily(Type)) {
   // The prefixes before a jump's opcode, behind the jcc that jumps over
@@ -533,14 +565,14 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
                    ? 2
                    : 0;
     break;
-  // 66 for 16 bits, then REX2 or, for r8 to r15, REX.
+  // 66 for 16 bits, then the prefix its register needs.
   case IMAGE_REL_LLVM_LEA_NARROW:
-    E.Before += (getNarrowLeaBytes(Type) == 2) +
-                (isSiteRex2(Type) ? 2 : getSiteReg(Type) >= 8);
+    E.Before += getSiteField(Type, SiteField::Narrow16) +
+                getSiteField(Type, SiteField::Prefix);
     break;
   // A call through r8 to r11 has a REX prefix; the two may be one call.
   case IMAGE_REL_LLVM_MEM_LOAD_CALL:
-    E.After += getSiteReg(Type) >= 8;
+    E.After += getSiteField(Type, SiteField::High);
     Shortest = 5;
     break;
   case IMAGE_REL_LLVM_BRANCH32:
@@ -574,18 +606,14 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
   }
   case IMAGE_REL_LLVM_REL32_INSN:
   case IMAGE_REL_LLVM_ADDR32_INSN:
-    E.Before = getRel32Insn(Type).Before;
-    E.After = 4 + getRel32Insn(Type).After;
-    break;
   case IMAGE_REL_LLVM_ADDR32_IMM:
-    E.Before = getAddr32Imm(Type).Before;
-    break;
   case IMAGE_REL_LLVM_ADDR32_REG:
-    E.Before = getAddr32Reg(Type).Before;
+    E.Before = getSiteField(Type, SiteField::Before);
+    E.After += getSiteField(Type, SiteField::After);
     break;
   // An operand-size or REX.W prefix for 16 and 64 bits.
   case IMAGE_REL_LLVM_ADDR64_MOFFS:
-    E.Before += ((Type - IMAGE_REL_LLVM_ADDR64_MOFFS) >> 1 & 1) != 0;
+    E.Before += getSiteField(Type, SiteField::Width) & 1;
     break;
   case IMAGE_REL_LLVM_FUSED_ADD:
     E.After = Index & 15;
@@ -593,19 +621,19 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
     break;
   // A record word's value is a mov of an immediate.
   case IMAGE_REL_LLVM_FUSED_WORD:
-    E.After = getFusedWord(Machine, Type).Length;
+    E.After = getSiteField(Type, SiteField::Length);
     Longest = 7;
     break;
   // An access relative to rip drops a SIB byte and a REX or REX2 prefix
   // where it may, and has a 32-bit displacement; an index may also gain a
   // SIB byte, a REX prefix and a displacement byte.
   case IMAGE_REL_LLVM_FUSED_ACCESS:
-    E.After = getX86FusedSite(Type).Length;
+    E.After = getSiteField(Type, SiteField::Length);
     Shortest = E.After > 3 ? E.After - 3 : 0;
     Longest = E.After + 4;
     break;
   case IMAGE_REL_LLVM_FUSED_INDEX:
-    E.After = getX86FusedSite(Type).Length;
+    E.After = getSiteField(Type, SiteField::Length);
     Shortest = 0;
     Longest = E.After + 6;
     break;
@@ -655,7 +683,7 @@ constexpr bool mayPutCodeBefore(uint16_t Type, uint32_t Field) {
     return false;
   if (Family == IMAGE_REL_LLVM_MEM_LOAD || Family == IMAGE_REL_LLVM_FUSED_READ)
     return Field & LoadFlagsDead;
-  return isSiteFlagsDead(Type);
+  return getSiteField(Type, SiteField::FlagsDead);
 }
 
 
@@ -736,7 +764,8 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
   uint16_t Family = getRelocFamily(Type);
   if (AMD64 && Family == IMAGE_REL_LLVM_MEM_LOAD)
     return isBoundPointerName(Symbol);
-  if (AMD64 && isSiteFlagsDead(Type) && isSiteRegFree(Type) &&
+  if (AMD64 && getSiteField(Type, SiteField::FlagsDead) &&
+      isSiteRegFree(Type) &&
       Family != IMAGE_REL_LLVM_ADDR32_REG)
     return true;
   if (Family == IMAGE_REL_LLVM_FUSED_INDEX)

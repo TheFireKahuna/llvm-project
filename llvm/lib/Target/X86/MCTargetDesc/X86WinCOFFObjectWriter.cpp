@@ -98,8 +98,9 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     // form of the instruction, or that a data field's target is only called.
     bool HasSiteTypes =
         Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
-    // A 64-bit mov, lea or add states the register it writes, and with 32
-    // that its prefix is REX2, in the number of its type.
+    // A 64-bit mov, lea or add states whether its prefix is REX2 in the
+    // number of its type, which only a register past the first sixteen
+    // needs.
     bool IsLoad = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD;
     bool IsLoadOff = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF;
     unsigned Member = Type - Family;
@@ -120,7 +121,7 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
                   "64-bit compare with zero";
       break;
     case X86::S_COFF_LOAD_CALL:
-      if (IsLoad && Member < 16)
+      if (IsLoad && !COFF::getSiteField(Type, COFF::SiteField::Rex2))
         return COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL + Member;
       Misplaced = "@LOAD_CALL is not on a 64-bit mov of a pointer into one of "
                   "the first sixteen registers";
@@ -133,8 +134,9 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       Misplaced = "@TPOFF is not a 32-bit absolute field";
       break;
     case X86::S_GOTTPOFF:
-      if ((IsLoad || IsLoadOff) && (Member & 63) < 16)
-        return COFF::IMAGE_REL_LLVM_GOTTPOFF32 + (Member & 15);
+      if ((IsLoad || IsLoadOff) &&
+          !COFF::getSiteField(Type, COFF::SiteField::Rex2))
+        return COFF::IMAGE_REL_LLVM_GOTTPOFF32;
       if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
         return Type;
       Misplaced = "@GOTTPOFF is on neither a 64-bit mov nor a 64-bit add of a "
