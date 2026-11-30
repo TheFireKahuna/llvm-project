@@ -22,6 +22,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -379,6 +380,11 @@ uint16_t llvm::getSymbolFlagsForGlobalCOFF(const GlobalValue *GV,
   auto *Var = dyn_cast_or_null<GlobalVariable>(GO);
   if (Var && Var->hasAttribute("gnu-unique") && GV->hasDefaultVisibility())
     Flags |= COFF::SymbolUnique;
+  // An alias at an offset into an external definition, as X$so<K> and
+  // X$ap<K> are, names an address inside it.
+  if (isa<GlobalAlias>(GV) && GO && !GO->hasLocalLinkage() &&
+      isa<GEPOperator>(cast<GlobalAlias>(GV)->getAliasee()))
+    Flags |= COFF::SymbolNamedExport;
   return Flags;
 }
 

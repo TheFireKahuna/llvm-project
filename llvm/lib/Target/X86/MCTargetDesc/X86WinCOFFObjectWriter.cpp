@@ -54,8 +54,10 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   unsigned AbsType = 0;
   if (Type && COFF::isAbsoluteSite(Type)) {
     AbsType = Type;
-    FixupKind =
-        Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? FK_Data_8 : FK_Data_4;
+    FixupKind = Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ||
+                        Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS
+                    ? FK_Data_8
+                    : FK_Data_4;
   }
   if (IsCrossSection) {
     // IMAGE_REL_AMD64_REL64 does not exist. We treat FK_Data_8 as FK_PCRel_4 so

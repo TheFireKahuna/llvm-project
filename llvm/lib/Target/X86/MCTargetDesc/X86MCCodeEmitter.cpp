@@ -2183,8 +2183,9 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
 // read's width only where no register moves the address. One that takes the
 // address into or against a register states the operation and the register
 // instead, where the same operation can read the address from memory, which
-// form the streamer states; so does the mov of a 64-bit address, which the
-// linker may write as a load of it or a lea, and whose fragment it ends.
+// form the streamer states, as one that pushes it does; so does the mov of a
+// 64-bit address, which the linker may write as a load of it or a lea, and
+// whose fragment it ends, and the mov of al to rax from or to one.
 void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
                                            uint64_t StartByte,
                                            SmallVectorImpl<char> &CB,
@@ -2202,10 +2203,22 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
     unsigned Own = Fixup.getOffset() - StartByte;
     bool Rex2 = uint8_t(CB[StartByte]) == 0xD5;
     if (Fixup.getKind() == FK_Data_8) {
+      // Or the mov of al, ax, eax or rax from or to a 64-bit address, behind
+      // the prefix its width needs.
       MCValue Target;
-      if (Opcode != X86::MOV64ri || Run ||
+      bool Moffs = (Desc.TSFlags & X86II::FormMask) == X86II::RawFrmMemOffs;
+      MCRegister Acc;
+      if (Moffs)
+        Acc = Desc.mayStore() ? Desc.implicit_uses()[0]
+                              : Desc.implicit_defs()[0];
+      unsigned Log2 = Acc == X86::AL    ? 0
+                      : Acc == X86::AX  ? 1
+                      : Acc == X86::EAX ? 2
+                                        : 3;
+      if ((Opcode != X86::MOV64ri && !Moffs) || Run ||
           (MI.getFlags() & X86::IP_AFTER_UNKNOWN) ||
-          Own != 2u + Rex2 || Fixup.getOffset() + 8 != CB.size() ||
+          Own != (Moffs ? 1u + (Log2 & 1) : 2u + Rex2) ||
+          Fixup.getOffset() + 8 != CB.size() ||
           usesStackPointer(MI, Desc, MRI) ||
           !Fixup.getValue()->evaluateAsRelocatable(Target, nullptr) ||
           !Target.getAddSym() || Target.getSubSym() || Target.getSpecifier())
@@ -2213,10 +2226,13 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
       Fixup = MCFixup::create(
           Fixup.getOffset(), Fixup.getValue(),
           X86::getSiteFixupKind(
-              COFF::IMAGE_REL_LLVM_ADDR64_REG +
-              (MRI.getEncodingValue(MI.getOperand(0).getReg()) |
-               (Rex2 ? unsigned(COFF::SiteRex2) : 0))));
-      Fixup.setLinkerRelaxable();
+              Moffs ? COFF::IMAGE_REL_LLVM_ADDR64_MOFFS + (Log2 << 1) +
+                          (Desc.mayStore() ? unsigned(COFF::MoffsStore) : 0)
+                    : COFF::IMAGE_REL_LLVM_ADDR64_REG +
+                          (MRI.getEncodingValue(MI.getOperand(0).getReg()) |
+                           (Rex2 ? unsigned(COFF::SiteRex2) : 0))));
+      if (!Moffs)
+        Fixup.setLinkerRelaxable();
       continue;
     }
     if (Fixup.getKind() != FK_Data_4 &&
@@ -2250,17 +2266,21 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
       continue;
     }
     // An operation that can read the address from memory states its
-    // register, where the field is the address alone, with no specifier.
+    // register, where the field is the address alone, with no specifier, and
+    // so does a push of it.
     const X86_MC::Addr32Op *Op = X86_MC::getAddr32Op(Opcode);
+    bool Push = Opcode == X86::PUSH64i32;
     MCValue Target;
-    if (Op && (Op->Lea ? Alone && !After : IsImm) && !Run && !Stack &&
+    if (Op && (Op->Lea ? Alone && !After : IsImm) && !Run && (!Stack || Push) &&
         Fixup.getValue()->evaluateAsRelocatable(Target, nullptr) &&
         !Target.getSpecifier())
-      Kind = X86::getSiteFixupKind(COFF::makeAddr32Reg(
-          MRI.getEncodingValue(MI.getOperand(0).isReg()
-                                   ? MI.getOperand(0).getReg()
-                                   : MCRegister(X86::EAX)),
-          Rex2, Op->SetsFlags, Op->RegFree, Own));
+      Kind = X86::getSiteFixupKind(
+          Push ? unsigned(COFF::IMAGE_REL_LLVM_ADDR32_PUSH)
+               : COFF::makeAddr32Reg(
+                     MRI.getEncodingValue(MI.getOperand(0).isReg()
+                                              ? MI.getOperand(0).getReg()
+                                              : MCRegister(X86::EAX)),
+                     Rex2, false, Op->RegFree, Own));
     Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(), Kind);
   }
 }

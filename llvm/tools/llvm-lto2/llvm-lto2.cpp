@@ -617,10 +617,12 @@ static int dumpSymtab(int argc, char **argv) {
 
       // What a definition's symbol states in an object for Windows Itanium or
       // NT-POSIX.
-      if (Sym.isExported() || Sym.isLinkOnce() || Sym.isUnique())
+      if (Sym.isExported() || Sym.isLinkOnce() || Sym.isUnique() ||
+          Sym.isNamedExport())
         outs() << "         symbol" << (Sym.isExported() ? " exported" : "")
                << (Sym.isLinkOnce() ? " linkonce" : "")
-               << (Sym.isUnique() ? " unique" : "") << '\n';
+               << (Sym.isUnique() ? " unique" : "")
+               << (Sym.isNamedExport() ? " named-export" : "") << '\n';
 
       int Comdat = Sym.getComdatIndex();
       if (Comdat != -1) {

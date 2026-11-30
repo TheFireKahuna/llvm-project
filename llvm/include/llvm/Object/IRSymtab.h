@@ -121,6 +121,7 @@ struct Symbol {
     FB_exported,
     FB_linkonce,
     FB_unique,
+    FB_named_export,
   };
 };
 
@@ -229,6 +230,7 @@ struct Symbol {
   bool isExported() const { return (Flags >> S::FB_exported) & 1; }
   bool isLinkOnce() const { return (Flags >> S::FB_linkonce) & 1; }
   bool isUnique() const { return (Flags >> S::FB_unique) & 1; }
+  bool isNamedExport() const { return (Flags >> S::FB_named_export) & 1; }
 
   uint64_t getCommonSize() const {
     assert(isCommon());

@@ -170,8 +170,6 @@ public:
   bool relaxAlign(MCFragment &F, unsigned &Size) override;
   bool keepLoop(MCFragment &F, bool Moves, unsigned &Size);
   void stateAlign(MCFragment &F, Align Alignment, unsigned Mode) const;
-  bool stateSpan(const MCFragment &F, const MCFixup &Fixup, bool States,
-                 bool IsJump);
 
   bool padInstructionViaRelaxation(MCFragment &RF, MCCodeEmitter &Emitter,
                                    unsigned &RemainingSize) const;
@@ -731,11 +729,12 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 }
 
 static unsigned getFixupKindSize(unsigned Kind) {
-  // 32 bits but for a short jump and a 64-bit address.
+  // 32 bits but for a 64-bit address.
   if (uint16_t Family = X86::getSiteFamily(Kind))
-    return Family == COFF::IMAGE_REL_LLVM_JUMP8        ? 1
-           : Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ? 8
-                                                       : 4;
+    return Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ||
+                   Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS
+               ? 8
+               : 4;
   switch (Kind) {
   default:
     llvm_unreachable("invalid fixup kind!");
@@ -779,33 +778,20 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
                                                  MCFixup &Fixup,
                                                  MCValue &Target, uint64_t &) {
   if (Fixup.isPCRel()) {
-    // A relaxable jump's type states its width, which the linker may change,
-    // and the jmp or jcc and condition.
-    if (F.getKind() == MCFragment::FT_Relaxable &&
-        Fixup.getOffset() >= F.getFixedSize() && STI.hasFeature(X86::Is64Bit) &&
-        STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
-        (Fixup.getKind() == FK_Data_1 ||
-         X86::getSiteFamily(Fixup.getKind()) ==
-             COFF::IMAGE_REL_LLVM_BRANCH32)) {
-      MCInst Jump = F.getInst();
-      unsigned Op = Jump.getOpcode() == X86::JCC_1 ||
-                            Jump.getOpcode() == X86::JCC_4
-                        ? COFF::BranchOpJcc + Jump.getOperand(1).getImm()
-                        : unsigned(COFF::BranchOpJmp);
-      Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
-                              X86::getSiteFixupKind(
-                                  (Fixup.getKind() == FK_Data_1
-                                       ? COFF::IMAGE_REL_LLVM_JUMP8
-                                       : COFF::IMAGE_REL_LLVM_JUMP32) +
-                                  Op),
-                              true);
-    }
-    if (Fixup.getKind() == FK_Data_1 ||
-        X86::getSiteFamily(Fixup.getKind()) == COFF::IMAGE_REL_LLVM_JUMP8) {
-      Target.setConstant(Target.getConstant() - 1);
-      return {};
-    }
+    // A long jmp or jcc in a fragment the linker resizes is one whose width
+    // it may narrow.
+    if (uint16_t Type = X86::getSiteType(Fixup.getKind());
+        F.isLinkerRelaxable() && F.getKind() == MCFragment::FT_Relaxable &&
+        COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_BRANCH32)
+      Fixup = MCFixup::create(
+          Fixup.getOffset(), Fixup.getValue(),
+          X86::getSiteFixupKind(Type - COFF::IMAGE_REL_LLVM_BRANCH32 +
+                                COFF::IMAGE_REL_LLVM_JUMP32),
+          true);
     switch (Fixup.getKind()) {
+    case FK_Data_1:
+      Target.setConstant(Target.getConstant() - 1);
+      break;
     case FK_Data_2:
       Target.setConstant(Target.getConstant() - 2);
       break;
@@ -825,30 +811,23 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
   return {};
 }
 
-// States \p Fixup's 8- or 32-bit field as a span where its section states
-// spans; a jump whose width is the linker's states its op.
-bool X86AsmBackend::stateSpan(const MCFragment &F, const MCFixup &Fixup,
-                              bool States, bool IsJump) {
-  unsigned Size = getFixupKindSize(Fixup.getKind());
-  if (!States || (Size != 1 && Size != 4))
-    return false;
-  uint16_t Family = X86::getSiteFamily(Fixup.getKind());
-  unsigned After = Fixup.getKind() == X86::reloc_riprel_4byte_imm1   ? 1
-                   : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
-                   : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
-                   : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
-                       ? COFF::getRel32Insn(X86::getSiteType(Fixup.getKind()))
-                             .After
-                       : 0;
-  static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
-      .addSpan(F, Fixup, *F.getParent(),
-               IsJump      ? COFF::SpanJump32
-               : Size == 1 ? COFF::SpanRel8
-                           : COFF::SpanRel32 + After,
-               IsJump && Family == COFF::IMAGE_REL_LLVM_JUMP32
-                   ? X86::getSiteType(Fixup.getKind()) - Family
-                   : 0);
-  return true;
+// The COFF::SpanJump32 op of the jump that ends \p F, a jmp, a jcc or an
+// instruction with a one-byte distance only, or -1 where F ends with none.
+static int getSpanJumpOp(const MCFragment &F, const WinCOFFObjectWriter &W) {
+  auto It = W.SpanJumpOps.find(&F);
+  unsigned Stated = It == W.SpanJumpOps.end() ? 0 : It->second;
+  if (F.getKind() != MCFragment::FT_Relaxable)
+    return Stated >= COFF::SpanOpLoop && !F.getFixups().empty() ? int(Stated)
+                                                                : -1;
+  switch (F.getOpcode()) {
+  case X86::JMP_1:
+  case X86::JMP_4:
+    return Stated;
+  case X86::JCC_1:
+  case X86::JCC_4:
+    return COFF::BranchOpJcc + F.getOperands()[1].getImm();
+  }
+  return -1;
 }
 
 void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
@@ -869,58 +848,36 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     return applyFixup(F, Fixup,
                       MCValue::get(Target.getAddSym(), Target.getSubSym(), -4),
                       Data, Value - States, IsResolved);
-  // A distance across code the linker resizes is stated: a jump of the
-  // assembler's width keeps its relocation, an 8-bit field is a span from a
-  // label at its instruction's end, any other a marker naming its target. In
-  // a compacted section a span states it, and a jump in the linker's
-  // fragment is one whose width it chooses.
-  bool States = F.getParent()->isLinkerRelaxable() &&
-                static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
-                    .statesSpans(*F.getParent());
-  bool IsJump = States && F.isLinkerRelaxable() &&
-                F.getKind() == MCFragment::FT_Relaxable &&
-                (Family == COFF::IMAGE_REL_LLVM_JUMP32 ||
-                 Family == COFF::IMAGE_REL_LLVM_BRANCH_TAIL);
-  // The jcc reading a fused test keeps its relocation, for the linker.
-  bool IsTestJump = F.getKind() == MCFragment::FT_Relaxable &&
-                    (F.getInst().getFlags() & X86::IP_TEST_JUMP);
-  // So does one to another section whose width is the linker's, and one
-  // through a pointer the linker may make such a jump.
-  if (!IsResolved && States && F.isLinkerRelaxable() &&
-      (IsJump || Family == COFF::IMAGE_REL_LLVM_MEM_JUMP ||
-       Family == COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL))
-    stateSpan(F, Fixup, States, true);
-  if (IsResolved && Fixup.isPCRel() &&
-      (IsJump || IsTestJump || !isPCRelFixupResolved(Target.getAddSym(), F)) &&
-      !stateSpan(F, Fixup, States, IsJump)) {
-    unsigned Kind = Fixup.getKind();
-    if (Family == COFF::IMAGE_REL_LLVM_JUMP8 ||
-        Family == COFF::IMAGE_REL_LLVM_JUMP32 ||
-        Family == COFF::IMAGE_REL_LLVM_BRANCH_TAIL)
-      Kind = FK_Data_2;
-    switch (Kind) {
-    case FK_Data_2:
-      IsResolved = false;
-      break;
-    case FK_Data_1: {
-      MCSymbol *End = getContext().createTempSymbol();
-      End->setFragment(const_cast<MCFragment *>(&F));
-      End->setOffset(Fixup.getOffset() + 1);
-      Asm->getWriter().recordRelocation(
-          F, MCFixup::create(Fixup.getOffset(), Fixup.getValue(), FK_Data_1),
-          MCValue::get(Target.getAddSym(), End, Target.getConstant() + 1),
-          Value);
-      break;
-    }
-    default: {
-      uint64_t Unused;
-      Asm->getWriter().recordRelocation(
-          F,
-          MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
-                          getCOFFRelocFixupKind(COFF::IMAGE_REL_AMD64_SREL32)),
-          Target, Unused);
-      break;
-    }
+  // A field the assembler resolved across code the linker resizes is a span.
+  // A jump to a point of its section is a site of it where its width is the
+  // linker's, and states its op where it is short; a jcc rel8 that the jump
+  // after it folds is that jump's.
+  if (IsResolved && Fixup.isPCRel() && F.getParent()->isLinkerRelaxable()) {
+    auto &W = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
+    unsigned Size = getFixupKindSize(Fixup.getKind());
+    int Op = Fixup.getOffset() + Size == F.getSize() ? getSpanJumpOp(F, W) : -1;
+    auto Folds = W.SpanJumpOps.find(F.getNext());
+    bool Folded =
+        Op > int(COFF::BranchOpJmp) && Op < int(COFF::SpanOpJccOverJmp) &&
+        Folds != W.SpanJumpOps.end() && Folds->second < COFF::SpanOpLoop;
+    bool Short = Size == 1 && Op < int(COFF::SpanOpLoop);
+    if (Op >= 0 && F.isLinkerRelaxable()) {
+      W.addSpan(F, Fixup, *F.getParent(), COFF::SpanJump32,
+                Op + COFF::SpanOpsAMD64 * Short);
+    } else if (!Folded && !isPCRelFixupResolved(Target.getAddSym(), F)) {
+      unsigned After =
+          Fixup.getKind() == X86::reloc_riprel_4byte_imm1   ? 1
+          : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
+          : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
+          : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
+              ? COFF::getRel32Insn(X86::getSiteType(Fixup.getKind())).After
+              : 0;
+      if (Op >= 0 && Size == 1)
+        W.addSpan(F, Fixup, *F.getParent(), COFF::SpanJump32,
+                  Op + COFF::SpanOpsAMD64 * (1 + Short));
+      else if (Size == 1 || Size == 4)
+        W.addSpan(F, Fixup, *F.getParent(),
+                  Size == 1 ? COFF::SpanRel8 : COFF::SpanRel32 + After);
     }
   }
   maybeAddReloc(F, Fixup, Target, Value, IsResolved);
@@ -965,10 +922,10 @@ bool X86AsmBackend::mayNeedRelaxation(unsigned Opcode,
 }
 
 // The size of F's loop from its last alignment to its end, or 0 where a line
-// cannot keep it: over 32 bytes, or holding other than instructions of the
-// assembler's or a jump's length (with Compacts, of the linker's to shorten
-// only). A loop ending within it is not padded where this one is kept.
-static unsigned getLoopSize(const MCFragment &F, bool Compacts) {
+// cannot keep it: over 32 bytes, or holding other than instructions, of which
+// only jumps may grow. A loop ending within it is not padded where this one
+// is kept.
+static unsigned getLoopSize(const MCFragment &F, const WinCOFFObjectWriter &W) {
   const MCSymbol &End = *F.getAlignLoopEnd();
   const MCFragment *I = F.getNext();
   while (I != End.getFragment() && I->getKind() == MCFragment::FT_Align &&
@@ -989,7 +946,7 @@ static unsigned getLoopSize(const MCFragment &F, bool Compacts) {
       Size += I->getFixedSize();
     else if (I->getKind() != MCFragment::FT_Relaxable &&
              (I->getKind() != MCFragment::FT_Data ||
-              (I->isLinkerRelaxable() && !Compacts)))
+              (I->getLinkerGrows() && !W.SpanJumpOps.count(I))))
       return 0;
     else
       Size += I->getSize();
@@ -1014,53 +971,8 @@ bool X86AsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &F,
                             isRelaxableBranch(F.getOpcode())
                         ? Asm->getBundleAlign().value()
                         : 0;
-    // In a section that states spans, a jump within it is short where it
-    // reaches in every link, which redone ALIGN padding may lengthen, and
-    // long and the linker's to narrow where it reaches in some, the linker
-    // taking all padding, five bytes at a call's load and four at a jump.
-    const MCSymbol *To = Target.getAddSym();
-    MCSection *Sec = F.getParent();
-    bool States =
-        Sec->isLinkerRelaxable() && To && To->getFragment() &&
-        To->getFragment()->getParent() == Sec &&
-        isRelaxableBranch(F.getOpcode()) &&
-        static_cast<WinCOFFObjectWriter &>(Asm->getWriter()).statesSpans(*Sec);
-    int64_t Least = 0;
-    if (States) {
-      bool Back = To->getFragment()->getLayoutOrder() <= F.getLayoutOrder();
-      const MCFragment *I = Back ? To->getFragment() : F.getNext(),
-                       *E = Back ? &F : To->getFragment();
-      // Stop once the bytes that stay put the target out of reach.
-      for (int64_t Stay = Back ? -int64_t(To->getOffset()) : To->getOffset();
-           I != E && Stay <= 128; I = I->getNext()) {
-        int64_t Goes = 0;
-        if (I->getKind() == MCFragment::FT_Align) {
-          // The padding of a loop kept within a line only goes.
-          if (I->isLinkerRelaxable() && !I->getAlignLoopEnd())
-            Slack += std::min<uint64_t>(I->getAlignment().value() - 1,
-                                        I->getAlignMaxBytesToEmit()) -
-                     I->getVarSize();
-          if (I->isLinkerRelaxable() || !Back)
-            Goes = I->getVarSize();
-        } else if (I->getKind() == MCFragment::FT_BoundaryAlign) {
-          Goes = I->getSize();
-        } else if (I->isLinkerRelaxable()) {
-          Goes = I->getKind() == MCFragment::FT_Relaxable ? 4 : 5;
-        }
-        Least += Goes;
-        Stay += int64_t(Asm->computeFragmentSize(*I)) - Goes;
-      }
-    }
-    bool Long = !isInt<8>(int64_t(Value) + Slack) ||
-                !isInt<8>(int64_t(Value) - Slack) || Target.getSpecifier();
-    if (Long && States && !Target.getSpecifier() &&
-        isInt<8>(int64_t(Value) < 0 ? int64_t(Value) + Least
-                                    : std::max<int64_t>(Value - Least, 0))) {
-      const_cast<MCFragment &>(F).setLinkerRelaxable();
-      Sec->setFirstLinkerRelaxable(
-          std::min(Sec->firstLinkerRelaxable(), F.getLayoutOrder()));
-    }
-    return Long;
+    return !isInt<8>(int64_t(Value) + Slack) ||
+           !isInt<8>(int64_t(Value) - Slack) || Target.getSpecifier();
   }
 
   // Otherwise, relax unless there is a @ABS8 specifier.
@@ -1113,7 +1025,7 @@ bool X86AsmBackend::keepLoop(MCFragment &F, bool Moves, unsigned &Size) {
   if (F.getLayoutOrder() <= P.Order)
     P = {};
   P.Order = F.getLayoutOrder();
-  unsigned Loop = getLoopSize(F, W.Spans.count({&Sec, &Sec}));
+  unsigned Loop = getLoopSize(F, W);
   if (!Loop)
     return false;
   Size = 0;
@@ -1414,6 +1326,63 @@ bool X86AsmBackend::finishLayout() const {
         stateAlign(F, BF->getAlignment(), 1 << 12 | Span << 13);
     }
   }
+
+  // A jump of a resizable section to a point of it is final where it holds
+  // with every site between at its longest and all padding the linker redoes
+  // at its most. Otherwise it is a site of the section where it is short, and
+  // where it is long and holds a short distance with every site between at
+  // its shortest; a site counts so between the points of other jumps, which
+  // makes the sites the least fixed point. The jump that reads a fused test
+  // and a jmp that the jcc rel8 directly before it jumps over are always
+  // sites, the jcc being the jmp's; a jmp to another section folds none.
+  for (MCSection &Sec : *Asm) {
+    if (!Sec.isLinkerRelaxable())
+      continue;
+    auto &W = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
+    SmallVector<WinCOFFObjectWriter::SectionJump, 0> Jumps;
+    for (MCFragment &F : Sec) {
+      int Op = getSpanJumpOp(F, W);
+      if (Op < 0)
+        continue;
+      const MCFixup &Field = F.getKind() == MCFragment::FT_Relaxable
+                                 ? F.getVarFixups()[0]
+                                 : F.getFixups().back();
+      MCValue Target;
+      const MCSymbol *To =
+          Field.getValue()->evaluateAsRelocatable(Target, Asm) &&
+                  !Target.getSubSym()
+              ? Target.getAddSym()
+              : nullptr;
+      if (!To || !To->getFragment() || To->getFragment()->getParent() != &Sec) {
+        W.SpanJumpOps.erase(&F);
+        continue;
+      }
+      if (!F.isLinkerRelaxable())
+        continue;
+      bool Short = getFixupKindSize(Field.getKind()) == 1;
+      Jumps.push_back(
+          {&F, To,
+           int64_t(Asm->getSymbolOffset(*To)) + Target.getConstant() -
+               int64_t(Asm->getFragmentOffset(F) + F.getSize()),
+           int64_t(F.getSize()) - int64_t(F.getFixedSize()) - 2,
+           Op + COFF::SpanOpsAMD64 * (Short && Op < int(COFF::SpanOpLoop)), 8,
+           Short,
+           (Op >= int(COFF::SpanOpJccOverJmp) && Op < int(COFF::SpanOpLoop)) ||
+               (F.getKind() == MCFragment::FT_Relaxable &&
+                (F.getInst().getFlags() & X86::IP_TEST_JUMP))});
+    }
+    // A jcc that the jmp after it is one jump with is that jmp's.
+    erase_if(Jumps, [&](const WinCOFFObjectWriter::SectionJump &J) {
+      unsigned Op = J.Operand % COFF::SpanOpsAMD64;
+      auto Folds = W.SpanJumpOps.find(J.F->getNext());
+      if (Op == COFF::BranchOpJmp || Op >= COFF::SpanOpJccOverJmp ||
+          Folds == W.SpanJumpOps.end() || Folds->second >= COFF::SpanOpLoop)
+        return false;
+      J.F->setLinkerRelaxable(false);
+      return true;
+    });
+    W.stateJumps(Jumps);
+  }
   // See if we can further relax some instructions to cut down on the number of
   // nop bytes required for code alignment.  The actual win is in reducing
   // instruction count, not number of bytes.  Modern X86-64 can easily end up
@@ -1472,9 +1441,10 @@ bool X86AsmBackend::finishLayout() const {
       // of the resulting code.  If we later find a reason to expand
       // particular instructions over others, we can adjust.
       // The linker redoes such padding as no-operations only, so none of it
-      // becomes prefixes.
+      // becomes prefixes, and the jumps of a resizable section are decided
+      // on the layout as it stands.
       unsigned RemainingSize = Asm->computeFragmentSize(F) - F.getFixedSize();
-      if (F.getKind() == MCFragment::FT_BoundaryAlign && Sec.isLinkerRelaxable())
+      if (Sec.isLinkerRelaxable())
         Relaxable.clear();
       else
         Changed |= padInstsBackward(Relaxable, RemainingSize);

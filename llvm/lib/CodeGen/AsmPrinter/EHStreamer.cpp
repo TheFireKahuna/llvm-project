@@ -984,8 +984,12 @@ MCSymbol *EHStreamer::emitExceptionTable(const MachineBasicBlock *Part) {
     Asm->emitSLEB128(Action.NextAction);
   }
 
+  // The personalities of Windows Itanium and NT-POSIX read a type entry with
+  // memcpy, so its table needs no alignment, which would leave the @TType
+  // base before it one byte longer than its value needs in some link.
   if (HaveTTData) {
-    Asm->emitAlignment(Align(4));
+    if (!Asm->TM.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      Asm->emitAlignment(Align(4));
     emitTypeInfos(TTypeEncoding, TTBaseLabel);
   }
 

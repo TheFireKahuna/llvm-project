@@ -12,10 +12,11 @@
 ; handler makes one; leaf's is not. On AArch64 eh's table
 ; of call sites is spans from a label at its start, which .pdata names; its
 ; unwind data is not packed, and its length is SSPAN_WORDS18 from that label.
-; On x86-64 the linker only deletes bytes at such a call, so the section
-; states its spans: the table's values and its epilogue's distance have no
-; relocation and no label, but for the start of its pads, the cold section's,
-; and .pdata names the section's symbol.
+; On x86-64 the section states its spans: the table's values and its
+; epilogue's distance have no relocation and no label, but for the start of
+; its pads, the cold section's, and .pdata names the section's symbol. The
+; exception table, whose LEB128 fields measure that code, is resizable too,
+; and its padding after them is an ALIGN.
 
 ; CHECK:      Section ({{[0-9]+}}) .xdata {
 ; A64-NEXT:     IMAGE_REL_LLVM_SSPAN_WORDS18 $L
@@ -24,13 +25,14 @@
 ; A64-NEXT:     IMAGE_REL_LLVM_SSPAN_ULEB $L
 ; A64-NEXT:     IMAGE_REL_ARM64_PAIR [[EH]]
 ; X64-NEXT:     IMAGE_REL_AMD64_REL32 eh.cold
-; X64-NEXT:   }
+; X64-NEXT:     IMAGE_REL_LLVM_ALIGN - (2)
 ; CHECK:      Section ({{[0-9]+}}) .pdata {
 ; A64-NEXT:     IMAGE_REL_ARM64_ADDR32NB [[EH]]
 ; X64-NEXT:     IMAGE_REL_AMD64_ADDR32NB .text
 ; CHECK:        Kind: Sections (0x2)
 ; CHECK-NEXT:   ResizableSection: .text
 ; CHECK-NEXT:   ResizableSection: .text$split
+; X64-NEXT:     ResizableSection: .xdata
 ; CHECK-NEXT: }
 ; X64:          Kind: Spans (0x5)
 ; X64:          Field: .xdata

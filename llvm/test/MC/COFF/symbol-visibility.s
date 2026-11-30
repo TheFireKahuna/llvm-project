@@ -1,9 +1,11 @@
 // A Windows Itanium or NT-POSIX object states, in the type of each external
 // or weak external symbol, the symbol's visibility, and of a definition
-// whether it is exported, link-once or unique. A reference states its
-// visibility too, and a declaration that nothing refers to has no symbol. The
-// default of a weak symbol is hidden. The assembler prints what it parses,
-// and YAML carries the bits.
+// whether it is exported, link-once or unique, and whether its name states
+// an export: a version that .symver names, or an alias at an offset into an
+// external definition. A reference states its visibility too, and a
+// declaration that nothing refers to has no symbol. The default of a weak
+// symbol is hidden. The assembler prints what it parses, and YAML carries the
+// bits.
 
 // RUN: llvm-mc -filetype=obj -triple x86_64-unknown-windows-itanium %s -o %t.o
 // RUN: llvm-readobj --symbols %t.o \
@@ -73,6 +75,15 @@ wk:
     .quad reference
     .hidden unused
     .protected unused
+
+    .globl obj
+obj:
+    .quad 0
+    .globl obj$so4
+    obj$so4 = obj + 4
+    .globl obj_alias
+    obj_alias = obj
+    .symver obj, obj@V1
 
 .ifdef ERR
     .exported exported_reference
@@ -151,6 +162,20 @@ unique_function:
 // CHECK-NEXT: ]
 // CHECK-NEXT: StorageClass: External (0x2)
 
+// CHECK:      Name: obj$so4
+// CHECK:      ComplexType: Null (0x0)
+// CHECK-NEXT: Visibility [ (0x2000)
+// CHECK-NEXT:   NamedExport (0x2000)
+// CHECK-NEXT: ]
+// CHECK:      Name: obj_alias
+// CHECK:      ComplexType: Null (0x0)
+// CHECK-NEXT: StorageClass: External (0x2)
+// CHECK:      Name: obj@V1
+// CHECK:      ComplexType: Null (0x0)
+// CHECK-NEXT: Visibility [ (0x2000)
+// CHECK-NEXT:   NamedExport (0x2000)
+// CHECK-NEXT: ]
+
 // The bits are in the type as it is dumped raw.
 // DUMP-DAG: (ty   0)(scl   2) (nx 0) 0x{{[0-9a-f]+}} plain{{$}}
 // DUMP-DAG: (ty 200)(scl   2) (nx 0) 0x{{[0-9a-f]+}} hid{{$}}
@@ -159,6 +184,10 @@ unique_function:
 // DUMP-DAG: (ty 1000)(scl   2) (nx 0) 0x{{[0-9a-f]+}} uniq{{$}}
 // DUMP-DAG: (ty 400)(scl  69) (nx 1) 0x{{[0-9a-f]+}} wk{{$}}
 // DUMP-DAG: (ty 200)(scl   2) (nx 0) 0x00000000 reference{{$}}
+// DUMP-DAG: (ty   0)(scl   2) (nx 0) 0x{{[0-9a-f]+}} obj{{$}}
+// DUMP-DAG: (ty 2000)(scl   2) (nx 0) 0x{{[0-9a-f]+}} obj$so4{{$}}
+// DUMP-DAG: (ty   0)(scl   2) (nx 0) 0x{{[0-9a-f]+}} obj_alias{{$}}
+// DUMP-DAG: (ty 2000)(scl   2) (nx 0) 0x{{[0-9a-f]+}} obj@V1{{$}}
 
 // ASM:      .hidden hid
 // ASM:      .protected prot

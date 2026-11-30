@@ -61,13 +61,19 @@
 // CHECK-NEXT:     0x78 IMAGE_REL_LLVM_ALIGN - (133)
 // CHECK-NEXT:   }
 
-// In a section the linker does not resize, the assembler resolves what it
-// can, as on another triple, and no relocation names a label.
+// A literal load states its literal, LDR_LITERAL, so a branch across a
+// pair that the linker may fold keeps its relocation there too.
 
 // CHECK:        Section ({{[0-9]+}}) .text$l {
+// CHECK-NEXT:     0x0 IMAGE_REL_ARM64_BRANCH19 [[LITERAL:\$L[0-9a-f]+]]
+// CHECK-NEXT:     0x4 IMAGE_REL_LLVM_LDR_LITERAL [[LITERAL]]
 // CHECK-NEXT:     0x8 IMAGE_REL_ARM64_PAGEBASE_REL21 var
 // CHECK-NEXT:     0xC IMAGE_REL_ARM64_PAGEOFFSET_12A var
 // CHECK-NEXT:   }
+
+// In a section the linker does not resize, the assembler resolves what it
+// can, as on another triple, and no relocation names a label.
+
 // CHECK-NEXT:   Section ({{[0-9]+}}) .text$p {
 // CHECK-NEXT:     0x4 IMAGE_REL_ARM64_PAGEBASE_REL21 var
 // CHECK-NEXT:     0x8 IMAGE_REL_ARM64_PAGEOFFSET_12A var
@@ -133,13 +139,14 @@
 // CHECK-NEXT:     Value: 100
 
 // A section is not listed where its layout decides a value that has no
-// relocation: data alignment after the first such instruction in .text$d, a
-// literal load across one in .text$l, and one in an epilogue or a prologue,
-// whose unwind codes stand for its instructions, in .text$e and .text$p.
+// relocation: data alignment after the first such instruction in .text$d,
+// and one in an epilogue or a prologue, whose unwind codes stand for its
+// instructions, in .text$e and .text$p.
 
 // CHECK:      LinkRecords {
 // CHECK:          Kind: Sections (0x2)
 // CHECK-NEXT:     ResizableSection: .text (
+// CHECK-NEXT:     ResizableSection: .text$l (
 // CHECK-NEXT:     ResizableSection: .text$u (
 // CHECK-NEXT:   }
 

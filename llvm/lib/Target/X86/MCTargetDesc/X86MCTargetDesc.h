@@ -85,10 +85,11 @@ bool is32BitMemOperand(const MCInst &MI, unsigned Op);
 unsigned getMemOperandBytes(unsigned Opcode, unsigned Op);
 
 /// An instruction that takes a 32-bit absolute address into or against a
-/// register, a lea of it among them, and the one reading it from memory.
+/// register, a lea of it among them, or pushes it, and the one doing the same
+/// with it read from memory.
 struct Addr32Op {
   uint16_t Opcode, Load;
-  bool Lea, SetsFlags, RegFree;
+  bool Lea, RegFree;
 };
 const Addr32Op *getAddr32Op(unsigned Opcode);
 

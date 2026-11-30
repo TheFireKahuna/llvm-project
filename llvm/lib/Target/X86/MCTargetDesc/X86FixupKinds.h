@@ -50,7 +50,7 @@ enum Fixups {
   // relocation type, from 0x8000 up, states the instruction: this kind plus
   // the type less 0x8000.
   reloc_site = LastTargetFixupKind,
-  LastSiteFixupKind = reloc_site + 0x7000
+  LastSiteFixupKind = reloc_site + 0x8000
 };
 constexpr MCFixupKind getSiteFixupKind(unsigned Type) {
   return reloc_site + (Type - 0x8000);

@@ -269,10 +269,6 @@ private:
 protected:
   MCSymbol *CurrentFnBegin = nullptr;
 
-  /// The labels at the loads of jump table entries that the current function
-  /// has emitted, each with the index of its table.
-  SmallVector<std::pair<int, MCSymbol *>, 0> JumpTableLoads;
-
   /// A fused site: the load of the pointer that it goes through, and how it
   /// reads the load's register. A fused read is its own load and reads
   /// nothing. A fused index goes through the pointer of a thread-local
@@ -988,11 +984,6 @@ public:
 
   /// Recursively emit Dwarf DIE tree.
   void emitDwarfDIE(const DIE &Die) const;
-
-  /// Emits a label at the instruction that follows, which loads an entry of
-  /// jump table \p JTI, where the object states its dispatches: on Windows
-  /// Itanium and NT-POSIX.
-  void emitJumpTableLoadLabel(int JTI);
 
   /// Whether the current function is one whose fused sites are stated and
   /// that is optimized, so that its instructions may change for them.

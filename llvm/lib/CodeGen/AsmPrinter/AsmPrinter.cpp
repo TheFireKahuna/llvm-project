@@ -2125,21 +2125,6 @@ void AsmPrinter::emitFunctionBody() {
     }
   }
 
-  // An object for Windows Itanium or NT-POSIX states each dispatch through a
-  // jump table, whose branch therefore has a label.
-  SmallVector<std::pair<int, const MachineInstr *>, 0> JumpTableBranches;
-  JumpTableLoads.clear();
-  if (TM.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-    forEachJumpTableBranch(
-        MF, /*isThumb=*/false,
-        [&](const MachineJumpTableInfo &, const MachineInstr &Branch,
-            int64_t JTI) {
-          if (!Branch.getPreInstrSymbol())
-            const_cast<MachineInstr &>(Branch).setPreInstrSymbol(
-                *MF, OutContext.createTempSymbol());
-          JumpTableBranches.push_back({JTI, &Branch});
-        });
-
   // Print out code for the function.
   bool HasAnyRealCode = false;
   int NumInstsInFunction = 0;
@@ -2613,46 +2598,6 @@ void AsmPrinter::emitFunctionBody() {
 
   // Print out jump tables referenced by the function.
   emitJumpTableInfo();
-
-  // State the dispatches through each table, a branch with a load. Where
-  // code was duplicated or shared a table may have several of either, and
-  // each is stated at least once. The branch through a table of addresses is
-  // also its load.
-  for (int JTI = 0; !JumpTableBranches.empty() &&
-                    JTI != int(MF->getJumpTableInfo()->getJumpTables().size());
-       ++JTI) {
-    const MachineJumpTableInfo &MJTI = *MF->getJumpTableInfo();
-    bool IsPointer =
-        MJTI.getEntryKind() == MachineJumpTableInfo::EK_BlockAddress;
-    SmallVector<const MachineInstr *, 1> Branches;
-    SmallVector<MCSymbol *, 1> Loads;
-    for (auto [Index, Branch] : JumpTableBranches)
-      if (Index == JTI) {
-        Branches.push_back(Branch);
-        if (IsPointer && Branch->mayLoad())
-          Loads.push_back(Branch->getPreInstrSymbol());
-      }
-    for (auto [Index, Load] : JumpTableLoads)
-      if (Index == JTI)
-        Loads.push_back(Load);
-    if (Branches.empty() || Loads.empty())
-      continue;
-    for (size_t I = 0, E = std::max(Branches.size(), Loads.size()); I != E;
-         ++I) {
-      const MachineInstr *Branch = Branches[std::min(I, Branches.size() - 1)];
-      const MCSymbol *Base = GetJTISymbol(JTI);
-      auto EntrySize = codeview::JumpTableEntrySize::Pointer;
-      if (!IsPointer)
-        std::tie(Base, std::ignore, std::ignore, EntrySize) =
-            getCodeViewJumpTableInfo(JTI, Branch, Branch->getPreInstrSymbol());
-      OutStreamer->emitCOFFSwitchTable(
-          Branch->getPreInstrSymbol(), GetJTISymbol(JTI), Base,
-          MJTI.getJumpTables()[JTI].MBBs.size(), uint64_t(EntrySize),
-          Loads[std::min(I, Loads.size() - 1)],
-          MJTI.getJumpTables()[JTI].RangeChecked ? COFF::SwitchTableRangeChecked
-                                                 : 0);
-    }
-  }
 
   // Emit post-function debug and/or EH information.
   for (auto &Handler : Handlers)
@@ -5579,13 +5524,6 @@ dwarf::FormParams AsmPrinter::getDwarfFormParams() const {
 unsigned int AsmPrinter::getUnitLengthFieldByteSize() const {
   return dwarf::getUnitLengthFieldByteSize(
       OutStreamer->getContext().getDwarfFormat());
-}
-
-void AsmPrinter::emitJumpTableLoadLabel(int JTI) {
-  if (!TM.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-    return;
-  JumpTableLoads.push_back({JTI, OutContext.createTempSymbol()});
-  OutStreamer->emitLabel(JumpTableLoads.back().second);
 }
 
 /// Whether the object states the fused sites of \p MF: on Windows Itanium and

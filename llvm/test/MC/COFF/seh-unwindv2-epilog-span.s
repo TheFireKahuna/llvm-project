@@ -10,32 +10,17 @@
 // RUN:   | FileCheck %s --check-prefix=ERR
 
 // On Windows Itanium and NT-POSIX each distance of a version 2 epilogue from
-// its function's end is a relocation naming a label at the end and, in its
-// PAIR, one at the epilogue, so the linker may resize the section, whose code
-// it moves after the fused read at its end. The
-// function's last epilogue is listed last there, where a jump the linker
-// deletes after an epilogue of that jump alone leaves the distance zero, which
-// ends the list. `.seh_stackalloc` with `large` states an allocation in the
-// large form, which the unwinder never takes for a pop.
+// its function's end is a span of the code from the epilogue to the end, so
+// the linker may resize the section, which the tail jump and the fused read
+// in it make resizable. The function's last epilogue is listed last there,
+// where a jump the linker deletes after an epilogue of that jump alone leaves
+// the distance zero, which ends the list. `.seh_stackalloc` with `large`
+// states an allocation in the large form, which the unwinder never takes for
+// a pop.
 
 // FORK:      Section ({{[0-9]+}}) .text {
-// FORK-NEXT:   0x{{[0-9A-F]+}} IMAGE_REL_LLVM_JUMP8 $L
-// FORK-NEXT:   0x{{[0-9A-F]+}} IMAGE_REL_LLVM_JUMP8 $L
-// FORK-NEXT:   0x{{[0-9A-F]+}} IMAGE_REL_LLVM_BRANCH_TAIL ext
-// FORK-NEXT:   0x{{[0-9A-F]+}} IMAGE_REL_LLVM_JUMP8 $L
-// FORK-NEXT:   0x{{[0-9A-F]+}} IMAGE_REL_LLVM_FUSED_READ __imp_g
-// FORK-NEXT: }
-// FORK-NEXT: Section ({{[0-9]+}}) .xdata {
-// FORK-NEXT:   0x6 IMAGE_REL_LLVM_SSPAN_EPILOGV2 [[END1:\$L[0-9a-f]+]]
-// FORK-NEXT:   0x6 IMAGE_REL_AMD64_PAIR [[MID:\$L[0-9a-f]+]]
-// FORK-NEXT:   0x8 IMAGE_REL_LLVM_SSPAN_EPILOGV2 [[END1]]
-// FORK-NEXT:   0x8 IMAGE_REL_AMD64_PAIR [[FIRST:\$L[0-9a-f]+]]
-// FORK-NEXT:   0xA IMAGE_REL_LLVM_SSPAN_EPILOGV2 [[END1]]
-// FORK-NEXT:   0xA IMAGE_REL_AMD64_PAIR [[LAST:\$L[0-9a-f]+]]
-// FORK-NEXT:   0x16 IMAGE_REL_LLVM_SSPAN_EPILOGV2 [[END2:\$L[0-9a-f]+]]
-// FORK-NEXT:   0x16 IMAGE_REL_AMD64_PAIR $L
-// FORK-NEXT:   0x18 IMAGE_REL_LLVM_SSPAN_EPILOGV2 [[END2]]
-// FORK-NEXT:   0x18 IMAGE_REL_AMD64_PAIR [[END2]]
+// FORK-NEXT:   0x1B IMAGE_REL_LLVM_BRANCH_TAIL ext
+// FORK-NEXT:   0x35 IMAGE_REL_LLVM_FUSED_READ __imp_g
 // FORK-NEXT: }
 
 // CHECK:      StartAddress: three
@@ -65,8 +50,21 @@
 // CHECK-NEXT:     ALLOC_LARGE size=8
 // CHECK-NEXT:   ]
 
+// Each span holds the distance as assembled and states the epilogue's
+// offset; the jumps cross no site and state nothing.
 // FORK:      LinkRecords {
 // FORK:          ResizableSection: .text
+// FORK:          Kind: Spans (0x5)
+// FORK-NEXT:     Spans {
+// FORK-NEXT:       Field: .xdata (
+// FORK-NEXT:       Target: .text (
+// FORK-NEXT:       0x6 IMAGE_REL_LLVM_SSPAN_EPILOGV2 0x13
+// FORK-NEXT:       0x8 IMAGE_REL_LLVM_SSPAN_EPILOGV2 0xB
+// FORK-NEXT:       0xA IMAGE_REL_LLVM_SSPAN_EPILOGV2 0x19
+// FORK-NEXT:       0x16 IMAGE_REL_LLVM_SSPAN_EPILOGV2 0x2D
+// FORK-NEXT:       0x18 IMAGE_REL_LLVM_SSPAN_EPILOGV2 0x32
+// FORK-NEXT:     }
+// FORK-NEXT:   }
 
 // ASM: .seh_stackalloc 8, large
 // ASM: .seh_stackalloc 40{{$}}

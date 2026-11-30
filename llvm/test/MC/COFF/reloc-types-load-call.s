@@ -20,14 +20,13 @@
 // On Windows Itanium and NT-POSIX @LOAD_CALL makes a load and the call through
 // its register one site, MEM_LOAD_CALL at the load's empty field, which the
 // linker may rewrite as a five-byte direct call: a jump across it is a span,
-// or a relocation where a fused read makes the linker move the code.
+// final where it reaches with the site at its longest, its op stated.
 
 // CHECK:      Section ({{[0-9]+}}) .text {
 // CHECK-NEXT:   0x5 IMAGE_REL_LLVM_MEM_LOAD_CALL __imp_f
 // CHECK-NEXT:   0xE IMAGE_REL_LLVM_MEM_LOAD_CALL __imp_f
 // CHECK-NEXT: }
 // CHECK-NEXT: Section ({{[0-9]+}}) .text$m {
-// CHECK-NEXT:   0x1 IMAGE_REL_LLVM_JUMP8
 // CHECK-NEXT:   0x5 IMAGE_REL_LLVM_MEM_LOAD_CALL __imp_f
 // CHECK-NEXT:   0xE IMAGE_REL_LLVM_FUSED_READ __imp_f
 // CHECK-NEXT: }
@@ -36,12 +35,13 @@
 // CHECK:      Kind: Spans (0x5)
 // CHECK-NEXT: Spans {
 // CHECK-NEXT:   Field: .text (
-// CHECK-NEXT:   Target: .text (
-// CHECK-NEXT:   0x1 REL8
+// CHECK-NEXT:   Target: .text (0)
+// CHECK-NEXT:   0x1 JUMP32 92
 // CHECK-NEXT: }
 // CHECK-NEXT: Spans {
-// CHECK-NEXT:   Field: .text$b (
-// CHECK-NEXT:   Target: .text$b (
+// CHECK-NEXT:   Field: .text$m (
+// CHECK-NEXT:   Target: .text$m (0)
+// CHECK-NEXT:   0x1 JUMP32 92
 // CHECK-NEXT: }
 // CHECK-NEXT: }
 

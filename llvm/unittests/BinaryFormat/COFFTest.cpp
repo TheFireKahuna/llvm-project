@@ -175,6 +175,33 @@ TEST(COFFRelocTest, JumpPrefixes) {
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, Jump));
 }
 
+// A site's fewest and most bytes in any link: a short jmp the linker may
+// widen, a long jcc it may narrow, a jcc rel8 over a jmp that the two are one
+// inverted jcc of, a loop that widens to its dec and jnz or, live, to two
+// jumps more, a call through a pointer, a place that takes a call, and a
+// native field, which no link resizes.
+TEST(COFFRelocTest, SiteSizes) {
+  struct {
+    uint16_t Type;
+    unsigned Shortest, Longest;
+  } Sites[] = {
+      {IMAGE_REL_LLVM_SPAN_JUMP + BranchOpJmp + SpanOpsAMD64, 2, 5},
+      {IMAGE_REL_LLVM_SPAN_JUMP + BranchOpJcc + 4, 2, 6},
+      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpJccOverJmp + 5 + SpanOpsAMD64, 2, 6},
+      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpLoopDead, 2, 9},
+      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpLoop + 7, 3, 10},
+      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpLoopDead + 3, 3, 8},
+      {IMAGE_REL_LLVM_MEM_CALL, 5, 6},
+      {IMAGE_REL_LLVM_INSERT, 0, 5},
+      {IMAGE_REL_AMD64_REL32, 4, 4},
+  };
+  for (const auto &Site : Sites) {
+    SiteExtent E = getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Site.Type);
+    EXPECT_EQ(E.Shortest, Site.Shortest) << Site.Type;
+    EXPECT_EQ(E.Longest, Site.Longest) << Site.Type;
+  }
+}
+
 // A family is one type of many numbers: each has the family's row and name,
 // and the number less the family's first states operands of the site.
 TEST(COFFRelocTest, Families) {
@@ -405,6 +432,19 @@ TEST(COFFRelocTest, Addr32Sites) {
   EXPECT_FALSE(mayPutCodeBefore(Mov | SiteFlagsDead, 0));
   EXPECT_TRUE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Abs));
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, Mov));
+  // push $x, and movabs %eax, x: a store, of four bytes, behind no prefix,
+  // whose flags bit is its own; that of rax has REX.W before its opcode.
+  uint16_t Push = IMAGE_REL_LLVM_ADDR32_PUSH;
+  EXPECT_TRUE(isAbsoluteSite(Push));
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Push).Before, 1);
+  uint16_t Moffs = IMAGE_REL_LLVM_ADDR64_MOFFS + (2 << 1 | MoffsStore);
+  EXPECT_TRUE(isAbsoluteSite(Moffs));
+  EXPECT_FALSE(isSiteFlagsDead(Moffs));
+  EXPECT_TRUE(isSiteFlagsDead(Moffs | MoffsFlagsDead));
+  EXPECT_FALSE(mayPutCodeBefore(Moffs | MoffsFlagsDead, 0));
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Moffs).Before, 1);
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Moffs + 2).Before, 2);
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Moffs).After, 8);
 }
 
 // An ldp's offset is seven signed bits scaled by its registers' size.

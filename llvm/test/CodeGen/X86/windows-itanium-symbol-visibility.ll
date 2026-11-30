@@ -1,9 +1,9 @@
 ;; On Windows Itanium and NT-POSIX each symbol states its visibility, as on
 ;; ELF, and a definition states in its symbol that it is dllexport, that only
-;; the units that use it emit it, or that it is unique in the process, from
-;; which the linker tells what an image exports. No directive exports
-;; anything. A declaration states its visibility too, and has a symbol only
-;; where something refers to it.
+;; the units that use it emit it, that it is unique in the process, or that
+;; its name states an export, from which the linker tells what an image
+;; exports. No directive exports anything. A declaration states its
+;; visibility too, and has a symbol only where something refers to it.
 
 ; RUN: llc -mtriple=x86_64-unknown-windows-itanium < %s | FileCheck %s \
 ; RUN:   --check-prefix=ASM --implicit-check-not=export: \
@@ -15,6 +15,8 @@
 ; RUN: %if aarch64-registered-target %{ llc -mtriple=aarch64-pc-windows-ntposix -filetype=obj < %s -o %t.a64.o %}
 ; RUN: %if aarch64-registered-target %{ llvm-objdump -t %t.a64.o \
 ; RUN:   | FileCheck %s --check-prefix=SYM --implicit-check-not=unused %}
+; RUN: opt -mtriple=x86_64-unknown-windows-itanium %s -o %t.bc
+; RUN: llvm-lto2 dump-symtab %t.bc | FileCheck %s --check-prefix=SYMTAB
 
 ;; Any other Windows target exports by a directive and states no visibility.
 ; RUN: llc -mtriple=x86_64-pc-windows-msvc < %s | FileCheck %s \
@@ -48,8 +50,10 @@
 
 ;; The type of a function is 0x20, to which the visibility adds 0x200 for
 ;; hidden and 0x300 for protected, and a definition 0x400 where it is
-;; exported, 0x800 where it is link-once and 0x1000 where it is unique. A
-;; weak definition's default is hidden.
+;; exported, 0x800 where it is link-once, 0x1000 where it is unique and
+;; 0x2000 where its name states an export: an alias at an offset into a
+;; definition, and a version that .symver names. A weak definition's
+;; default is hidden.
 ; SYM-DAG: (ty  20)(scl   2) (nx {{[0-9]}}) 0x{{[0-9a-f]+}} def_fn{{$}}
 ; SYM-DAG: (ty 220)(scl   2) (nx {{[0-9]}}) 0x{{[0-9a-f]+}} hid_fn{{$}}
 ; SYM-DAG: (ty 320)(scl   2) (nx {{[0-9]}}) 0x{{[0-9a-f]+}} prot_fn{{$}}
@@ -70,6 +74,16 @@
 ; SYM-DAG: (ty 400)(scl   2) (nx 0) 0x{{[0-9a-f]+}} exp_alias{{$}}
 ; SYM-DAG: (sec  0)(fl 0x00)(ty 200)(scl   2) (nx 0) 0x00000000 hid_decl{{$}}
 ; SYM-DAG: (sec  0)(fl 0x00)(ty 2{{[02]}}0)(scl   2) (nx 0) 0x00000000 hid_decl_fn{{$}}
+; SYM-DAG: (ty 2000)(scl   2) (nx 0) 0x{{[0-9a-f]+}} pair$so4{{$}}
+; SYM-DAG: (ty 20{{[02]}}0)(scl   2) (nx 0) 0x{{[0-9a-f]+}} def_fn@V1{{$}}
+
+;; The bitcode's symbol table states the same.
+; SYMTAB:      {{[-A-Z]+}} pair$so4{{$}}
+; SYMTAB-NEXT: symbol named-export{{$}}
+; SYMTAB:      {{[-A-Z]+}} def_fn@V1{{$}}
+; SYMTAB-NEXT: symbol named-export{{$}}
+
+module asm ".symver def_fn, def_fn@V1"
 
 $once_var = comdat any
 $uniq_var = comdat any
@@ -93,6 +107,8 @@ $inst_fn = comdat any
 ;; An alias of a link-once definition is link-once.
 @once_alias = alias i32, ptr @once_var
 @exp_alias = dllexport alias i32, ptr @def_var
+@pair = global [2 x i32] zeroinitializer
+@pair$so4 = alias i8, getelementptr (i8, ptr @pair, i64 4)
 
 define void @def_fn() {
   ret void

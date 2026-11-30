@@ -21,6 +21,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/DebugInfo/CodeView/CVTypeVisitor.h"
 #include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/DebugInfo/CodeView/DebugChecksumsSubsection.h"
@@ -514,6 +515,7 @@ constexpr EnumStringDef<COFF::SymbolVisibility> ImageSymVisibilityDefs[] = {
     {{"Exported"}, COFF::SymbolExported},
     {{"LinkOnce"}, COFF::SymbolLinkOnce},
     {{"Unique"}, COFF::SymbolUnique},
+    {{"NamedExport"}, COFF::SymbolNamedExport},
 };
 constexpr auto ImageSymVisibility = BUILD_ENUM_STRINGS(ImageSymVisibilityDefs);
 
@@ -2614,24 +2616,6 @@ void COFFDumper::printCOFFLinkRecords() {
                 for (uint64_t Count = C && !Data.eof(C) ? Data.getULEB128(C)
                                                         : 0;
                      C && Count; --Count) {
-                  DictScope S(W, "SwitchTable");
-                  uint64_t Fields[7];
-                  for (uint64_t &Field : Fields)
-                    Field = Data.getULEB128(C);
-                  if (!C)
-                    break;
-                  W.printNumber("Branch", getSymbolName(Fields[0]), Fields[0]);
-                  W.printNumber("Table", getSymbolName(Fields[1]), Fields[1]);
-                  W.printNumber("Base", getSymbolName(Fields[2]), Fields[2]);
-                  W.printNumber("Count", Fields[3]);
-                  W.printEnum("Type", uint16_t(Fields[4]),
-                              getJumpTableEntrySizeNames());
-                  W.printNumber("Load", getSymbolName(Fields[5]), Fields[5]);
-                  W.printNumber("Flags", Fields[6]);
-                }
-                for (uint64_t Count = C && !Data.eof(C) ? Data.getULEB128(C)
-                                                        : 0;
-                     C && Count; --Count) {
                   uint64_t Section = Data.getULEB128(C);
                   uint64_t Head = Data.getULEB128(C);
                   if (C)
@@ -2653,10 +2637,14 @@ void COFFDumper::printCOFFLinkRecords() {
                 DataExtractor::Cursor C(0);
                 while (C && !Data.eof(C)) {
                   DictScope L(W, "Spans");
-                  for (const char *Label : {"Field", "Target"}) {
-                    uint64_t Section = Data.getULEB128(C);
-                    if (C)
-                      W.printNumber(Label, getSymbolName(Section), Section);
+                  // A target of 0 is the fields' own section.
+                  uint64_t Field = Data.getULEB128(C);
+                  uint64_t Target = Data.getULEB128(C);
+                  if (C) {
+                    W.printNumber("Field", getSymbolName(Field), Field);
+                    W.printNumber("Target",
+                                  getSymbolName(Target ? Target : Field),
+                                  Target);
                   }
                   uint64_t Offset = 0;
                   for (uint64_t Count = Data.getULEB128(C); C && Count;
@@ -2678,8 +2666,8 @@ void COFFDumper::printCOFFLinkRecords() {
                       OS << " ADDEND32 " << Operand << "\n";
                     else if (SpanKind >= COFF::SpanData)
                       OS << ' '
-                         << Obj->getRelocationTypeName(
-                                COFF::SpanTypes[SpanKind - COFF::SpanData])
+                         << Obj->getRelocationTypeName(COFF::getSpanType(
+                                Obj->getMachine(), SpanKind))
                          << format(" 0x%" PRIX64 "\n", Operand);
                     else if (SpanKind == COFF::SpanJump32)
                       OS << " JUMP32 " << Operand << "\n";
@@ -2698,7 +2686,11 @@ void COFFDumper::printCOFFLinkRecords() {
                   raw_ostream &OS = W.startLine();
                   for (uint64_t P = Data.getULEB128(C); C && P; --P) {
                     uint64_t Tag = Data.getULEB128(C);
-                    if (Tag == COFF::SiteFormBytes)
+                    if (Tag == COFF::SiteFormWordInsn)
+                      OS << "insn(" << format_hex(Data.getULEB128(C), 6)
+                         << ") ";
+                    if (Tag == COFF::SiteFormBytes ||
+                        Tag == COFF::SiteFormWordInsn)
                       for (uint8_t Byte : Data.getBytes(C, Data.getULEB128(C)))
                         OS << format("%02x ", Byte);
                     else if (Tag == COFF::SiteFormTail)

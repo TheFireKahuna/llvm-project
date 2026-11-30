@@ -177,6 +177,7 @@ public:
     using irsymtab::Symbol::isExecutable;
     using irsymtab::Symbol::isExported;
     using irsymtab::Symbol::isLinkOnce;
+    using irsymtab::Symbol::isNamedExport;
     using irsymtab::Symbol::isUnique;
     using irsymtab::Symbol::isUsed;
 

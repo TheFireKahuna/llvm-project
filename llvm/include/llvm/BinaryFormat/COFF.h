@@ -306,10 +306,15 @@ enum SymbolVisibility : uint16_t {
   /// GCC's unique binding: one instance in the process even where an image
   /// binds its own references. Only for a variable of default visibility.
   SymbolUnique = 0x1000,
-  SymbolDefinitionFlags = SymbolExported | SymbolLinkOnce | SymbolUnique,
+  /// The name states an export of its own: a version of a function, f@V or
+  /// f@@V, which .symver defines, or an address inside an entity, an alias at
+  /// an offset into what it names, as X$so<K> and X$ap<K> are.
+  SymbolNamedExport = 0x2000,
+  SymbolDefinitionFlags =
+      SymbolExported | SymbolLinkOnce | SymbolUnique | SymbolNamedExport,
   SymbolVisibilityBits = SymbolVisibilityMask | SymbolDefinitionFlags,
   /// Zero: they state nothing yet.
-  SymbolVisibilityReserved = 0xE000,
+  SymbolVisibilityReserved = 0xC000,
 };
 
 /// Returns what the Type of a symbol states of its visibility and export.
@@ -348,10 +353,12 @@ inline uint16_t mergeSymbolVisibility(uint16_t A, uint16_t B) {
 }
 
 /// Returns what holds of a name two definitions state as \p A and \p B: the
-/// more constraining visibility, exported where either is, and link-once or
-/// unique only where both are. A reference adds its visibility alone.
+/// more constraining visibility, exported or stating an export where either
+/// is, and link-once or unique only where both are. A reference adds its
+/// visibility alone.
 inline uint16_t mergeSymbolDefinitions(uint16_t A, uint16_t B) {
-  return mergeSymbolVisibility(A, B) | ((A | B) & SymbolExported) |
+  return mergeSymbolVisibility(A, B) |
+         ((A | B) & (SymbolExported | SymbolNamedExport)) |
          (A & B & (SymbolLinkOnce | SymbolUnique));
 }
 
@@ -591,7 +598,6 @@ namespace RelocFlag {
 enum : uint16_t {
   NoSymbol = 1,       ///< Its index names no symbol (relocationNamesNoSymbol).
   Resizes = 2,        ///< The linker may resize code at it.
-  Moves = 4,          ///< The linker moves the AMD64 code after it.
   Address = 8,        ///< It may take its function's address, for CFG.
   Fused = 16,         ///< A fused site or read, bound only where checked.
   NoAddend = 32,      ///< Its field holds site facts or bits the linker writes.
@@ -774,8 +780,11 @@ enum SiteFact : uint64_t {
   /// instruction reads what it writes (_FOLD).
   SiteFactOnlyNextReads = 15,
   /// The SiteForms entry the linker writes for the site where its number
-  /// names none: an ADDR32_REG's load form, an ADDR64_REG's load form E (and
-  /// lea form E + 1), or a fused marker's form past the number's 510th.
+  /// names none: the form of an absolute address where the instruction cannot
+  /// hold it (ADDR32_REG, ADDR32_PUSH, ADDR32_INSN and ADDR64_MOFFS; an
+  /// ADDR64_REG's load form E and lea form E + 1; an ARM64 adr, adrp or
+  /// LDR_LITERAL, whose target is what its literal holds), or a fused
+  /// marker's form past the number's 510th.
   SiteFactForm = 16,
 };
 enum : uint64_t { SiteFactViaFirst = 16 };
@@ -787,13 +796,6 @@ enum : uint64_t {
   SiteFactIndexKey = 4,
   SiteFactIndexForm = 5,
 };
-
-/// Whether the linker moves the code after an AMD64 \p Type, as fused sites'
-/// and thread-local bases' rewrites do. A section with none it only compacts
-/// by the spans it states.
-inline bool relocationMovesCode(uint16_t Type) {
-  return hasRelocFlag(IMAGE_FILE_MACHINE_AMD64, Type, RelocFlag::Moves);
-}
 
 /// Whether the relocations of \p SectionName may take their functions'
 /// addresses for Control Flow Guard: not unwind or debug data, nor a function
@@ -1340,14 +1342,6 @@ enum LinkFactPrefixWord : uint64_t {
   LinkFactThreadPointerEntry = 2,
 };
 
-/// A Sections group lists the resizable sections, then each jump-table
-/// dispatch: its branch, table and base symbols, entry count and size, the
-/// load's symbol and these flags.
-enum SwitchTableFlags : uint64_t {
-  /// The compiler checks the index against the entry count.
-  SwitchTableRangeChecked = 1,
-};
-
 /// A Spans group's lists: the symbols of the fields' section and of the code
 /// section, a count, and spans in field order, each SpanKind plus sixteen
 /// times the distance from the previous field, then its operand. The field
@@ -1364,19 +1358,13 @@ enum SpanKind : unsigned {
   /// A long jmp or jcc ending at B that some link narrows; the operand is a
   /// BranchOpJmp or BranchOpJcc plus the condition.
   SpanJump32 = 4,
-  /// From here on, a field of the type SpanTypes gives; the operand is B's
-  /// offset.
+  /// From here on, a field of the type its machine has for the kind; the
+  /// operand is B's offset.
   SpanData = 6,
   /// A field elsewhere relocated against the code section holds A's offset
   /// plus the SLEB128 operand; the linker adds A's movement.
   SpanAddend32 = 15,
 };
-constexpr uint16_t SpanTypes[] = {
-    IMAGE_REL_LLVM_SSPAN8,        IMAGE_REL_LLVM_SSPAN16,
-    IMAGE_REL_AMD64_SSPAN32,      IMAGE_REL_LLVM_SSPAN64,
-    IMAGE_REL_LLVM_SSPAN_ULEB,    IMAGE_REL_LLVM_SSPAN_SLEB,
-    IMAGE_REL_LLVM_USPAN8,        IMAGE_REL_LLVM_USPAN16,
-    IMAGE_REL_LLVM_SSPAN_EPILOGV2};
 
 /// A SiteForms group: counted entries, each the code the linker writes in
 /// place of a site's instructions, as the assembler encodes it: a count of
@@ -1388,6 +1376,10 @@ enum SiteFormPiece : uint64_t {
   SiteFormWordPCRel32 = 2, ///< SLEB128 d: the linker's word of target + d.
   SiteFormAbs32 = 3,       ///< SLEB128 d: the site's absolute value plus d.
   SiteFormTail = 4,        ///< A count: the original's last bytes, copied.
+  /// A relocation type of the machine, a count and the bytes: an instruction
+  /// of a form of several, whose field, its last bytes, the type fixes
+  /// against the linker's word of the target where the instruction is.
+  SiteFormWordInsn = 5,
 };
 
 /// The symbol of the import library member holding a DLL's link records,

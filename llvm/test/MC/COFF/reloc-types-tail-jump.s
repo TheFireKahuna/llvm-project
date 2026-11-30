@@ -33,10 +33,8 @@
 // ASM:      Section ({{[0-9]+}}) .text {
 // ASM-NEXT:   0x1 IMAGE_REL_LLVM_BRANCH_TAIL ext
 // ASM-NEXT:   0x7 IMAGE_REL_LLVM_JUMP32 ext
-// ASM-NEXT:   0xC IMAGE_REL_LLVM_JUMP8 $L1
 // ASM-NEXT:   0xE IMAGE_REL_LLVM_BRANCH32 ext
 // ASM-NEXT:   0x19 IMAGE_REL_LLVM_JUMP32 ext
-// ASM-NEXT:   0x1E IMAGE_REL_LLVM_JUMP8 $L2
 // ASM-NEXT:   0x24 IMAGE_REL_LLVM_BRANCH_TAIL ext
 // ASM-NEXT:   0x2D IMAGE_REL_LLVM_JUMP32 ext
 // ASM-NEXT:   0x36 IMAGE_REL_LLVM_BRANCH_TAIL ext
@@ -70,12 +68,14 @@
 // OVER-NEXT: 90                   nop
 // OVER-NEXT: ff 25 00 00 00 00    jmpq
 
-// The width of a jmp that a jcc jumps over is the linker's too: the two may
-// become one jcc of two bytes, inside which the jcc's own field lies.
+// The jcc that the jmp's field states is the jmp's, as the linker writes the
+// two, and states no span; any other jcc over such a jmp is final across a
+// site, a je (op 5).
 // SPANS:      Field: .text$over
-// SPANS-NEXT: Target: .text$over
-// SPANS-NEXT: 0x1 REL8
-// SPANS-NEXT: 0x4 JUMP32 0
+// SPANS-NEXT: Target: .text$over (0)
+// SPANS-NEXT: 0x9 JUMP32 97
+// SPANS-NEXT: 0x11 JUMP32 97
+// SPANS-NEXT: 0x19 JUMP32 97
 
 // A64:      Section ({{[0-9]+}}) .text {
 // A64-NEXT:   0x0 IMAGE_REL_LLVM_BRANCH_TAIL ext
@@ -178,8 +178,7 @@ reloaded:
   .seh_endproc
 
 // A jmp through a pointer with no prefix follows the same frames.
-// A jmp that stays short has a relocation where the linker moves the code of
-// its section, as it does after a fused read.
+// A jmp in its section across nothing the linker resizes states nothing.
 .ifndef MSVC
   movq __imp_g@FUSED(%rip), %rax
 .endif

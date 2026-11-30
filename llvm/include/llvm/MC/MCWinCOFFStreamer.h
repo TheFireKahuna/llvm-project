@@ -11,7 +11,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PointerIntPair.h"
-#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCDirectives.h"
 #include "llvm/MC/MCInstrInfo.h"
@@ -40,7 +40,6 @@ public:
   void reset() override {
     CurSymbol = nullptr;
     RunWrites.clear();
-    MovingSections.clear();
     FusedSite.Offset = Behind.Offset = nullptr;
     DerivedSites.clear();
     OnlyNextReads = false;
@@ -57,6 +56,9 @@ public:
   void initSections(const MCSubtargetInfo &STI) override;
   void changeSection(MCSection *Section, uint32_t Subsection = 0) override;
   void emitLabel(MCSymbol *Symbol, SMLoc Loc = SMLoc()) override;
+  void emitCVLocDirective(unsigned FunctionId, unsigned FileNo, unsigned Line,
+                          unsigned Column, bool PrologueEnd, bool IsStmt,
+                          StringRef FileName, SMLoc Loc) override;
   bool emitSymbolAttribute(MCSymbol *Symbol, MCSymbolAttr Attribute) override;
   void emitSymbolDesc(MCSymbol *Symbol, unsigned DescValue) override;
   void beginCOFFSymbolDef(MCSymbol const *Symbol) override;
@@ -68,9 +70,6 @@ public:
   void emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
                         ArrayRef<const MCExpr *> Operands) override;
   void emitCOFFSiteFact(uint64_t Fact, uint64_t Value) override;
-  void emitCOFFSwitchTable(const MCSymbol *Branch, const MCSymbol *Table,
-                           const MCSymbol *Base, uint64_t Count, uint64_t Type,
-                           const MCSymbol *Load, uint64_t Flags) override;
   void emitCOFFSymbolIndex(MCSymbol const *Symbol) override;
   void emitCOFFSectionIndex(MCSymbol const *Symbol) override;
   void emitCOFFSecRel32(MCSymbol const *Symbol, uint64_t Offset) override;
@@ -116,6 +115,10 @@ protected:
   using Held = PointerIntPair<const MCSymbol *, 2, HeldAs>;
   DenseMap<unsigned, Held> RunWrites;
   MCSectionSubPair RunSection;
+  /// The registers that the instruction checkFused last saw reads, in its
+  /// operands and implicitly, and writes, which a target's scan of what is
+  /// dead at a site reads as well.
+  SmallVector<MCRegister, 4> Reads, Writes;
   /// The marker of a fused site until its instruction is emitted, which
   /// completes its type. Expr is the pointer it names; Index and
   /// ThreadPointer are what COFF::SiteFactIndex and
@@ -142,6 +145,10 @@ protected:
   unsigned MarkerCount = 0;
   /// Assembly stated COFF::SiteFactOnlyNextReads of the next instruction.
   bool OnlyNextReads = false;
+  /// A label emitted now is that of a line of debug information, which
+  /// nothing jumps to: one a line directive emits, and any that the emission
+  /// of an instruction does.
+  bool LineLabel = false;
 
   /// What a target states of the instruction at a fused marker: the marker's
   /// type, and the bits of its COFF::SiteFactIndex and
@@ -170,9 +177,6 @@ protected:
   /// thread-local base's site.
   unsigned SiteInsts = 0;
   unsigned TlsBaseInsts = 0;
-  /// The sections with a site after which the linker moves the code, as
-  /// COFF::relocationMovesCode says.
-  SmallPtrSet<const MCSection *, 0> MovingSections;
   /// Ends the current fragment as code the linker may resize, so that the
   /// assembler resolves no distance across it; with padding between, the code
   /// begins in \p From.
@@ -181,6 +185,22 @@ protected:
   /// \p From. \p Resizable says that the linker may resize it or the site it
   /// ends.
   void finishInstruction(bool Resizable, MCFragment *From = nullptr);
+  /// Gives the fragment of each marker that .reloc states the bytes the
+  /// linker may take from and add to its site, which is the instruction the
+  /// marker marks and ends the fragment: .reloc places the marker itself
+  /// only once the layout is done.
+  void addMarkerSizes();
+
+  /// A piece of a SiteForms entry: a COFF::SiteFormPiece, its operand (a
+  /// field's displacement, a count, or a relocation type) and its bytes.
+  struct SiteFormPiece {
+    uint64_t Tag;
+    int64_t Operand;
+    StringRef Bytes;
+  };
+  /// The index of the SiteForms entry of \p Pieces, the code the linker
+  /// writes in the place of a site's instructions.
+  unsigned addSiteForm(ArrayRef<SiteFormPiece> Pieces);
 
   void reportMisplacedFusedSite();
   /// Checks the fused relocation types against \p Inst, emitted next, which

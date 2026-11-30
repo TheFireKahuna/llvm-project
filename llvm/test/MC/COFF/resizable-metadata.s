@@ -6,81 +6,46 @@
 // RUN:   FileCheck %s --check-prefix=DWARF
 
 // What describes code that the linker may resize, which the fused read after
-// the function makes its section, follows its layout. Each
-// distance that such an instruction lies in is a span from one label to
-// another, which holds the distance as assembled, and each address names a
-// label.
+// the function makes its section, follows its layout. Each distance that
+// such an instruction lies in is a span, which holds the distance as
+// assembled, and each address of a point of the section names the section's
+// symbol, which the linker maps as one point.
 
 // CHECK:      Relocations [
 // CHECK-NEXT:   Section ({{[0-9]+}}) .text {
 // CHECK-NEXT:     0x2 IMAGE_REL_LLVM_MEM_CALL __imp_g
 // CHECK-NEXT:     0xA IMAGE_REL_LLVM_MEM_CALL __imp_g
 // CHECK-NEXT:     0x11 IMAGE_REL_LLVM_LEA .rdata
-// CHECK-NEXT:     0x18 IMAGE_REL_AMD64_SREL32 [[INTEXT:\$L[0-9a-f]+]]
 // CHECK-NEXT:     0x21 IMAGE_REL_LLVM_MEM_CALL __imp_g
-
-// A jump table in its function's section: the lea of the table keeps its
-// value under SREL32, and an entry is the span from the table to its target.
-// The second entry's distance holds no such instruction, so it is a number.
-// CHECK-NEXT:     0x27 IMAGE_REL_AMD64_SSPAN32 [[T1:\$L[0-9a-f]+]]
-// CHECK-NEXT:     0x27 IMAGE_REL_AMD64_PAIR [[INTEXT]]
 // CHECK-NEXT:     0x32 IMAGE_REL_LLVM_FUSED_READ __imp_g
 // CHECK-NEXT:   }
-
-// The prologue of this function holds a call through a pointer, so its size
-// at 0x1 and the offset of its unwind code at 0x4 are spans too. The table of
-// call sites follows the handler: a site's start, its length and its landing
-// pad, from a label at the function's start or at the site's.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .xdata {
-// CHECK-NEXT:     0x1 IMAGE_REL_LLVM_SSPAN8 [[BODY:\$L[0-9a-f]+]]
-// CHECK-NEXT:     0x1 IMAGE_REL_AMD64_PAIR [[BEGIN:\$L[0-9a-f]+]]
-// CHECK-NEXT:     0x4 IMAGE_REL_LLVM_SSPAN8 [[BODY]]
-// CHECK-NEXT:     0x4 IMAGE_REL_AMD64_PAIR [[BEGIN]]
 // CHECK-NEXT:     0x8 IMAGE_REL_LLVM_ADDR32NB_CALL __gxx_personality_seh0
-// CHECK-NEXT:     0xC IMAGE_REL_LLVM_SSPAN_ULEB [[SITE:\$L[0-9a-f]+]]
-// CHECK-NEXT:     0xC IMAGE_REL_AMD64_PAIR [[BEGIN]]
-// CHECK-NEXT:     0xD IMAGE_REL_LLVM_SSPAN_ULEB [[T1]]
-// CHECK-NEXT:     0xD IMAGE_REL_AMD64_PAIR [[SITE]]
-// CHECK-NEXT:     0xE IMAGE_REL_AMD64_SSPAN32 [[T2:\$L[0-9a-f]+]]
-// CHECK-NEXT:     0xE IMAGE_REL_AMD64_PAIR [[BEGIN]]
 // CHECK-NEXT:   }
 
-// A jump table in another section: each entry names a label at its target.
+// A jump table in another section: each entry is relative to the section's
+// symbol, with the offset its span states.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .rdata {
-// CHECK-NEXT:     0x0 IMAGE_REL_AMD64_REL32 [[T1]]
-// CHECK-NEXT:     0x4 IMAGE_REL_AMD64_REL32 [[T2]]
+// CHECK-NEXT:     0x0 IMAGE_REL_AMD64_REL32 .text
+// CHECK-NEXT:     0x4 IMAGE_REL_AMD64_REL32 .text
 // CHECK-NEXT:   }
 
-// CodeView has no span: the linker remaps it. Its addresses name labels.
+// CodeView has no span: the linker remaps it.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .debug$S {
-// CHECK-NEXT:     0xC IMAGE_REL_AMD64_SECREL [[BEGIN]]
-// CHECK-NEXT:     0x10 IMAGE_REL_AMD64_SECTION [[BEGIN]]
+// CHECK-NEXT:     0xC IMAGE_REL_AMD64_SECREL .text
+// CHECK-NEXT:     0x10 IMAGE_REL_AMD64_SECTION .text
 // CHECK-NEXT:   }
-
-// A frame's length and an advance of its CFA.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .debug_frame {
 // CHECK-NEXT:     0x1C IMAGE_REL_AMD64_SECREL .debug_frame
-// CHECK-NEXT:     0x20 IMAGE_REL_AMD64_ADDR64 [[BEGIN]]
-// CHECK-NEXT:     0x28 IMAGE_REL_LLVM_SSPAN64 [[END:\$L[0-9a-f]+]]
-// CHECK-NEXT:     0x28 IMAGE_REL_AMD64_PAIR [[BEGIN]]
-// CHECK-NEXT:     0x31 IMAGE_REL_LLVM_USPAN8 [[BODY]]
-// CHECK-NEXT:     0x31 IMAGE_REL_AMD64_PAIR [[BEGIN]]
+// CHECK-NEXT:     0x20 IMAGE_REL_AMD64_ADDR64 .text
 // CHECK-NEXT:   }
-
-// The function's entry in .pdata ends at a label.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .pdata {
-// CHECK-NEXT:     0x0 IMAGE_REL_AMD64_ADDR32NB [[BEGIN]]
-// CHECK-NEXT:     0x4 IMAGE_REL_AMD64_ADDR32NB [[END]]
+// CHECK-NEXT:     0x0 IMAGE_REL_AMD64_ADDR32NB .text
+// CHECK-NEXT:     0x4 IMAGE_REL_AMD64_ADDR32NB .text
 // CHECK-NEXT:     0x8 IMAGE_REL_AMD64_ADDR32NB .xdata
 // CHECK-NEXT:   }
-
-// An advance of the line table across such an instruction has a fixed width.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .debug_line {
-// CHECK-NEXT:     0x28 IMAGE_REL_AMD64_ADDR64 [[BEGIN]]
-// CHECK-NEXT:     0x34 IMAGE_REL_LLVM_USPAN16 [[BODY]]
-// CHECK-NEXT:     0x34 IMAGE_REL_AMD64_PAIR [[BEGIN]]
-// CHECK-NEXT:     0x39 IMAGE_REL_LLVM_USPAN16 $L{{[0-9a-f]+}}
-// CHECK-NEXT:     0x39 IMAGE_REL_AMD64_PAIR [[SITE]]
+// CHECK-NEXT:     0x28 IMAGE_REL_AMD64_ADDR64 .text
 // CHECK-NEXT:   }
 // CHECK-NEXT: ]
 
@@ -92,18 +57,64 @@
 // CHECK:          Name: $ehgcr_0_1
 // CHECK-NEXT:     Value: 30
 // CHECK-NEXT:     Section: .text
-// CHECK:          Name: [[BODY]]
-// CHECK-NEXT:     Value: 7
-// CHECK:          Name: [[BEGIN]]
-// CHECK-NEXT:     Value: 0
-// CHECK:          Name: [[END]]
-// CHECK-NEXT:     Value: 47
 
 // CHECK:      Hex dump of section '.xdata':
 // CHECK-NEXT: 0x00000000 19070100 07300000 00000000 08162500
 
+// The handler data measures the function's code with LEB128 fields, so the
+// linker resizes it too.
 // CHECK:          Kind: Sections (0x2)
 // CHECK-NEXT:     ResizableSection: .text
+// CHECK-NEXT:     ResizableSection: .xdata
+// CHECK-NEXT:   }
+// CHECK-NEXT:   Group {
+// CHECK-NEXT:     Kind: Spans (0x5)
+
+// A jump table in its function's section: the lea of a label past a call is
+// a span, and an entry is the span from the table to its target. The second
+// entry's distance holds no such instruction, so it is a number.
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .text (
+// CHECK-NEXT:       Target: .text (0)
+// CHECK-NEXT:       0x18 REL32
+// CHECK-NEXT:       0x27 IMAGE_REL_AMD64_SSPAN32 0x27
+// CHECK-NEXT:     }
+
+// The prologue of this function holds a call through a pointer, so its size
+// at 0x1 and the offset of its unwind code at 0x4 are spans too. The table of
+// call sites follows the handler: a site's start, its length and its landing
+// pad, from the function's start or the site's.
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .xdata (
+// CHECK-NEXT:       Target: .text (
+// CHECK-NEXT:       0x1 IMAGE_REL_LLVM_SSPAN8 0x0
+// CHECK-NEXT:       0x4 IMAGE_REL_LLVM_SSPAN8 0x0
+// CHECK-NEXT:       0xC IMAGE_REL_LLVM_SSPAN_ULEB 0x0
+// CHECK-NEXT:       0xD IMAGE_REL_LLVM_SSPAN_ULEB 0x8
+// CHECK-NEXT:       0xE IMAGE_REL_AMD64_SSPAN32 0x0
+// CHECK-NEXT:     }
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .rdata (
+// CHECK-NEXT:       Target: .text (
+// CHECK-NEXT:       0x0 ADDEND32 4
+// CHECK-NEXT:       0x4 ADDEND32 8
+// CHECK-NEXT:     }
+
+// A frame's length and an advance of its CFA; the line table's advances
+// across such an instruction, which have a fixed width.
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .debug_frame (
+// CHECK-NEXT:       Target: .text (
+// CHECK-NEXT:       0x28 IMAGE_REL_LLVM_SSPAN64 0x0
+// CHECK-NEXT:       0x31 IMAGE_REL_LLVM_USPAN8 0x0
+// CHECK-NEXT:     }
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .debug_line (
+// CHECK-NEXT:       Target: .text (
+// CHECK-NEXT:       0x34 IMAGE_REL_LLVM_USPAN16 0x0
+// CHECK-NEXT:       0x39 IMAGE_REL_LLVM_USPAN16 0x8
+// CHECK-NEXT:     }
+// CHECK-NEXT:   }
 
 // CV:      CodeSize: 0x2F
 // CV:      +0x0 [

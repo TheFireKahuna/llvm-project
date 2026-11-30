@@ -65,8 +65,6 @@ class COFFAsmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFAsmParser::parseDirectiveLinkFact>(".link_fact");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSiteFact>(".site_fact");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSymver>(".symver");
-    addDirectiveHandler<&COFFAsmParser::parseDirectiveSwitchTable>(
-        ".switch_table");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSecIdx>(".secidx");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveLinkOnce>(".linkonce");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveRVA>(".rva");
@@ -150,7 +148,6 @@ class COFFAsmParser : public MCAsmParserExtension {
   bool parseDirectiveLinkFact(StringRef, SMLoc);
   bool parseDirectiveSiteFact(StringRef, SMLoc);
   bool parseDirectiveSymver(StringRef, SMLoc);
-  bool parseDirectiveSwitchTable(StringRef, SMLoc);
   bool parseDirectiveSymIdx(StringRef, SMLoc);
   bool parseCOMDATType(COFF::COMDATType &Type);
   bool parseDirectiveLinkOnce(StringRef, SMLoc);
@@ -627,23 +624,6 @@ bool COFFAsmParser::parseDirectiveSymver(StringRef, SMLoc) {
     return true;
   getStreamer().emitELFSymverDirective(Original, Name,
                                        /*KeepOriginalSym=*/true);
-  return false;
-}
-
-/// ::= .switch_table branch, table, base, count, type, load, flags
-bool COFFAsmParser::parseDirectiveSwitchTable(StringRef, SMLoc) {
-  MCSymbol *Branch, *Table, *Base, *Load;
-  int64_t Count, Type, Flags;
-  if (getParser().parseSymbol(Branch) || getParser().parseComma() ||
-      getParser().parseSymbol(Table) || getParser().parseComma() ||
-      getParser().parseSymbol(Base) || getParser().parseComma() ||
-      getParser().parseAbsoluteExpression(Count) || getParser().parseComma() ||
-      getParser().parseAbsoluteExpression(Type) || getParser().parseComma() ||
-      getParser().parseSymbol(Load) || getParser().parseComma() ||
-      getParser().parseAbsoluteExpression(Flags) || parseEOL())
-    return true;
-  getStreamer().emitCOFFSwitchTable(Branch, Table, Base, Count, Type, Load,
-                                    Flags);
   return false;
 }
 

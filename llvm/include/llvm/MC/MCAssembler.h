@@ -222,6 +222,9 @@ public:
   LLVM_ABI bool registerSection(MCSection &Section);
   LLVM_ABI bool registerSymbol(const MCSymbol &Symbol);
   LLVM_ABI void addRelocDirective(RelocDirective RD);
+  ArrayRef<RelocDirective> getRelocDirectives() const {
+    return relocDirectives;
+  }
 
   LLVM_ABI void reportError(SMLoc L, const Twine &Msg) const;
   // Record pending errors during layout iteration, as they may go away once the

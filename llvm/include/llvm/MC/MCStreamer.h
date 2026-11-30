@@ -601,15 +601,6 @@ public:
   /// relocation that is emitted next.
   virtual void emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {}
 
-  /// States a dispatch through a jump table: the branch, the table of
-  /// \p Count entries of the codeview::JumpTableEntrySize \p Type, the label
-  /// that the entries are relative to, the instruction that loads the entry
-  /// and COFF::SwitchTableFlags.
-  virtual void emitCOFFSwitchTable(const MCSymbol *Branch,
-                                   const MCSymbol *Table, const MCSymbol *Base,
-                                   uint64_t Count, uint64_t Type,
-                                   const MCSymbol *Load, uint64_t Flags) {}
-
   /// Emits the symbol table index of a Symbol into the current section.
   virtual void emitCOFFSymbolIndex(MCSymbol const *Symbol);
 

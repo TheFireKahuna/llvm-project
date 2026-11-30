@@ -2812,17 +2812,6 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
     }
     break;
 
-  case X86::JTLOAD64: {
-    // The load of a jump table's entry, at a label that the object states.
-    emitJumpTableLoadLabel(MI->getOperand(X86::AddrNumOperands + 1).getImm());
-    MCInst Load;
-    MCInstLowering.Lower(MI, Load);
-    Load.setOpcode(X86::MOVSX64rm32);
-    Load.erase(Load.end() - 1);
-    EmitAndCountInstruction(Load);
-    return;
-  }
-
   case X86::CALL64m:
   case X86::CALL64m_NT: {
     if (EnableImportCallOptimization) {

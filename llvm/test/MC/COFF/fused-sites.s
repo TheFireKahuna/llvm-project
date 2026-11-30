@@ -40,12 +40,10 @@
 .endif
 .else
 // X64:      Section ({{[0-9]+}}) .text {
-// X64-NEXT:   0x1 IMAGE_REL_LLVM_JUMP8
 // X64-NEXT:   0x5 IMAGE_REL_LLVM_MEM_LOAD __imp_v
 // X64-NEXT:   0x9 IMAGE_REL_LLVM_FUSED_ADD - (516)
 // X64-NEXT:   0x10 IMAGE_REL_LLVM_MEM_LOAD __imp_v
 // X64-NEXT:   0x14 IMAGE_REL_LLVM_FUSED_ADD - (4120)
-// X64-NEXT:   0x1F IMAGE_REL_AMD64_SREL32
 // X64-NEXT:   0x26 IMAGE_REL_LLVM_FUSED_READ __imp_v
 // X64-NEXT:   0x2A IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
 // X64-NEXT:   0x2D IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
@@ -53,15 +51,22 @@
 // X64-NEXT:   0x3C IMAGE_REL_LLVM_FUSED_ACCESS __imp_v
 // X64-NEXT:   0x41 IMAGE_REL_LLVM_MEM_LOAD __imp_v
 // X64-NEXT:   0x45 IMAGE_REL_LLVM_FUSED_TEST __imp_v
-// X64-NEXT:   0x49 IMAGE_REL_LLVM_JUMP8
 // X64-NEXT: }
 // X64:      ResizableSection: .text (
+// X64:      Kind: Spans (0x5)
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text (
+// X64-NEXT:   Target: .text (0)
+// X64-NEXT:   0x1 JUMP32 92
+// X64-NEXT:   0x1F REL32
+// X64-NEXT:   0x49 JUMP32 51
+// X64-NEXT: }
 // X64:      Flags: 0x8
 
 // A fused add is the lea of a constant to the register the load directly
 // before it wrote. Its index is the lea's length and, from bit 4, twice the
 // constant, or twice its complement plus one where negative. The linker may
-// delete the lea, so a jump or a lea of a label across it has a relocation.
+// delete the lea, so a jump or a lea of a label across it is a span.
   jmp 1f
   movq __imp_v(%rip), %rax
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
@@ -101,12 +106,13 @@
   movl (%rax), %ecx
 
 // Bit 5 of the field of a 64-bit load of a symbol alone says the flags are
-// dead at it: the instruction directly after writes them all and reads none
-// (inc keeps the carry, adc reads it), with nothing that lies or may come to
-// lie between them. The load of a pointer that the linker binds says so, and
-// so does that of any other symbol, in any section; the field of a load of a
-// symbol plus an offset holds the offset, and its type's number says it. A
-// load that the assembler resolves holds its distance.
+// dead at it: an instruction on its path writes them all and reads none
+// before any reads one (inc keeps the carry, adc reads it); padding is none,
+// and bytes that no instruction states end the path. The load of a pointer
+// that the linker binds says so, and so does that of any other symbol, in
+// any section; the field of a load of a symbol plus an offset holds the
+// offset, and its type's number says it. A load that the assembler resolves
+// holds its distance.
 // FLAGS:      48 8b 05 20 00 00 00   movq
 // FLAGS-NEXT:                        testq
 // FLAGS-NEXT: 48 8b 05 27 00 00 00   movq
@@ -115,7 +121,7 @@
 // FLAGS-NEXT:                        incl
 // FLAGS-NEXT: 48 8b 05 00 00 00 00   movq
 // FLAGS-NEXT:                        adcl
-// FLAGS-NEXT: 48 8b 05 00 00 00 00   movq
+// FLAGS-NEXT: 48 8b 05 20 00 00 00   movq
 // FLAGS-NEXT:                        nop
 // FLAGS:      48 8b 05 00 00 00 00   movq
 // FLAGS-NEXT: 90                     nop
@@ -152,7 +158,7 @@ __imp_l:
   .quad 0
 // NEXT:        48 8b 05 20 00 00 00   movq
 // NEXT-NEXT:                          testq
-// PADDED:      48 8b 05 00 00 00 00   movq
+// PADDED:      48 8b 05 20 00 00 00   movq
 // PADDED-NEXT:                        nop
   .section .text$b,"xr"
   .skip 22, 0x90

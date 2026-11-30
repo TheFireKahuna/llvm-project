@@ -270,15 +270,17 @@ define i64 @push(i64 %a) uwtable {
   ret i64 %r
 }
 
-; The jumps of fp, odd, empty, dyn, big, nopush and push.
+; The jumps of fp, odd, empty, dyn, big, nopush and push. One the linker may
+; not delete is a JUMP32 near an end of its section, which it may narrow, and
+; a BRANCH32 elsewhere.
 ; OBJ1:      Section ({{[0-9]+}}) .text {
 ; OBJ1:        IMAGE_REL_LLVM_BRANCH_TAIL tgt
-; OBJ1:        IMAGE_REL_LLVM_JUMP32 tgt
+; OBJ1:        IMAGE_REL_LLVM_{{JUMP|BRANCH}}32 tgt
 ; OBJ1:        IMAGE_REL_LLVM_BRANCH_TAIL tgt
-; OBJ1:        IMAGE_REL_LLVM_JUMP32 tgt
-; OBJ1:        IMAGE_REL_LLVM_JUMP32 tgt
+; OBJ1:        IMAGE_REL_LLVM_{{JUMP|BRANCH}}32 tgt
+; OBJ1:        IMAGE_REL_LLVM_{{JUMP|BRANCH}}32 tgt
 ; OBJ1:        IMAGE_REL_LLVM_BRANCH_TAIL tgt
-; OBJ1:        IMAGE_REL_LLVM_JUMP32 tgt
+; OBJ1:        IMAGE_REL_LLVM_{{JUMP|BRANCH}}32 tgt
 ; OBJ1-NEXT: }
 
 ; OBJ2:      Section ({{[0-9]+}}) .text {

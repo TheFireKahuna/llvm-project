@@ -319,9 +319,6 @@ public:
   void emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
                         ArrayRef<const MCExpr *> Operands) override;
   void emitCOFFSiteFact(uint64_t Fact, uint64_t Value) override;
-  void emitCOFFSwitchTable(const MCSymbol *Branch, const MCSymbol *Table,
-                           const MCSymbol *Base, uint64_t Count, uint64_t Type,
-                           const MCSymbol *Load, uint64_t Flags) override;
   void emitCOFFSymbolIndex(MCSymbol const *Symbol) override;
   void emitCOFFSectionIndex(MCSymbol const *Symbol) override;
   void emitCOFFSecRel32(MCSymbol const *Symbol, uint64_t Offset) override;
@@ -1023,22 +1020,6 @@ void MCAsmStreamer::emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
 
 void MCAsmStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
   OS << "\t.site_fact\t" << Fact << ", " << Value;
-  EmitEOL();
-}
-
-void MCAsmStreamer::emitCOFFSwitchTable(const MCSymbol *Branch,
-                                        const MCSymbol *Table,
-                                        const MCSymbol *Base, uint64_t Count,
-                                        uint64_t Type, const MCSymbol *Load,
-                                        uint64_t Flags) {
-  OS << "\t.switch_table\t";
-  for (const MCSymbol *Symbol : {Branch, Table, Base}) {
-    Symbol->print(OS, MAI);
-    OS << ", ";
-  }
-  OS << Count << ", " << Type << ", ";
-  Load->print(OS, MAI);
-  OS << ", " << Flags;
   EmitEOL();
 }
 

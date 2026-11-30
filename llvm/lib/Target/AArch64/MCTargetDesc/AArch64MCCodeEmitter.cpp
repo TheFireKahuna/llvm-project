@@ -790,12 +790,16 @@ void AArch64MCCodeEmitter::encodeInstruction(const MCInst &MI,
 
   // On Windows Itanium and NT-POSIX the linker may delete a fused read, where
   // it binds it with its adrp to one instruction or to none, and a b that no
-  // unwind frame covers. Each has one fixup. The streamer states the adrp
-  // pairs that the linker may fold.
+  // unwind frame covers, and may make a branch of a short reach the opposite
+  // branch over a b. Each has one fixup. The streamer states the adrp pairs
+  // that the linker may fold.
   if (!Fixups.empty() &&
       STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
     auto *SE = dyn_cast<MCSpecifierExpr>(Fixups.back().getValue());
-    if (Fixups.back().getKind() == AArch64::fixup_aarch64_pcrel_tail26 ||
+    MCFixupKind Kind = Fixups.back().getKind();
+    if (Kind == AArch64::fixup_aarch64_pcrel_tail26 ||
+        Kind == AArch64::fixup_aarch64_pcrel_branch19 ||
+        Kind == AArch64::fixup_aarch64_pcrel_branch14 ||
         (SE && SE->getSpecifier() == AArch64::S_FUSED_LO12))
       Fixups.back().setLinkerRelaxable();
   }

@@ -93,6 +93,10 @@ private:
   bool HasInstructions : 1;
   /// FT_Relaxable, x86-specific
   bool AllowAutoPadding : 1;
+  /// Of a fragment the linker may resize, the most bytes it may take from the
+  /// fragment's end and add there in any link.
+  uint8_t LinkerGoes : 5;
+  uint8_t LinkerGrows = 0;
 
   // Track content and fixups for the fixed-size part as fragments are
   // appended to the section. The content is stored as trailing data of the
@@ -210,6 +214,13 @@ public:
 
   bool isLinkerRelaxable() const { return LinkerRelaxable; }
   void setLinkerRelaxable(bool V = true) { LinkerRelaxable = V; }
+  unsigned getLinkerGoes() const { return LinkerGoes; }
+  unsigned getLinkerGrows() const { return LinkerGrows; }
+  void setLinkerSizes(unsigned Goes, unsigned Grows) {
+    assert(Goes < 32 && Grows < 256 && "a site's sizes are small");
+    LinkerGoes = Goes;
+    LinkerGrows = Grows;
+  }
 
   bool getAllowAutoPadding() const { return AllowAutoPadding; }
   void setAllowAutoPadding(bool V) { AllowAutoPadding = V; }

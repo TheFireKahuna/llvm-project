@@ -6,8 +6,8 @@
 // RUN: llvm-readobj -r --symbols --coff-link-records %t.n.o | \
 // RUN:   FileCheck %s --implicit-check-not=Label
 
-// On Windows Itanium and NT-POSIX, in a section where the linker only rewrites
-// a load and call into a direct call or deletes a final jmp, the assembler
+// On Windows Itanium and NT-POSIX, in a section where the linker may rewrite
+// a load and call into a direct call or delete a tail jmp, the assembler
 // resolves every distance and states each value spanning such a site in the
 // Spans link records, with no relocation or label.
 
@@ -21,7 +21,7 @@
 // CHECK-NEXT:   }
 // CHECK-NEXT:   Section ({{[0-9]+}}) .text$w {
 // CHECK-NEXT:     0x3 IMAGE_REL_LLVM_MEM_LOAD_CALL __imp_g
-// CHECK-NEXT:     0x72 IMAGE_REL_LLVM_ALIGN - (485)
+// CHECK-NEXT:     0x6F IMAGE_REL_LLVM_ALIGN - (485)
 // CHECK-NEXT:     0xFC IMAGE_REL_LLVM_ALIGN - (482)
 // CHECK-NEXT:     0x10B IMAGE_REL_LLVM_MEM_LOAD_CALL __imp_g
 // CHECK-NEXT:   }
@@ -45,38 +45,28 @@
 // CHECK-NEXT:   }
 // CHECK-NEXT: ]
 
-// A section that states spans has a list of its own fields, empty where no
-// field spans a site. je and jrcxz to the first load, the jmp before it and
-// the first entry of the table span none; nor does the last difference in
-// .rdata, of two labels before it.
+// A section has a list of its own fields where one spans a site; the list
+// names its target as 0. je and jrcxz to the first load, the jmp before it
+// and the first entry of the table span none; nor does .text$t's je, whose
+// target is the start of the tail jump the linker may delete, nor the last
+// difference in .rdata, of two labels before the first site. The jne after
+// the first call is final and states its op; a tail jump has none. .text$c's
+// tail jump to another section is a site of its own.
 // CHECK:          Kind: Sections (0x2)
 // CHECK-NEXT:     ResizableSection: .text (
 // CHECK-NEXT:     ResizableSection: .text$w (
 // CHECK-NEXT:     ResizableSection: .text$t (
+// CHECK-NEXT:     ResizableSection: .text$c (
 // CHECK-NEXT:   }
 // CHECK-NEXT:   Group {
 // CHECK-NEXT:     Kind: Spans (0x5)
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text (
-// CHECK-NEXT:       Target: .text (
+// CHECK-NEXT:       Target: .text (0)
 // CHECK-NEXT:       0xB REL32
 // CHECK-NEXT:       0x11 REL32_1
-// CHECK-NEXT:       0x22 REL8
+// CHECK-NEXT:       0x22 JUMP32 98
 // CHECK-NEXT:       0x40 IMAGE_REL_AMD64_SSPAN32 0x3C
-// CHECK-NEXT:       0x53 JUMP32 0
-// CHECK-NEXT:     }
-// CHECK-NEXT:     Spans {
-// CHECK-NEXT:       Field: .text$w (
-// CHECK-NEXT:       Target: .text$w (
-// CHECK-NEXT:       0xA JUMP32 0
-// CHECK-NEXT:       0x81 REL8
-// CHECK-NEXT:       0xFE JUMP32 5
-// CHECK-NEXT:       0x104 REL32
-// CHECK-NEXT:     }
-// CHECK-NEXT:     Spans {
-// CHECK-NEXT:       Field: .text$t (
-// CHECK-NEXT:       Target: .text$t (
-// CHECK-NEXT:       0x4 JUMP32 0
 // CHECK-NEXT:     }
 // Each epilogue of unwind data of version 2 is a distance from the function's
 // end.
@@ -85,6 +75,14 @@
 // CHECK-NEXT:       Target: .text (
 // CHECK-NEXT:       0x6 IMAGE_REL_LLVM_SSPAN_EPILOGV2 0x3B
 // CHECK-NEXT:       0x8 IMAGE_REL_LLVM_SSPAN_EPILOGV2 0x52
+// CHECK-NEXT:     }
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .text$w (
+// CHECK-NEXT:       Target: .text$w (0)
+// CHECK-NEXT:       0xA JUMP32 46
+// CHECK-NEXT:       0x81 JUMP32 92
+// CHECK-NEXT:       0xFE JUMP32 5
+// CHECK-NEXT:       0x104 REL32
 // CHECK-NEXT:     }
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$c (
@@ -112,13 +110,14 @@
 // CHECK-NEXT:   }
 
 // The linker redoes the padding of an ALIGN where it has deleted bytes, so a
-// jump across one is short only where it would reach across the most padding:
-// the first is 117 bytes from its target with 17 of 31 bytes of padding, the
-// second 122 with none of 3. The first reaches with less padding, so it is the
-// linker's, as is the je, 131 bytes from its target with a load and its call
-// between, of which the linker may take five. The jne has 145, and is long in
-// every link.
-// DIS:       9: e9 72 00 00 00      jmp 0x80
+// jump across one is final only where it would reach across the most
+// padding: the first, short as compiled, is 117 bytes from its target with 17
+// of 31 bytes of padding, the second 122 with none of 3. The first does not,
+// so it is the linker's (op 0, short), and the second is final (op 0, final).
+// The je is 131 bytes from its target with a load and its call between, of
+// which the linker may take four: the linker's, long. The jne has 145, and is
+// long in every link.
+// DIS:       9: eb 75               jmp 0x80
 // DIS:      80: eb 7a               jmp 0xfc
 // DIS:      fc: 0f 84 83 00 00 00   je 0x185
 // DIS:     102: 0f 85 91 00 00 00   jne 0x199

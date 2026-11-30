@@ -14,8 +14,8 @@
 // RUN: llvm-objdump -d -j .text %t.m.o | FileCheck %s --check-prefix=MSVC-DIS
 
 // Padding that keeps a branch from crossing or ending on a boundary is the
-// linker's to redo in a section whose code it moves, which a fused read makes
-// each section here. An ALIGN relocation at the padding,
+// linker's to redo in a section it may resize, which a fused read makes each
+// section here. An ALIGN relocation at the padding,
 // also where there is none, adds bit 21 and, from bit 22, the length of the
 // branch, with the instruction fused to it, to the boundary and the longest
 // no-operation: 23069157 is 32 bytes, 15 and 5 bytes, and 10486245 is 2 bytes.
@@ -25,13 +25,10 @@
 // CHECK:      Relocations [
 // CHECK-NEXT:   Section ({{[0-9]+}}) .text {
 // CHECK-NEXT:     0x1B IMAGE_REL_LLVM_ALIGN - (23069157)
-// CHECK-NEXT:     0x24 IMAGE_REL_LLVM_JUMP8 [[T:\$L[0-9a-f]+]]
 // CHECK-NEXT:     0x3D IMAGE_REL_LLVM_ALIGN - (10486245)
-// CHECK-NEXT:     0x3E IMAGE_REL_LLVM_JUMP8 [[T]]
 // CHECK-NEXT:     0x57 IMAGE_REL_LLVM_ALIGN - (23069157)
 // CHECK-NEXT:     0x58 IMAGE_REL_LLVM_BRANCH_TAIL ext
 // CHECK-NEXT:     0x5C IMAGE_REL_LLVM_ALIGN - (10486245)
-// CHECK-NEXT:     0x5D IMAGE_REL_LLVM_JUMP8 [[T]]
 // CHECK-NEXT:     0x60 IMAGE_REL_LLVM_MEM_CALL __imp_g
 // CHECK-NEXT:     0x68 IMAGE_REL_LLVM_FUSED_READ __imp_g
 // CHECK-NEXT:   }
@@ -50,10 +47,22 @@
 // CHECK-NEXT:     ResizableSection: .text ({{[0-9]+}})
 // CHECK-NEXT:   }
 
+// Each jump to .Lt reaches with every padding between at its most, 31 bytes
+// a boundary, and so is final, its op stated: je, jmp and jne.
+// CHECK-NEXT:   Group {
+// CHECK-NEXT:     Kind: Spans (0x5)
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .text (
+// CHECK-NEXT:       Target: .text (0)
+// CHECK-NEXT:       0x24 JUMP32 97
+// CHECK-NEXT:       0x3E JUMP32 92
+// CHECK-NEXT:       0x5D JUMP32 98
+// CHECK-NEXT:     }
+
 // DIS:      18: 48 89 c1       movq %rax, %rcx
 // DIS-NEXT: 1b: 0f 1f 44 00 00 nopl (%rax,%rax)
 // DIS-NEXT: 20: 48 39 c1       cmpq %rax, %rcx
-// DIS-NEXT: 23: 74 00          je
+// DIS-NEXT: 23: 74 37          je
 
 // Another triple's object has no such relocation, and prefixes for padding.
 // MSVC-NOT: IMAGE_REL_LLVM

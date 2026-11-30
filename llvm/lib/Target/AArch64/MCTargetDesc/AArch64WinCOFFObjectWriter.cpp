@@ -100,6 +100,11 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
   }
 
   switch (FixupKind) {
+  // A literal load, whose literal the linker reads.
+  case AArch64::fixup_aarch64_ldr_pcrel_imm19:
+    if (Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      return COFF::IMAGE_REL_LLVM_LDR_LITERAL;
+    [[fallthrough]];
   case AArch64::fixup_aarch64_movw:
   case AArch64::fixup_aarch64_logical_imm:
     // Windows Itanium and NT-POSIX objects have relocations that write an

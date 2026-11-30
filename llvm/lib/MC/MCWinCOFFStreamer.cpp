@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/MC/MCWinCOFFStreamer.h"
+#include "llvm/ADT/SaveAndRestore.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
@@ -34,6 +35,7 @@
 #include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SMLoc.h"
 #include "llvm/Support/raw_ostream.h"
@@ -165,6 +167,16 @@ void MCWinCOFFStreamer::changeSection(MCSection *Section, uint32_t Subsection) {
 void MCWinCOFFStreamer::emitLabel(MCSymbol *S, SMLoc Loc) {
   auto *Symbol = static_cast<MCSymbolCOFF *>(S);
   MCObjectStreamer::emitLabel(Symbol, Loc);
+}
+
+void MCWinCOFFStreamer::emitCVLocDirective(unsigned FunctionId,
+                                           unsigned FileNo, unsigned Line,
+                                           unsigned Column, bool PrologueEnd,
+                                           bool IsStmt, StringRef FileName,
+                                           SMLoc Loc) {
+  SaveAndRestore Line(LineLabel, true);
+  MCObjectStreamer::emitCVLocDirective(FunctionId, FileNo, Line, Column,
+                                       PrologueEnd, IsStmt, FileName, Loc);
 }
 
 bool MCWinCOFFStreamer::emitSymbolAttribute(MCSymbol *S,
@@ -377,13 +389,6 @@ void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
                              "site fact is of a marker that is at no label");
 }
 
-void MCWinCOFFStreamer::emitCOFFSwitchTable(
-    const MCSymbol *Branch, const MCSymbol *Table, const MCSymbol *Base,
-    uint64_t Count, uint64_t Type, const MCSymbol *Load, uint64_t Flags) {
-  getWriter().SwitchTables.push_back(
-      {{Branch, Table, Base, Load}, Count, Type, Flags});
-}
-
 void MCWinCOFFStreamer::emitCOFFSymbolIndex(MCSymbol const *Symbol) {
   MCSection *Sec = getCurrentSectionOnly();
   Sec->ensureMinAlignment(Align(4));
@@ -551,6 +556,25 @@ static bool isLabelAt(const MCExpr &Offset, const MCFragment *F, uint64_t Size,
          Site.getAddSym()->getOffset() + Site.getConstant() == Size;
 }
 
+unsigned MCWinCOFFStreamer::addSiteForm(ArrayRef<SiteFormPiece> Pieces) {
+  SmallString<32> Entry;
+  raw_svector_ostream OS(Entry);
+  encodeULEB128(Pieces.size(), OS);
+  for (const SiteFormPiece &Piece : Pieces) {
+    encodeULEB128(Piece.Tag, OS);
+    if (Piece.Tag == COFF::SiteFormTail || Piece.Tag == COFF::SiteFormWordInsn)
+      encodeULEB128(Piece.Operand, OS);
+    else if (Piece.Tag != COFF::SiteFormBytes)
+      encodeSLEB128(Piece.Operand, OS);
+    if (Piece.Tag == COFF::SiteFormBytes ||
+        Piece.Tag == COFF::SiteFormWordInsn) {
+      encodeULEB128(Piece.Bytes.size(), OS);
+      OS << Piece.Bytes;
+    }
+  }
+  return getWriter().addSiteForm(Entry);
+}
+
 void MCWinCOFFStreamer::reportMisplacedFusedSite() {
   getContext().reportError(
       FusedSite.Loc,
@@ -582,6 +606,28 @@ void MCWinCOFFStreamer::finishInstruction(bool Resizable, MCFragment *From) {
     endResizableCode(From);
 }
 
+void MCWinCOFFStreamer::addMarkerSizes() {
+  uint16_t Machine = getMachine(getContext());
+  for (const auto &Reloc : getAssembler().getRelocDirectives()) {
+    MCValue At, Value;
+    if (!MCII || !mc::isRelocRelocation(Reloc.Kind) ||
+        !Reloc.Offset.evaluateAsRelocatable(At, nullptr) || !At.getAddSym() ||
+        At.getConstant() || !At.getAddSym()->getFragment() ||
+        !Reloc.Expr->evaluateAsRelocatable(Value, nullptr))
+      continue;
+    MCFragment &F = *At.getAddSym()->getFragment();
+    uint16_t Type = getCOFFRelocType(Reloc.Kind);
+    if (COFF::getRelocFamilyIndex(Type) >= 0)
+      Type += Value.getConstant();
+    COFF::SiteExtent Site =
+        COFF::getSiteExtent(Machine, Type, Value.getConstant());
+    F.setLinkerSizes(F.getLinkerGoes() + Site.Before + Site.After -
+                         Site.Shortest,
+                     F.getLinkerGrows() + Site.Longest - Site.Before -
+                         Site.After);
+  }
+}
+
 void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
                                            const MCExpr *Expr, SMLoc Loc) {
   std::optional<MCFixupKind> Kind =
@@ -595,8 +641,6 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
   // and unwind frame complete.
   if (Use == COFF::FusedUse::None)
     MCObjectStreamer::emitRelocDirective(Offset, Name, Expr, Loc);
-  if (COFF::relocationMovesCode(Type))
-    MovingSections.insert(getCurrentSectionOnly());
   // A thread-local base is at its site, whose instructions the linker may
   // resize.
   if (MCII && Type == COFF::IMAGE_REL_LLVM_TLS_BASE) {
@@ -673,6 +717,14 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     RunWrites.clear();
   RunSection = getCurrentSection();
   const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
+  Reads.clear();
+  Writes.clear();
+  for (unsigned I = 0, E = Inst.getNumOperands(); I != E; ++I)
+    if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
+      (I < Desc.getNumDefs() ? Writes : Reads)
+          .push_back(Inst.getOperand(I).getReg());
+  Reads.append(Desc.implicit_uses().begin(), Desc.implicit_uses().end());
+  Writes.append(Desc.implicit_defs().begin(), Desc.implicit_defs().end());
   // Where a marker is, which must be a label at the instruction.
   MCValue At;
   // A reader of a value a record chain derived reads it in its first register
@@ -865,11 +917,9 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
   // Every reader of a value a record chain derived says so: one marker for
   // each value, but the base that an index of an offset reads. A write of a
   // register's low half writes all of it.
-  for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E; ++I) {
-    if (!Inst.getOperand(I).isReg() || !Inst.getOperand(I).getReg() ||
-        is_contained(Marked, Inst.getOperand(I).getReg()))
+  for (MCRegister Reg : Reads) {
+    if (is_contained(Marked, Reg))
       continue;
-    MCRegister Reg = Inst.getOperand(I).getReg();
     for (MCRegUnit Unit : MRI.regunits(Reg)) {
       auto Write = RunWrites.find(static_cast<unsigned>(Unit));
       if (Write == RunWrites.end() || MRI.isArtificialRegUnit(Unit) ||
@@ -906,36 +956,34 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
       First = false;
     }
   }
-  // A write of a constant register, a compare's on ARM64, holds nothing.
-  auto Write = [&](MCRegister Reg, Held Holds) {
-    if (!MRI.isConstant(Reg))
-      for (MCRegUnit Unit : MRI.regunits(Reg))
-        RunWrites[static_cast<unsigned>(Unit)] = Holds;
-  };
+  // A write of a constant register, a compare's on ARM64, holds nothing, nor
+  // does an implicit one.
   if (Desc.isCall() || Desc.isBarrier() || Desc.isTrap())
     RunWrites.clear();
-  else {
-    for (unsigned I = 0, E = Desc.getNumDefs(); I != E; ++I)
-      if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
-        Write(Inst.getOperand(I).getReg(), Holds);
-    for (MCPhysReg Reg : Desc.implicit_defs())
-      Write(Reg, {});
-  }
+  else
+    for (MCRegister Reg : Writes)
+      if (!MRI.isConstant(Reg))
+        for (MCRegUnit Unit : MRI.regunits(Reg))
+          RunWrites[static_cast<unsigned>(Unit)] =
+              Desc.hasImplicitDefOfPhysReg(Reg) ? Held() : Holds;
   return Marker;
 }
 
 // COFF has no symbol versions: the versioned name is an external alias of
-// the symbol, which a linker may export under it. "@@@" is the default
-// version of a symbol the object defines, "@@".
+// the symbol, which a linker may export under it, and which an object for
+// Windows Itanium or NT-POSIX states. "@@@" is the default version of a
+// symbol the object defines, "@@".
 void MCWinCOFFStreamer::emitELFSymverDirective(const MCSymbol *OriginalSym,
                                                StringRef Name, bool) {
   size_t Default = Name.find("@@@");
-  MCSymbol *Alias = getContext().getOrCreateSymbol(
+  auto *Alias = static_cast<MCSymbolCOFF *>(getContext().getOrCreateSymbol(
       Default == StringRef::npos
           ? Twine(Name)
-          : Name.take_front(Default) + Name.substr(Default + 1));
+          : Name.take_front(Default) + Name.substr(Default + 1)));
   emitAssignment(Alias, MCSymbolRefExpr::create(OriginalSym, getContext()));
   emitSymbolAttribute(Alias, MCSA_Global);
+  if (getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+    Alias->setVisibility(COFF::SymbolNamedExport, COFF::SymbolNamedExport);
   Symvers.push_back(OriginalSym);
 }
 

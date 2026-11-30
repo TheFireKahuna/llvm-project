@@ -32,8 +32,8 @@ constexpr bool isRel32Insn(uint16_t Type) {
 }
 
 /// Bits of M beside the register of an AMD64 register family: a REX2 prefix;
-/// the next instruction overwrites every flag and reads none (where the field
-/// does not state it); a 16-bit LEA_NARROW; a GOTTPOFF32 that is an add.
+/// the flags are dead at the instruction (where the field does not state
+/// it); a 16-bit LEA_NARROW; a GOTTPOFF32 that is an add.
 enum : uint16_t {
   SiteRex2 = 32,
   SiteFlagsDead = 64,
@@ -77,8 +77,16 @@ constexpr bool isSiteRex2(uint16_t Type) {
   const detail::RegFamily *F = detail::getRegFamily(Type);
   return F && F->Rex2 && ((Type - F->Family) & SiteRex2);
 }
+/// M of an ADDR64_MOFFS, a mov of al, ax, eax or rax from or to a 64-bit
+/// absolute address: bit 0 a store, bits 1-2 the width's log2, and
+/// MoffsFlagsDead. Its SiteFactForm is the mov through a register that the
+/// linker's word of the address is loaded into.
+enum : uint16_t { MoffsStore = 1, MoffsFlagsDead = 8 };
+
 /// Code that changes the flags may run before the instruction, in any section.
 constexpr bool isSiteFlagsDead(uint16_t Type) {
+  if (getRelocFamily(Type) == IMAGE_REL_LLVM_ADDR64_MOFFS)
+    return (Type - IMAGE_REL_LLVM_ADDR64_MOFFS) & MoffsFlagsDead;
   const detail::RegFamily *F = detail::getRegFamily(Type);
   return F && F->FlagsDead && ((Type - F->Family) & SiteFlagsDead);
 }
@@ -94,8 +102,107 @@ struct BranchOp {
   bool IsCall, IsJcc;
   uint8_t Cond;
 };
+/// The operand of a SpanJump32 span is an op plus the machine's count of ops
+/// times a width: 0, the linker's and long in the object; 1, the linker's
+/// and short in it; 2, final, short. An instruction with a one-byte distance
+/// only is never long, and counts 0 the linker's and 1 final. AMD64's ops are
+/// BRANCH32's jmp and jcc, then from SpanOpJccOverJmp a jcc rel8 over the
+/// jmp, by its condition, which the two are one jump of; from SpanOpLoop
+/// loopne, loope, loop, jrcxz, jecxz and the three loops that count in ecx;
+/// and from SpanOpLoopDead loop, jrcxz, jecxz and the loop that counts in
+/// ecx where the flags that dec or test writes are dead at the target and
+/// after the instruction. ARM64's are b.cond by its condition, cbz, cbnz, tbz
+/// and tbnz, each short in the object, and from SpanOpPair the same of the
+/// compiler's pair, long in it: a branch of the opposite condition over a b,
+/// which the two are one branch of. M of a SPAN_JUMP, the linker's own entry
+/// for a jump its section's spans state, which no object holds, is that
+/// operand.
+enum : unsigned {
+  SpanOpJccOverJmp = 17,
+  SpanOpLoop = 34,
+  SpanOpLoopDead = 42,
+  SpanOpsAMD64 = 46,
+  SpanOpTest = 18,
+  SpanOpPair = 20,
+  SpanOpsARM64 = 42,
+};
+struct SpanJump {
+  uint8_t Op;
+  bool Stated, Short;
+};
+constexpr SpanJump getSpanJump(uint16_t Machine, unsigned Operand) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  unsigned Ops = AMD64 ? SpanOpsAMD64 : SpanOpsARM64;
+  unsigned Op = Operand % Ops, Width = Operand / Ops;
+  bool Narrow = AMD64 && Op >= SpanOpLoop;
+  return {uint8_t(Op), Narrow ? !Width : Width < 2, Narrow || Width != 0};
+}
+/// An AMD64 loop, jrcxz or jecxz that counts in ecx, behind its prefix.
+constexpr bool isSpanOpCount32(unsigned Op) {
+  return (Op >= SpanOpLoop + 4 && Op < SpanOpLoopDead) ||
+         Op >= SpanOpLoopDead + 2;
+}
+/// The type of the field of a span of \p Kind, SpanData or more, on
+/// \p Machine: the last three count bytes on AMD64 and instructions on ARM64.
+constexpr uint16_t getSpanType(uint16_t Machine, unsigned Kind) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  constexpr uint16_t Types[] = {
+      IMAGE_REL_LLVM_SSPAN8,     IMAGE_REL_LLVM_SSPAN16,
+      IMAGE_REL_LLVM_SSPAN32,    IMAGE_REL_LLVM_SSPAN64,
+      IMAGE_REL_LLVM_SSPAN_ULEB, IMAGE_REL_LLVM_SSPAN_SLEB,
+      IMAGE_REL_LLVM_USPAN8_W,   IMAGE_REL_LLVM_USPAN16_W,
+      IMAGE_REL_LLVM_SSPAN_WORDS18};
+  constexpr uint16_t Bytes[] = {IMAGE_REL_LLVM_USPAN8, IMAGE_REL_LLVM_USPAN16,
+                                IMAGE_REL_LLVM_SSPAN_EPILOGV2};
+  return AMD64 && Kind == SpanData + 2   ? IMAGE_REL_AMD64_SSPAN32
+         : AMD64 && Kind >= SpanData + 6 ? Bytes[Kind - SpanData - 6]
+                                         : Types[Kind - SpanData];
+}
+/// The kind of the span that states a field of \p Type, or 0 where none
+/// does.
+constexpr unsigned getSpanKind(uint16_t Machine, uint16_t Type) {
+  for (unsigned Kind = SpanData; Kind != SpanAddend32; ++Kind)
+    if (getSpanType(Machine, Kind) == Type)
+      return Kind;
+  return 0;
+}
+/// The field of a span of \p Kind and \p Operand on \p Machine. ARM64's
+/// kinds below SpanData are a bl, a b, an adr at 3 and a literal load at 5,
+/// each counting from its instruction. A compiler's pair holds its distance
+/// in its b, where its span is.
+inline RelocField getSpanField(uint16_t Machine, unsigned Kind,
+                               unsigned Operand) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  if (Kind == SpanAddend32)
+    return RelocField::S32;
+  if (Kind >= SpanData)
+    return getRelocRow(Machine, getSpanType(Machine, Kind))->Field;
+  SpanJump J = getSpanJump(Machine, Operand);
+  if (AMD64)
+    return Kind == SpanRel8 || (Kind == SpanJump32 && J.Short)
+               ? RelocField::S8
+               : RelocField::S32;
+  if (Kind == SpanJump32)
+    return J.Op >= SpanOpPair   ? RelocField::Br26
+           : J.Op < SpanOpTest ? RelocField::Br19
+                               : RelocField::Br14;
+  return Kind == 3 ? RelocField::Adr21
+         : Kind == 5 ? RelocField::Br19
+                     : RelocField::Br26;
+}
+/// One of the linker's own entries for a field that a span states, which
+/// names no symbol: a jump, or SPAN_LEB and SPAN_LEB + 1, a ULEB128 and an
+/// SLEB128 of a table.
+constexpr bool isSpanSite(uint16_t Type) {
+  uint16_t Family = getRelocFamily(Type);
+  return Family == IMAGE_REL_LLVM_SPAN_JUMP ||
+         Family == IMAGE_REL_LLVM_SPAN_LEB;
+}
+
 constexpr BranchOp getBranchOp(uint16_t Type) {
   unsigned Op = Type - getRelocFamily(Type);
+  if (getRelocFamily(Type) == IMAGE_REL_LLVM_SPAN_JUMP)
+    Op %= SpanOpsAMD64;
   bool IsJcc = Op >= BranchOpJcc && Op < BranchOpJcc + 16;
   return {Op == BranchOpCall, IsJcc, uint8_t(IsJcc ? Op - BranchOpJcc : 0)};
 }
@@ -104,7 +211,9 @@ constexpr BranchOp getBranchOp(uint16_t Type) {
 /// displacement: bits 7-10 the bytes before the field, standalone prefixes
 /// included; 5-6 the immediate's bytes after it (3 for 4); 4 the stack
 /// pointer is used; 0-3 the read: 0 none, N < 8 of 1 << (N - 1) bytes, 8 of
-/// 10, 15 of a width not fixed or, for ADDR32_INSN, at a moved address.
+/// 10, 15 of a width not fixed or, for ADDR32_INSN, at a moved address. An
+/// ADDR32_INSN's SiteFactForm loads the linker's word of the address into a
+/// register free there, which the instruction then adds to its operand.
 struct Rel32Insn {
   uint8_t Before, After;
   bool Reads;
@@ -148,12 +257,13 @@ constexpr Addr32Imm getAddr32Imm(uint16_t Type) {
   return {uint8_t(M >> 1 & 15), bool(M & 1)};
 }
 
-/// M of an ADDR32_REG, whose instruction takes the low 32 bits of its address
-/// into or against a register and ends with its field: bits 0-4 the
-/// register, SiteRex2, SiteFlagsDead (it or the next instruction overwrites
-/// every flag and reads none), SiteRegFree (it writes the whole register and
-/// reads none of it), bits 8-11 the bytes before the field. Its SiteFactForm
-/// is the same operation reading the address from the linker's word.
+/// M of an ADDR32_REG, whose instruction takes the low 32 bits of its address,
+/// or in an image limited to the low 2 GB the whole of it, into or against a
+/// register and ends with its field: bits 0-4 the register, SiteRex2,
+/// SiteFlagsDead, SiteRegFree (it writes the whole register and reads none
+/// of it), bits 8-11 the bytes before the field. Its SiteFactForm is the same
+/// operation reading the address from the linker's word, as an ADDR32_PUSH's
+/// is the push of that word.
 enum : uint16_t { SiteRegFree = 128 };
 struct Addr32Reg {
   uint8_t Reg;
@@ -193,7 +303,9 @@ constexpr bool isAbsoluteSite(uint16_t Type) {
   return Family == IMAGE_REL_LLVM_ADDR32_INSN ||
          Family == IMAGE_REL_LLVM_ADDR32_IMM ||
          Family == IMAGE_REL_LLVM_ADDR32_REG ||
-         Family == IMAGE_REL_LLVM_ADDR64_REG;
+         Family == IMAGE_REL_LLVM_ADDR32_PUSH ||
+         Family == IMAGE_REL_LLVM_ADDR64_REG ||
+         Family == IMAGE_REL_LLVM_ADDR64_MOFFS;
 }
 
 /// The bytes from the field's end to where a PC-relative value counts from.
@@ -214,6 +326,28 @@ constexpr uint16_t getFoldType(uint16_t Type) {
     if (Parts[I] == Type)
       return IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD + I;
   return Type;
+}
+
+/// M of an ARM64 PAGEBASE_REL21_FOLD: the instruction directly after its
+/// adrp, which alone reads the adrp's register and writes it. An add of the
+/// same address's low 12 bits makes the two one adr, and a load there of a
+/// word, a doubleword or a sign-extended word one literal load, numbered as
+/// Arm64AccessKind numbers the loads.
+enum class FoldKind : uint8_t { Add, LoadW, LoadX, LoadSW };
+constexpr FoldKind getFoldKind(uint16_t Type) {
+  return FoldKind(Type - IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD);
+}
+/// Whether \p Type is at the adrp of such a pair, which is one site with the
+/// instruction after it: that one's relocation follows the adrp's.
+constexpr bool isPairSite(uint16_t Machine, uint16_t Type) {
+  return Machine == IMAGE_FILE_MACHINE_ARM64 &&
+         getRelocFamily(Type) == IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD;
+}
+/// The adr or literal load of register 0 that is such a pair as one.
+constexpr uint32_t getFoldedWord(FoldKind Kind) {
+  constexpr uint32_t Words[] = {0x10000000, 0x18000000, 0x58000000,
+                                0x98000000};
+  return Words[size_t(Kind)];
 }
 
 /// A TLS_BASE's index: bits 0-4 the base, 5-9 the thread pointer; on AMD64
@@ -289,7 +423,9 @@ constexpr X86FusedSite getX86FusedSite(uint16_t Type) {
 /// three bits: an unsigned immediate scaled by the size, the three loads with
 /// a literal form apart; or an ldp or stp's signed 7-bit one. Arm64OwnSite:
 /// the instruction before is a fused read of the same pointer into its
-/// register.
+/// register, the one before that the adrp of that register which the read
+/// reads through, and nothing jumps to the read or to the site: the site
+/// alone reads that adrp, as a fused add that states the same does.
 enum class Arm64AccessKind : uint8_t { Scaled, LoadW, LoadX, LoadSW, Pair };
 constexpr Arm64AccessKind getArm64AccessKind(uint16_t Type) {
   return Arm64AccessKind((Type - IMAGE_REL_LLVM_FUSED_ACCESS) & 7);
@@ -299,6 +435,16 @@ constexpr bool isArm64OwnSite(uint16_t Type) {
   return Type == IMAGE_REL_LLVM_FUSED_ADD_OWN ||
          (getRelocFamily(Type) == IMAGE_REL_LLVM_FUSED_ACCESS &&
           ((Type - IMAGE_REL_LLVM_FUSED_ACCESS) & Arm64OwnSite));
+}
+
+/// Whether the site of \p Type, a pair's fused read before it, is with that
+/// pair one adr or one literal load: an add, or a load with a literal form,
+/// that states the read is its own.
+constexpr bool hasArm64OwnFold(uint16_t Type) {
+  return Type == IMAGE_REL_LLVM_FUSED_ADD_OWN ||
+         (isArm64OwnSite(Type) &&
+          getArm64AccessKind(Type) != Arm64AccessKind::Scaled &&
+          getArm64AccessKind(Type) != Arm64AccessKind::Pair);
 }
 
 /// M of an ARM64 FUSED_INDEX: an unshifted 64-bit add of two registers; an
@@ -321,45 +467,111 @@ constexpr Arm64IndexKind getArm64IndexKind(uint16_t Type) {
   return Arm64IndexKind(Type - IMAGE_REL_LLVM_FUSED_INDEX);
 }
 
+/// M of a MEM_JUMP or MEM_JUMP_TAIL: bits 0-1 the prefixes before the jmp's
+/// opcode. Above them a MEM_JUMP_TAIL has 0, or 1 plus the condition of a jcc
+/// rel8 directly before the jmp that jumps over it alone, which nothing else
+/// reaches: the two are the site, and may become one jcc of the opposite
+/// condition. This returns that 0 or 1 plus the condition.
+constexpr unsigned getJumpOver(uint16_t Type) {
+  return getRelocFamily(Type) == IMAGE_REL_LLVM_MEM_JUMP_TAIL
+             ? (Type - IMAGE_REL_LLVM_MEM_JUMP_TAIL) >> 2
+             : 0;
+}
+
 /// The bytes of a site's instructions before its field, and from the field,
-/// or from a marker, to their end.
+/// or from a marker, to their end; and the fewest and the most bytes the site
+/// takes in any link, whatever mode the linker gives it.
 struct SiteExtent {
-  uint8_t Before = 0, After = 0;
+  uint8_t Before = 0, After = 0, Shortest = 0, Longest = 0;
 };
 
 /// The extent of the site of \p Type on \p Machine whose SymbolTableIndex is
 /// \p Index. Four come back as their row has them: a native REL32, REL32_1 to
 /// _5 or ADDR32 in code and a TPOFF32, which begin at no stated byte; ALIGN,
-/// whose padding its index gives; a ULEB or SLEB span, as assembled.
+/// whose padding its index gives; a ULEB or SLEB span, as assembled. Where
+/// the number does not fix the form the linker writes, Shortest and Longest
+/// bound it: an access's, an index's and a record word's direct form, a
+/// thread-local base's least form and a load's zero.
 inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
                                 uint32_t Index = 0) {
   const RelocRow *R = getRelocRow(Machine, Type);
   if (!R)
     return {};
-  SiteExtent E{R->Before, R->After};
-  if (Machine != IMAGE_FILE_MACHINE_AMD64)
+  SiteExtent E{R->Before, R->After, uint8_t(R->Before + R->After),
+               uint8_t(R->Before + R->After)};
+  if (Machine != IMAGE_FILE_MACHINE_AMD64) {
+    // An ARM64 site that its row lets the linker resize goes whole where it
+    // is one instruction, and leaves one where it is more.
+    if (R->has(RelocFlag::Resizes))
+      E.Shortest = E.After > 4 ? 4 : 0;
+    // An ARM64 branch of a short reach is one instruction, or the opposite
+    // branch over a b, which a compiler's pair is in its object: its span is
+    // at the b.
+    if (getRelocFamily(Type) == IMAGE_REL_LLVM_SPAN_JUMP) {
+      E.Before = getSpanJump(Machine, Type - IMAGE_REL_LLVM_SPAN_JUMP).Op >=
+                         SpanOpPair
+                     ? 4
+                     : 0;
+      E.Shortest = 4;
+      E.Longest = 8;
+    }
     return E;
+  }
   if (const detail::RegFamily *F = detail::getRegFamily(Type); F && F->Free)
     E.Before += isSiteRex2(Type);
+  unsigned Shortest = ~0u, Longest = 0;
   switch (getRelocFamily(Type)) {
-  // The prefixes before a jump's opcode.
+  // The prefixes before a jump's opcode, behind the jcc that jumps over
+  // it. A tail jump at its section's end may go, and one with its jcc is at
+  // the least a jcc.
   case IMAGE_REL_LLVM_MEM_JUMP:
   case IMAGE_REL_LLVM_MEM_JUMP_TAIL:
-    E.Before += Type - getRelocFamily(Type);
+    E.Before += ((Type - getRelocFamily(Type)) & 3) +
+                (getJumpOver(Type) ? 2 : 0);
+    Shortest = getRelocFamily(Type) == IMAGE_REL_LLVM_MEM_JUMP ||
+                       getJumpOver(Type)
+                   ? 2
+                   : 0;
     break;
   // 66 for 16 bits, then REX2 or, for r8 to r15, REX.
   case IMAGE_REL_LLVM_LEA_NARROW:
     E.Before += (getNarrowLeaBytes(Type) == 2) +
                 (isSiteRex2(Type) ? 2 : getSiteReg(Type) >= 8);
     break;
-  // A call through r8 to r11 has a REX prefix.
+  // A call through r8 to r11 has a REX prefix; the two may be one call.
   case IMAGE_REL_LLVM_MEM_LOAD_CALL:
     E.After += getSiteReg(Type) >= 8;
+    Shortest = 5;
     break;
   case IMAGE_REL_LLVM_BRANCH32:
   case IMAGE_REL_LLVM_JUMP32:
     E.Before += getBranchOp(Type).IsJcc;
+    if (getRelocFamily(Type) == IMAGE_REL_LLVM_JUMP32)
+      Shortest = 2;
     break;
+  case IMAGE_REL_LLVM_JUMP8:
+    Longest = 5 + getBranchOp(Type).IsJcc;
+    break;
+  // The opcode, of two bytes for a long jcc, behind the prefix of a count
+  // in ecx or the two bytes of the jcc that a jmp is one jump with. An
+  // instruction with a one-byte distance only is, out of reach, the dec or
+  // the test of its count and a jcc, or itself, a jmp rel8 and a jmp rel32.
+  case IMAGE_REL_LLVM_SPAN_JUMP: {
+    SpanJump J = getSpanJump(Machine, Type - IMAGE_REL_LLVM_SPAN_JUMP);
+    bool Over = J.Op >= SpanOpJccOverJmp && J.Op < BranchOpCall;
+    E.Before = 1 + (!J.Short && getBranchOp(Type).IsJcc) +
+               isSpanOpCount32(J.Op) + 2 * Over;
+    E.After = J.Short ? 1 : 4;
+    if (J.Op >= SpanOpLoop) {
+      Longest = J.Op >= SpanOpLoopDead && isSpanOpCount32(J.Op)
+                    ? 8
+                    : 9 + isSpanOpCount32(J.Op);
+    } else {
+      Shortest = 2;
+      Longest = J.Op == BranchOpJmp ? 5 : 6;
+    }
+    break;
+  }
   case IMAGE_REL_LLVM_REL32_INSN:
   case IMAGE_REL_LLVM_ADDR32_INSN:
     E.Before = getRel32Insn(Type).Before;
@@ -377,20 +589,54 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
     break;
   case IMAGE_REL_LLVM_FUSED_ADD:
     E.After = Index & 15;
+    Shortest = 0;
     break;
+  // A record word's value is a mov of an immediate.
   case IMAGE_REL_LLVM_FUSED_WORD:
     E.After = getFusedWord(Machine, Type).Length;
+    Longest = 7;
     break;
+  // An access relative to rip drops a SIB byte and a REX or REX2 prefix
+  // where it may, and has a 32-bit displacement; an index may also gain a
+  // SIB byte, a REX prefix and a displacement byte.
   case IMAGE_REL_LLVM_FUSED_ACCESS:
+    E.After = getX86FusedSite(Type).Length;
+    Shortest = E.After > 3 ? E.After - 3 : 0;
+    Longest = E.After + 4;
+    break;
   case IMAGE_REL_LLVM_FUSED_INDEX:
     E.After = getX86FusedSite(Type).Length;
+    Shortest = 0;
+    Longest = E.After + 6;
     break;
   case IMAGE_REL_LLVM_TLS_BASE:
     E.After += getTlsBaseSite(Machine, Index).Long;
+    Shortest = 0;
+    break;
+  case IMAGE_REL_LLVM_FUSED_READ:
+  case IMAGE_REL_LLVM_FUSED_TEST:
+  case IMAGE_REL_LLVM_FUSED_TEST_P1:
+  case IMAGE_REL_LLVM_FUSED_COMPARE:
+  case IMAGE_REL_LLVM_BRANCH_TAIL:
+    Shortest = 0;
+    break;
+  case IMAGE_REL_LLVM_MEM_CALL:
+    Shortest = 5;
+    break;
+  // xor of the register, where the flags are dead and the pointer zero.
+  case IMAGE_REL_LLVM_MEM_LOAD:
+    Shortest = 2;
+    break;
+  // The call of what the instruction after it waits for.
+  case IMAGE_REL_LLVM_INSERT:
+    Longest = 5;
     break;
   default:
     break;
   }
+  unsigned Size = E.Before + E.After;
+  E.Shortest = Shortest < Size ? Shortest : Size;
+  E.Longest = Longest > Size ? Longest : Size;
   return E;
 }
 
@@ -400,9 +646,9 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
 enum : uint32_t { LoadFlagsDead = 0x20 };
 
 /// Code that changes the flags and the register may go before the AMD64
-/// instruction of \p Type with field \p Field where the linker moves code. The
-/// assembler ends a fragment with every such instruction; an ADDR32_REG keeps
-/// its size.
+/// instruction of \p Type with field \p Field in a section the linker resizes.
+/// The assembler ends a fragment with every such instruction; an ADDR32_REG
+/// keeps its size.
 constexpr bool mayPutCodeBefore(uint16_t Type, uint32_t Field) {
   uint16_t Family = getRelocFamily(Type);
   if (!isSiteRegFree(Type) || Family == IMAGE_REL_LLVM_ADDR32_REG)
@@ -412,13 +658,6 @@ constexpr bool mayPutCodeBefore(uint16_t Type, uint32_t Field) {
   return isSiteFlagsDead(Type);
 }
 
-/// A MEM_JUMP_TAIL field: bit 0, a jcc8 directly before jumps over the jmp
-/// and nothing else reaches it, so the two may become one inverted jcc; bits
-/// 1-4 that jcc's condition.
-enum : uint32_t { JumpOverJcc = 1, JumpOverCondShift = 1 };
-constexpr unsigned getJumpOverCond(uint32_t Field) {
-  return Field >> JumpOverCondShift & 15;
-}
 
 /// What a FUSED_INDEX does in an owned-model record chain where its word is
 /// no record offset: load the place, form the base, load the wide word,
@@ -489,13 +728,10 @@ constexpr uint64_t makeThreadPointerSite(const ThreadPointerSite &S) {
 /// AMD64 or ARM64 object LLVM wrote for Windows Itanium or NT-POSIX: what its
 /// row says, and also an AMD64 load of a pointer it binds, an AMD64 site whose
 /// number says the flags are dead and that overwrites its register, a fused
-/// index, an ARM64 load of the key through its import pointer, and an ARM64
-/// adrp with the add or load after it, \p Pair holding the two words (adrp
-/// low), where the second adds or loads the adrp's low 12 bits into its
-/// register. The assembler resolves no distance across such code where the
-/// linker moves it, and states spans of it where the linker compacts.
+/// index, and an ARM64 load of the key through its import pointer. The
+/// assembler ends a fragment at such code, and states spans of it.
 inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
-                                    StringRef Symbol = {}, uint64_t Pair = 0) {
+                                    StringRef Symbol = {}) {
   bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
   uint16_t Family = getRelocFamily(Type);
   if (AMD64 && Family == IMAGE_REL_LLVM_MEM_LOAD)
@@ -505,19 +741,6 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
     return true;
   if (Family == IMAGE_REL_LLVM_FUSED_INDEX)
     return true;
-  if (!AMD64 && (Type == IMAGE_REL_ARM64_PAGEBASE_REL21 ||
-                 Type == IMAGE_REL_ARM64_PAGEOFFSET_12A ||
-                 Type == IMAGE_REL_ARM64_PAGEOFFSET_12L)) {
-    // add Xd, Xd, #lo12; ldr Wd, ldrsw Xd or ldr Xd, [Xd, #lo12].
-    uint32_t Adrp = Pair, Low = Pair >> 32, Reg = Adrp & 31;
-    uint32_t Op = (Low & ~0x3ffc00u) ^ (Reg << 5 | Reg);
-    bool Load = Op == 0xb9400000 || Op == 0xb9800000 || Op == 0xf9400000;
-    uint32_t Lo12 = (Low >> 10 & 0xfff) << (Load ? Low >> 30 : 0);
-    return (Adrp & 0x9f000000) == 0x90000000 && Reg != 31 &&
-           Lo12 == ((Adrp >> 29 & 3) | (Adrp >> 3 & 0xffc)) &&
-           ((Type != IMAGE_REL_ARM64_PAGEOFFSET_12L && Op == 0x91000000) ||
-            (Type != IMAGE_REL_ARM64_PAGEOFFSET_12A && Load));
-  }
   if (!AMD64 && Family == IMAGE_REL_LLVM_FUSED_ACCESS)
     return Symbol.consume_front("__imp_") && Symbol == TP::Key;
   const RelocRow *R = getRelocRow(Machine, Type);

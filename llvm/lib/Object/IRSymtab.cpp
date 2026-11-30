@@ -8,6 +8,7 @@
 
 #include "llvm/Object/IRSymtab.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -92,6 +93,8 @@ struct Builder {
   // The index of each symbol of the module being added that is a global
   // value, built when a link fact first has a symbol for an operand.
   DenseMap<const GlobalValue *, uint64_t> COFFLinkFactSymbols;
+  // The names of the versions that the module's asm defines by .symver.
+  DenseSet<StringRef> COFFSymvers;
 
   std::vector<storage::Str> DependentLibraries;
 
@@ -173,10 +176,20 @@ Error Builder::addModule(Module *M) {
     }
   }
 
+  // A version is an alias whose name states an export, "@@@" naming the
+  // default version of a definition, "@@".
+  if (TT.isWindowsItaniumOrNTPOSIXEnvironment())
+    ModuleSymbolTable::CollectAsmSymvers(*M, [&](StringRef, StringRef Alias) {
+      auto [Name, Version] = Alias.split("@@@");
+      COFFSymvers.insert(Saver.save(
+          Version.empty() ? Twine(Alias) : Name + "@@" + Version));
+    });
+
   for (ModuleSymbolTable::Symbol Msym : Msymtab.symbols())
     if (Error Err = addSymbol(Msymtab, Used, Msym))
       return Err;
   COFFLinkFactSymbols.clear();
+  COFFSymvers.clear();
 
   return Error::success();
 }
@@ -260,6 +273,8 @@ Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
     // Undefined module asm symbols act as GC roots and are implicitly used.
     if (Flags & object::BasicSymbolRef::SF_Undefined)
       Sym.Flags |= 1 << storage::Symbol::FB_used;
+    else if (COFFSymvers.contains(Name))
+      Sym.Flags |= 1 << storage::Symbol::FB_named_export;
     setStr(Sym.IRName, "");
     return Error::success();
   }
@@ -310,6 +325,8 @@ Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
       Sym.Flags |= 1 << storage::Symbol::FB_linkonce;
     if (SymbolFlags & COFF::SymbolUnique)
       Sym.Flags |= 1 << storage::Symbol::FB_unique;
+    if (SymbolFlags & COFF::SymbolNamedExport)
+      Sym.Flags |= 1 << storage::Symbol::FB_named_export;
     // A function's facts are of its attachments, which a lazily read module
     // holds only once the function is materialized.
     if (TT.isWindowsItaniumOrNTPOSIXEnvironment())

@@ -43,7 +43,8 @@
   leal g(%rip), %esp
   {rex} leal g(%rip), %ecx
 
-// BRANCH32 is 0x8400 and JUMP32 0x8440: a call is 33, je 1 + 4, jne 1 + 5.
+// BRANCH32 is 0x8400 and JUMP32 0x8440: a call is 33, je 1 + 4, jne 1 + 5;
+// a jump to another section near its section's start is a JUMP32.
 // CHECK:      Type: IMAGE_REL_LLVM_BRANCH32 (33825)
 // CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33861)
 // CHECK:      Type: IMAGE_REL_LLVM_JUMP32 (33862)
@@ -78,7 +79,7 @@
 // The number of a lea, narrow or not, or of a load of a symbol plus an
 // offset says, with 64, that the instruction after it overwrites every flag:
 // 0x8200 + 64 + 3, 0x8380 + 64 + 6 and 0x8500 + 64 + 2, with a label between
-// the two or without. In a section whose code the linker moves, such an
+// the two or without. In a section the linker may resize, such an
 // instruction ends its fragment, so that the linker may put code before it.
 // CHECK:      Section ({{[0-9]+}}) .text$m {
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)

@@ -8,10 +8,12 @@
 
 #include "TargetInfo/X86TargetInfo.h"
 #include "X86BaseInfo.h"
+#include "X86EncodingOptimization.h"
 #include "X86FixupKinds.h"
 #include "X86MCAsmInfo.h"
 #include "X86MCTargetDesc.h"
 #include "X86TargetStreamer.h"
+#include "llvm/ADT/SaveAndRestore.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -36,14 +38,13 @@ namespace {
 class X86WinCOFFStreamer : public MCWinCOFFStreamer {
   Win64EH::UnwindEmitter EHStreamer;
 
-  // A field whose number, or for a load of a symbol whose value, the next
-  // instruction completes. Bound: a load of a pointer the linker binds, done
-  // once that instruction is emitted; Read: it is a fused read.
+  // The field of a load of a pointer the linker binds, whose value the next
+  // instruction completes; Read: it is a fused read.
   struct PendingField {
     MCFragment *Frag = nullptr;
     size_t Fixup = 0;
-    bool Bound = false, Read = false;
-    // The bytes of the prefix-only instructions after a bound load.
+    bool Read = false;
+    // The bytes of the prefix-only instructions after the load.
     size_t Prefixes = 0;
   };
   // What the last instruction leaves for the next. Everything but the
@@ -68,25 +69,57 @@ class X86WinCOFFStreamer : public MCWinCOFFStreamer {
     MCFragment *OverFrag = nullptr;
     size_t OverFixup = 0;
     PendingField Field;
-    // Where the last label is.
-    const MCFragment *LabelFrag = nullptr;
-    size_t LabelEnd = 0;
   } Last;
-  SmallVector<MCSymbol *, 2> LabelsHere;
-  // Fragments that end with the load for a call, with a jmp through a pointer
-  // that a jcc jumps over, and with an instruction whose number states the
-  // flags dead.
-  SmallPtrSet<const MCFragment *, 0> CallLoads, OverJumps;
-  SmallVector<MCFragment *, 0> FlagsSites;
+  // A site whose flags, and for a form through a register of its choice its
+  // registers, the instructions from it on decide (see emitInstruction); with
+  // Label, the flags after a label of assembly; with Loop, the flags after an
+  // instruction with a one-byte distance only, or at its target.
+  struct Scan {
+    MCFragment *Frag;
+    size_t Fixup;
+    // Where the next instruction of its path begins, or the label ahead of
+    // the jump it follows there.
+    const MCFragment *At;
+    size_t End;
+    const MCSymbol *To = nullptr;
+    unsigned Left = 32;
+    bool Followed = false;
+    // Of the flags that dec writes (bit 0) and CF (bit 1), those it has seen
+    // neither read nor written, and those written first.
+    uint8_t FlagsOpen = 3, FlagsDead = 0;
+    // Of the 16 registers by their encoding, those it has seen neither read
+    // nor written whole, and those written whole first.
+    uint16_t Open = 0, Dead = 0;
+    // The site's instruction, where its form needs such a register.
+    MCInst Inst;
+    const MCSubtargetInfo *STI = nullptr;
+    const MCSymbol *Label = nullptr;
+    int Loop = -1;
+  };
+  SmallVector<Scan, 0> Scans;
+  // The flags proved dead after a label of assembly, and of an instruction
+  // with a one-byte distance only whose wide form may write some, what the
+  // scans after it and at its target still have to prove: its fragment, its
+  // op where they are dead, those flags and the scans left.
+  DenseMap<const MCSymbol *, uint8_t> LabelFlags;
+  struct LoopProof {
+    MCFragment *Frag;
+    unsigned DeadOp;
+    uint8_t Flags, Left;
+    bool Dead;
+  };
+  SmallVector<LoopProof, 0> LoopProofs;
 
-  uint64_t getStays(const MCFragment &F) const;
   bool mayDeleteJump();
+  using MCWinCOFFStreamer::addSiteForm;
   unsigned addSiteForm(const MCInst &I, uint64_t Piece, int64_t Disp,
-                       const MCSubtargetInfo &STI);
-  unsigned addRipForm(unsigned Opcode, MCRegister Reg, unsigned Flags,
-                      uint64_t Piece, const MCSubtargetInfo &STI);
+                       const MCSubtargetInfo &STI, unsigned *Size = nullptr);
+  MCInst getMemInst(unsigned Opcode, MCRegister Reg, MCRegister Base,
+                    unsigned Flags) const;
   void stateAbsoluteForms(const MCInst &Inst, MCFragment &F,
-                          const MCFixup &Field, const MCSubtargetInfo &STI);
+                          const MCFixup &Field, const MCSubtargetInfo &STI,
+                          MCRegister Temp = MCRegister());
+  void finishScan(const Scan &S);
   FusedSiteForm getFusedSiteForm(const MCInst &Inst, const MCSubtargetInfo &STI,
                                  const PendingMarker &Site,
                                  unsigned RegOp) override;
@@ -114,14 +147,15 @@ public:
 
   void reset() override {
     Last = {};
-    LabelsHere.clear();
-    CallLoads.clear();
-    OverJumps.clear();
-    FlagsSites.clear();
+    Scans.clear();
+    LabelFlags.clear();
+    LoopProofs.clear();
     MCWinCOFFStreamer::reset();
   }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
   void emitLabel(MCSymbol *Symbol, SMLoc Loc = SMLoc()) override;
+  void emitCodeAlignment(Align Alignment, const MCSubtargetInfo &STI,
+                         unsigned MaxBytesToEmit = 0) override;
   void emitWinEHHandlerData(SMLoc Loc) override;
   void emitWindowsUnwindTables(WinEH::FrameInfo *Frame) override;
   void emitWindowsUnwindTables() override;
@@ -139,20 +173,6 @@ static void addToField(MCFixup &Fixup, uint64_t States, MCContext &Ctx) {
                       Fixup.getKind(), Fixup.isPCRel());
 }
 
-// The site family of the \p Size-byte field that ends \p F, or 0.
-static uint16_t getEndFamily(const MCFragment &F, unsigned Size) {
-  return !F.getFixups().empty() &&
-                 F.getFixups().back().getOffset() + Size == F.getSize()
-             ? X86::getSiteFamily(F.getFixups().back().getKind())
-             : 0;
-}
-
-static bool isMemJump(const MCFragment &F) {
-  uint16_t Family = getEndFamily(F, 4);
-  return Family == COFF::IMAGE_REL_LLVM_MEM_JUMP ||
-         Family == COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL;
-}
-
 // A jump's target where it is a symbol of another section than \p Sec, or
 // of none; with \p SameName only one of another section of Sec's name.
 static bool jumpsAway(const MCInst &Jump, const MCSection &Sec, bool SameName) {
@@ -166,71 +186,54 @@ static bool jumpsAway(const MCInst &Jump, const MCSection &Sec, bool SameName) {
           (!SameName || S.getSection().getName() == Sec.getName()));
 }
 
-// The bytes of a fragment that stay in every link: a direct call takes five
-// from a load and its call, a short jmp four from one through a pointer, a
-// jcc over that jmp takes the jmp whole, and padding may go.
-uint64_t X86WinCOFFStreamer::getStays(const MCFragment &F) const {
-  if (F.getKind() == MCFragment::FT_Align ||
-      F.getKind() == MCFragment::FT_BoundaryAlign)
-    return F.getFixedSize();
-  return F.getSize() - (CallLoads.contains(&F) ? 5
-                        : isMemJump(F)         ? OverJumps.contains(&F) ? 6 : 4
-                                               : 0);
-}
-
 // The SiteForms entry of \p I as the emitter encodes it: its bytes up to its
 // first fixup's 32-bit field, that field as \p Piece with \p Disp and the
 // count of the bytes after it, or with SiteFormBytes all its bytes; ~0u where
 // it has none.
 unsigned X86WinCOFFStreamer::addSiteForm(const MCInst &I, uint64_t Piece,
                                          int64_t Disp,
-                                         const MCSubtargetInfo &STI) {
+                                         const MCSubtargetInfo &STI,
+                                         unsigned *Size) {
   SmallString<16> Code;
   SmallVector<MCFixup, 2> Fixups;
   getAssembler().getEmitter().encodeInstruction(I, Code, Fixups, STI);
+  if (Size)
+    *Size = Code.size();
   bool Whole = Piece == COFF::SiteFormBytes;
   if (Code.size() > 15 || (!Whole && Fixups.empty()))
     return ~0u;
   unsigned Head = Whole ? Code.size() : Fixups[0].getOffset();
   unsigned Tail = Whole ? 0 : Code.size() - Head - 4;
-  SmallString<24> Entry;
-  raw_svector_ostream OS(Entry);
-  encodeULEB128(1 + !Whole + bool(Tail), OS);
-  encodeULEB128(COFF::SiteFormBytes, OS);
-  encodeULEB128(Head, OS);
-  OS << StringRef(Code.data(), Head);
-  if (!Whole) {
-    encodeULEB128(Piece, OS);
-    encodeSLEB128(Disp, OS);
-  }
-  if (Tail) {
-    encodeULEB128(COFF::SiteFormTail, OS);
-    encodeULEB128(Tail, OS);
-  }
-  return getWriter().addSiteForm(Entry);
+  SiteFormPiece Pieces[] = {
+      {COFF::SiteFormBytes, 0, StringRef(Code.data(), Head)},
+      {Piece, Disp, {}},
+      {COFF::SiteFormTail, Tail, {}}};
+  return addSiteForm(ArrayRef(Pieces).take_front(Whole ? 1 : Tail ? 3 : 2));
 }
 
-// The SiteForms entry of \p Opcode with register \p Reg and a memory operand
-// relative to rip, whose field is a \p Piece.
-unsigned X86WinCOFFStreamer::addRipForm(unsigned Opcode, MCRegister Reg,
-                                        unsigned Flags, uint64_t Piece,
-                                        const MCSubtargetInfo &STI) {
+// The instruction \p Opcode with register \p Reg and a memory operand at
+// \p Base, a field where that is rip.
+MCInst X86WinCOFFStreamer::getMemInst(unsigned Opcode, MCRegister Reg,
+                                      MCRegister Base, unsigned Flags) const {
   MCInst I;
   I.setOpcode(Opcode);
   I.setFlags(Flags);
-  bool RegLast = Opcode == X86::TEST32mr;
+  const MCInstrDesc &Desc = MCII->get(Opcode);
+  bool RegLast = X86II::getMemoryOperandIdx(Desc) == 0;
+  unsigned Regs = Desc.getNumOperands() - X86::AddrNumOperands;
   // An operation that writes its register reads it too.
-  for (unsigned N = RegLast ? 0 : MCII->get(Opcode).getNumOperands() - 5; N;
-       --N)
+  for (unsigned N = RegLast ? 0 : Regs; N; --N)
     I.addOperand(MCOperand::createReg(Reg));
-  I.addOperand(MCOperand::createReg(X86::RIP));
+  I.addOperand(MCOperand::createReg(Base));
   I.addOperand(MCOperand::createImm(1));
   I.addOperand(MCOperand::createReg(MCRegister()));
-  I.addOperand(MCOperand::createExpr(MCConstantExpr::create(0, getContext())));
+  I.addOperand(Base == X86::RIP ? MCOperand::createExpr(
+                                      MCConstantExpr::create(0, getContext()))
+                                : MCOperand::createImm(0));
   I.addOperand(MCOperand::createReg(MCRegister()));
-  if (RegLast)
+  for (unsigned N = RegLast ? Regs : 0; N; --N)
     I.addOperand(MCOperand::createReg(Reg));
-  return addSiteForm(I, Piece, 0, STI);
+  return I;
 }
 
 // A test's marker states its length, four bytes behind REX2. An access's or
@@ -334,53 +337,135 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   return Form;
 }
 
-// States the forms the linker writes for \p Inst, which takes an absolute
-// address into a register at \p Field of \p F, where the address is an
-// import's: the operation reading it from the linker's word, and for a
-// 64-bit mov also its lea.
+// States the forms the linker writes for \p Inst where it cannot give it its
+// absolute address, which \p Field of \p F holds: the operation reading the
+// address from the linker's word, or pushing that word, and for a 64-bit mov
+// also its lea; or the load of the word of the address's symbol into \p Temp,
+// a register free at the site, and the instruction through \p Temp with the
+// rest of the address.
 void X86WinCOFFStreamer::stateAbsoluteForms(const MCInst &Inst, MCFragment &F,
                                             const MCFixup &Field,
-                                            const MCSubtargetInfo &STI) {
-  bool Abs32 = X86::getSiteFamily(Field.getKind()) ==
-               COFF::IMAGE_REL_LLVM_ADDR32_REG;
+                                            const MCSubtargetInfo &STI,
+                                            MCRegister Temp) {
+  uint16_t Type = X86::getSiteType(Field.getKind());
+  const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
+  MCValue Target;
+  if (!Field.getValue()->evaluateAsRelocatable(Target, nullptr) ||
+      !Target.getAddSym() || Target.getSubSym())
+    return;
   MCRegister Reg = Inst.getOperand(0).isReg() ? Inst.getOperand(0).getReg()
-                                              : MCRegister(X86::EAX);
+                   : Desc.implicit_uses().empty()
+                       ? MCRegister()
+                       : MCRegister(Desc.implicit_uses()[0]);
   unsigned Flags = Inst.getFlags() & X86::IP_USE_REX2;
   MCSymbol *At = getContext().createTempSymbol();
   getAssembler().registerSymbol(*At);
   At->setFragment(&F);
   At->setOffset(Field.getOffset());
-  unsigned Forms[] = {
-      addRipForm(Abs32 ? X86_MC::getAddr32Op(Inst.getOpcode())->Load
-                       : unsigned(X86::MOV64rm),
-                 Reg, Flags, COFF::SiteFormWordPCRel32, STI),
-      Abs32 ? ~0u
-            : addRipForm(X86::LEA64r, Reg, Flags, COFF::SiteFormPCRel32, STI)};
-  for (unsigned Form : Forms)
-    if (Form != ~0u)
-      getWriter().SiteFacts.push_back({At, COFF::SiteFactForm, Form});
+  unsigned Forms[] = {~0u, ~0u}, Sizes[] = {0, 0};
+  if (COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_ADDR64_REG) {
+    Forms[0] = addSiteForm(getMemInst(X86::MOV64rm, Reg, X86::RIP, Flags),
+                           COFF::SiteFormWordPCRel32, Target.getConstant(),
+                           STI, &Sizes[0]);
+    Forms[1] = addSiteForm(getMemInst(X86::LEA64r, Reg, X86::RIP, Flags),
+                           COFF::SiteFormPCRel32, Target.getConstant(), STI,
+                           &Sizes[1]);
+  } else if (!Temp) {
+    Forms[0] = addSiteForm(
+        getMemInst(X86_MC::getAddr32Op(Inst.getOpcode())->Load, Reg, X86::RIP,
+                   Flags),
+        COFF::SiteFormWordPCRel32, Target.getConstant(), STI, &Sizes[0]);
+  } else {
+    // A mov of al to rax is that of its width through the register; any
+    // other adds the register to its memory operand, as its base or index.
+    MCInst Then(Inst);
+    unsigned Tail = 0;
+    if (COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS) {
+      static constexpr unsigned Loads[] = {X86::MOV8rm, X86::MOV16rm,
+                                           X86::MOV32rm, X86::MOV64rm};
+      static constexpr unsigned Stores[] = {X86::MOV8mr, X86::MOV16mr,
+                                            X86::MOV32mr, X86::MOV64mr};
+      unsigned Log2 = (Type - COFF::IMAGE_REL_LLVM_ADDR64_MOFFS) >> 1 & 3;
+      Then = Desc.mayStore()
+                 ? getMemInst(Stores[Log2], Desc.implicit_uses()[0], Temp, 0)
+                 : getMemInst(Loads[Log2], Desc.implicit_defs()[0], Temp, 0);
+    } else {
+      int Mem = X86II::getMemoryOperandIdx(Desc);
+      Then.getOperand(Mem + (Then.getOperand(Mem + X86::AddrBaseReg).getReg()
+                                 ? X86::AddrIndexReg
+                                 : X86::AddrBaseReg))
+          .setReg(Temp);
+      Tail = COFF::getRel32Insn(Type).After;
+    }
+    Then.getOperand(X86II::getMemoryOperandIdx(MCII->get(Then.getOpcode())) +
+                    X86::AddrDisp) = MCOperand::createImm(Target.getConstant());
+    SmallString<24> Code;
+    SmallVector<MCFixup, 2> Fixups;
+    MCCodeEmitter &Emitter = getAssembler().getEmitter();
+    Emitter.encodeInstruction(getMemInst(X86::MOV64rm, Temp, X86::RIP, 0), Code,
+                              Fixups, STI);
+    size_t Load = Code.size();
+    Emitter.encodeInstruction(Then, Code, Fixups, STI);
+    SiteFormPiece Pieces[] = {
+        {COFF::SiteFormWordInsn, COFF::IMAGE_REL_AMD64_REL32,
+         StringRef(Code.data(), Load)},
+        {COFF::SiteFormBytes, 0,
+         StringRef(Code).slice(Load, Code.size() - Tail)},
+        {COFF::SiteFormTail, Tail, {}}};
+    Forms[0] = addSiteForm(ArrayRef(Pieces).take_front(Tail ? 3 : 2));
+    Sizes[0] = Code.size();
+  }
+  // The linker writes the instruction as it is or in one of its forms, so
+  // the fragment the instruction ends is one whose size the linker chooses,
+  // by as much as the forms differ from it.
+  COFF::SiteExtent Site =
+      COFF::getSiteExtent(COFF::IMAGE_FILE_MACHINE_AMD64, Type);
+  unsigned Own = Site.Before + Site.After, Least = Own, Most = Own;
+  for (unsigned I = 0; I != 2; ++I) {
+    if (Forms[I] == ~0u)
+      continue;
+    getWriter().SiteFacts.push_back({At, COFF::SiteFactForm, Forms[I]});
+    Least = std::min(Least, Sizes[I]);
+    Most = std::max(Most, Sizes[I]);
+  }
+  F.setLinkerSizes(F.getLinkerGoes() + Own - Least,
+                   F.getLinkerGrows() + Most - Own);
 }
 
-// A jcc over the jmp through a pointer directly after it, to the label
-// directly after that, is a conditional tail call the other way round, which
-// the jmp's field states. A label between the two is another way to the jmp.
+// A jcc over the jmp directly after it, to the label directly after that,
+// is one jump with it, the other way round: a conditional tail call where
+// the jmp is through a pointer, which the jmp's type states. A label between
+// the two is another way to the jmp. A scan that follows a jump to the label
+// goes on from it in its section, and the flags after a label of assembly
+// are scanned for a jump with a one-byte distance only to come.
 void X86WinCOFFStreamer::emitLabel(MCSymbol *Symbol, SMLoc Loc) {
-  if (MCII) {
+  if (MCII && !LineLabel) {
     MCFragment *F = getCurrentFragment();
     size_t At = getCurFragSize();
+    for (Scan &S : Scans)
+      if (S.To == Symbol) {
+        S.To = nullptr;
+        S.At = F;
+        S.End = At;
+        if (F->getParent() != S.Frag->getParent())
+          S.Left = 0;
+      }
+    if (Loc.isValid() && F->getParent()->isText()) {
+      Scans.push_back({F, 0, F, At});
+      Scans.back().Label = Symbol;
+    }
     if (Symbol == Last.Over && F == Last.Frag && At == Last.End) {
-      addToField(Last.OverFrag->getFixups()[Last.OverFixup],
-                 COFF::JumpOverJcc | Last.OverCond << COFF::JumpOverCondShift,
-                 getContext());
-      OverJumps.insert(Last.OverFrag);
+      if (Last.OverFrag->getKind() != MCFragment::FT_Relaxable) {
+        MCFixup &Jump = Last.OverFrag->getFixups()[Last.OverFixup];
+        Jump = MCFixup::create(Jump.getOffset(), Jump.getValue(),
+                               Jump.getKind() + 4 * (1 + Last.OverCond),
+                               Jump.isPCRel());
+      }
+      getWriter().SpanJumpOps[Last.OverFrag] =
+          COFF::SpanOpJccOverJmp + Last.OverCond;
       Last.Over = nullptr;
     }
     Last.Jcc = nullptr;
-    if (Last.LabelFrag != F || Last.LabelEnd != At)
-      LabelsHere.clear();
-    LabelsHere.push_back(Symbol);
-    Last.LabelFrag = F;
-    Last.LabelEnd = At;
     if (Last.PrefixRun)
       Last.PrefixRun = -1u;
     if (Last.CallLoad)
@@ -388,6 +473,64 @@ void X86WinCOFFStreamer::emitLabel(MCSymbol *Symbol, SMLoc Loc) {
                                     "a call and the call");
   }
   MCWinCOFFStreamer::emitLabel(Symbol, Loc);
+}
+
+// Padding is of no-operations, which a scan passes over.
+void X86WinCOFFStreamer::emitCodeAlignment(Align Alignment,
+                                           const MCSubtargetInfo &STI,
+                                           unsigned MaxBytesToEmit) {
+  const MCFragment *F = getCurrentFragment();
+  size_t At = getCurFragSize();
+  MCWinCOFFStreamer::emitCodeAlignment(Alignment, STI, MaxBytesToEmit);
+  for (Scan &S : Scans)
+    if (S.At == F && S.End == At) {
+      S.At = getCurrentFragment();
+      S.End = getCurFragSize();
+    }
+}
+
+// States what a scan proved: the flags dead after a label, or after an
+// instruction with a one-byte distance only and at its target, which then
+// takes the op of its wide form that writes them; or the flags dead at its
+// site, and a form through a register free there.
+void X86WinCOFFStreamer::finishScan(const Scan &S) {
+  if (S.Label) {
+    if (S.FlagsDead)
+      LabelFlags[S.Label] = S.FlagsDead;
+    return;
+  }
+  if (S.Loop >= 0) {
+    LoopProof &P = LoopProofs[S.Loop];
+    P.Dead &= (S.FlagsDead & P.Flags) == P.Flags;
+    if (!--P.Left && P.Dead)
+      getWriter().SpanJumpOps[P.Frag] = P.DeadOp;
+    return;
+  }
+  MCFixup &Field = S.Frag->getFixups()[S.Fixup];
+  uint16_t Type = X86::getSiteType(Field.getKind());
+  uint16_t Family = COFF::getRelocFamily(Type);
+  bool FlagsDead = S.FlagsDead == 3;
+  if (FlagsDead && (Family == COFF::IMAGE_REL_LLVM_MEM_LOAD ||
+                    Family == COFF::IMAGE_REL_LLVM_FUSED_READ))
+    addToField(Field, COFF::LoadFlagsDead, getContext());
+  else if (FlagsDead)
+    Field = MCFixup::create(
+        Field.getOffset(), Field.getValue(),
+        X86::getSiteFixupKind(
+            Type | (Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS
+                        ? unsigned(COFF::MoffsFlagsDead)
+                        : unsigned(COFF::SiteFlagsDead))),
+        Field.isPCRel());
+  // The stack pointer moves, and is no register to load.
+  unsigned Free = S.Dead & ~(1u << 4);
+  if (!Free || !S.Inst.getOpcode())
+    return;
+  const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
+  MCRegister Temp;
+  for (MCPhysReg Reg : MRI.getRegClass(X86::GR64RegClassID))
+    if (!Temp && MRI.getEncodingValue(Reg) == countr_zero(Free))
+      Temp = Reg;
+  stateAbsoluteForms(S.Inst, *S.Frag, Field, *S.STI, Temp);
 }
 
 // A jmp may be deleted outside an unwind frame, and where it ends an
@@ -423,13 +566,22 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                                          const MCSubtargetInfo &STI) {
   if (!MCII)
     return X86_MC::emitInstruction(*this, Inst, STI);
+  SaveAndRestore Line(LineLabel, true);
   unsigned Opcode = Inst.getOpcode();
   MCAsmBackend &Backend = getAssembler().getBackend();
   // The linker rewrites a marked instruction from the form its marker states,
-  // so one the assembler could yet lengthen takes its long form now.
-  if ((FusedSite.Offset || !DerivedSites.empty()) && Opcode != X86::JMP_1 &&
-      Opcode != X86::JCC_1 &&
-      Backend.mayNeedRelaxation(Opcode, Inst.getOperands(), STI)) {
+  // and an absolute address taken into or against a register, or pushed,
+  // which COFF has no 8-bit relocation for, from the forms stated of it; so
+  // one the assembler could yet lengthen takes its long form now.
+  MCValue Value;
+  if (Backend.mayNeedRelaxation(Opcode, Inst.getOperands(), STI) &&
+      (((FusedSite.Offset || !DerivedSites.empty()) && Opcode != X86::JMP_1 &&
+        Opcode != X86::JCC_1) ||
+       (X86_MC::getAddr32Op(X86::getOpcodeForLongImmediateForm(Opcode)) &&
+        Inst.getOperand(Inst.getNumOperands() - 1)
+            .getExpr()
+            ->evaluateAsRelocatable(Value, nullptr) &&
+        Value.getAddSym() && !Value.getSubSym()))) {
     MCInst Long(Inst);
     Backend.relaxInstruction(Long, STI);
     return emitInstruction(Long, STI);
@@ -447,51 +599,6 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   const MCSymbol *Over = Follows ? Last.Jcc : nullptr;
   unsigned OverCond = Last.JccCond;
   Last.Jcc = Last.Over = nullptr;
-
-  // A test, compare, and, add or sub writes every flag and reads none, which
-  // the number of the instruction before, or the field of a load, states. A
-  // lea or load so stated ends its fragment, so a linker that moves the code
-  // may put code before it; a label at its end moves to the next fragment.
-  X86::FirstMacroFusionInstKind Fuses =
-      X86::classifyFirstOpcodeInMacroFusion(Opcode);
-  bool SetsFlags = is_contained({X86::FirstMacroFusionInstKind::Test,
-                                 X86::FirstMacroFusionInstKind::Cmp,
-                                 X86::FirstMacroFusionInstKind::And,
-                                 X86::FirstMacroFusionInstKind::AddSub},
-                                Fuses);
-  if (MCFragment *F =
-          Last.Field.Bound ? nullptr : std::exchange(Last.Field.Frag, nullptr);
-      F && Follows && SetsFlags) {
-    MCFixup &Field = F->getFixups()[Last.Field.Fixup];
-    unsigned Kind = Field.getKind();
-    uint16_t Family = X86::getSiteFamily(Kind);
-    if (Family == COFF::IMAGE_REL_LLVM_MEM_LOAD)
-      addToField(Field, COFF::LoadFlagsDead, Ctx);
-    else
-      Field = MCFixup::create(
-          Field.getOffset(), Field.getValue(),
-          X86::getSiteFixupKind(X86::getSiteType(Kind) | COFF::SiteFlagsDead),
-          Field.isPCRel());
-    if (COFF::isSiteRegFree(X86::getSiteType(Kind)) &&
-        Family != COFF::IMAGE_REL_LLVM_ADDR32_REG && F == Frag) {
-      bool Labelled = Last.LabelFrag == F && Last.LabelEnd == Begin;
-      FlagsSites.push_back(F);
-      endResizableCode();
-      Frag = getCurrentFragment();
-      Begin = getCurFragSize();
-      Last.Frag = Frag;
-      Last.End = Begin;
-      if (Labelled) {
-        for (MCSymbol *Label : LabelsHere)
-          if (!Label->isVariable() && Label->getFragment() == F) {
-            Label->setFragment(Frag);
-            Label->setOffset(Begin);
-          }
-        Last.LabelFrag = Frag;
-        Last.LabelEnd = Begin;
-      }
-    }
-  }
 
   unsigned Flags = Inst.getFlags();
   // A fused site is one unit to padding, which goes before its marker.
@@ -583,8 +690,6 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     Last.Test |= IsTest;
     Part = X86_MC::FSP_First;
   }
-  if (Read || IsTest)
-    MovingSections.insert(getCurrentSectionOnly());
   // A xor or sub of a register from itself reads nothing of it.
   if ((Opcode == X86::XOR32rr || Opcode == X86::XOR64rr ||
        Opcode == X86::SUB32rr || Opcode == X86::SUB64rr) &&
@@ -593,6 +698,74 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
          Ctx.getRegisterInfo()->regunits(Inst.getOperand(1).getReg()))
       RunWrites.erase(static_cast<unsigned>(Unit));
   MCSymbol *Marker = checkFused(Inst, STI, Use, RegOp, Load, Read || IsTest);
+
+  // What the instruction does to a scan of what is dead at a site before it,
+  // or at its own. It reads the flags, or writes every one and reads none as
+  // an operation of arithmetic or logic, a test, a multiply or a divide, a
+  // bit count or scan, a cmpxchg or xadd, and a shift by a count that is not
+  // 0 do; an inc or dec writes all but CF; a rotate, a bit test, and a shift
+  // by cl or by 0 leave some. A fused test or compare proves nothing, since
+  // the linker may delete it. Of the 16 registers it reads some and writes
+  // some whole, a write of 32 bits clearing the rest.
+  uint64_t TSFlags = Desc.TSFlags;
+  uint8_t Op = X86II::getBaseOpcodeFor(TSFlags);
+  unsigned Form = TSFlags & X86II::FormMask;
+  bool ReadsFlags = is_contained(Reads, MCRegister(X86::EFLAGS));
+  bool Shift = (Op == 0xC0 || Op == 0xC1 || Op == 0xD0 || Op == 0xD1) &&
+               ((Form >= X86II::MRM4r && Form <= X86II::MRM7r) ||
+                (Form >= X86II::MRM4m && Form <= X86II::MRM7m)) &&
+               (Op >= 0xD0 ||
+                (Inst.getOperand(Inst.getNumOperands() - 1).isImm() &&
+                 Inst.getOperand(Inst.getNumOperands() - 1).getImm() &
+                     (TSFlags & X86II::REX_W ? 63 : 31)));
+  bool WritesFlags =
+      !ReadsFlags && Desc.hasImplicitDefOfPhysReg(X86::EFLAGS) &&
+      (TSFlags & X86II::EncodingMask) == X86II::LEGACY &&
+      ((TSFlags & X86II::OpMapMask) == X86II::OB
+           ? (Op < 0x40 && (Op & 7) < 6) || (Op >= 0x80 && Op <= 0x85) ||
+                 is_contained({0x69, 0x6B, 0xA8, 0xA9, 0xF6, 0xF7}, Op) ||
+                 Shift
+           : (TSFlags & X86II::OpMapMask) == X86II::TB &&
+                 is_contained({0xAF, 0xB0, 0xB1, 0xB8, 0xBC, 0xBD, 0xC0, 0xC1},
+                              Op));
+  bool IncDec =
+      !ReadsFlags && (TSFlags & X86II::EncodingMask) == X86II::LEGACY &&
+      (TSFlags & X86II::OpMapMask) == X86II::OB && (Op == 0xFE || Op == 0xFF) &&
+      (Form == X86II::MRM0r || Form == X86II::MRM1r || Form == X86II::MRM0m ||
+       Form == X86II::MRM1m);
+  const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
+  uint16_t ReadRegs = 0, WholeRegs = 0;
+  for (bool Writing : {false, true})
+    for (MCRegister Reg : Writing ? Writes : Reads) {
+      MCRegister Reg64 = getX86SubSuperRegister(Reg, 64);
+      unsigned Bit = Reg64 && MRI.getEncodingValue(Reg64) < 16
+                         ? 1u << MRI.getEncodingValue(Reg64)
+                         : 0;
+      if (!Writing)
+        ReadRegs |= Bit;
+      else if (Reg64 == Reg || getX86SubSuperRegister(Reg, 32) == Reg)
+        WholeRegs |= Bit;
+    }
+  // A call or return ends the path, and proves the flags dead by the calling
+  // convention where the compiler emitted it, as does a tail jump: one
+  // through a pointer, or to a symbol that is no label of the function's. A
+  // jmp to a label ahead is followed once; any other transfer ends the path.
+  auto *Jump = (Opcode == X86::JMP_1 || Opcode == X86::JMP_4) &&
+                       Inst.getOperand(0).isExpr()
+                   ? dyn_cast<MCSymbolRefExpr>(Inst.getOperand(0).getExpr())
+                   : nullptr;
+  bool Calls =
+      !Inst.getLoc().isValid() &&
+      (Desc.isCall() || Desc.isReturn() ||
+       (Jump && !Jump->getSymbol().isTemporary()) ||
+       (Opcode == X86::JMP64m &&
+        Inst.getOperand(X86::AddrBaseReg).getReg() == X86::RIP));
+  const MCSymbol *Ahead = Jump && Jump->getSymbol().isTemporary() &&
+                                  Jump->getSymbol().isUndefined()
+                              ? &Jump->getSymbol()
+                              : nullptr;
+  bool Stops = Desc.isBranch() || Desc.isCall() || Desc.isReturn() ||
+               Desc.isBarrier() || Desc.isTrap() || Last.Test;
 
   if (Prefixes)
     Flags |= (Prefixes <= 15 ? Prefixes << X86::IP_PREFIX_BYTES_SHIFT
@@ -615,75 +788,209 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // The field of a fused read holds twice the length of the instruction seen
   // to follow it, plus one where that transfers control or may fuse with a
   // branch, unless its segment override is not CS, which the linker's CS
-  // overrides would contradict. A bound load's field states the flags dead
-  // where that instruction writes them all and reads none.
-  if (Last.Field.Frag && Last.Field.Bound) {
+  // overrides would contradict.
+  if (Last.Field.Frag) {
     bool Kept = Follows && After == Frag &&
                 !is_contained({X86::SS_PREFIX, X86::DS_PREFIX, X86::ES_PREFIX,
                                X86::FS_PREFIX, X86::GS_PREFIX},
                               Opcode);
     if (Kept && IsPrefix) {
       Last.Field.Prefixes += End - Begin;
-    } else if (Kept) {
+    } else if (Kept && Last.Field.Read &&
+               X86_MC::determinePaddingPrefix(Inst, *MCII, STI) ==
+                   X86::CS_Encoding) {
       bool Transfers = Desc.isBranch() || Desc.isCall() || Desc.isReturn() ||
-                       Fuses != X86::FirstMacroFusionInstKind::Invalid;
-      uint64_t States = 0;
-      if (Last.Field.Read &&
-          X86_MC::determinePaddingPrefix(Inst, *MCII, STI) == X86::CS_Encoding)
-        States = (Last.Field.Prefixes + End - Begin) << 1 | Transfers;
-      if (SetsFlags)
-        States |= COFF::LoadFlagsDead;
-      if (States)
-        addToField(Last.Field.Frag->getFixups()[Last.Field.Fixup], States, Ctx);
+                       X86::classifyFirstOpcodeInMacroFusion(Opcode) !=
+                           X86::FirstMacroFusionInstKind::Invalid;
+      addToField(Last.Field.Frag->getFixups()[Last.Field.Fixup],
+                 (Last.Field.Prefixes + End - Begin) << 1 | Transfers, Ctx);
     }
     if (!Kept || !IsPrefix)
       Last.Field.Frag = nullptr;
   }
-  // A load of a pointer, and a lea, a load or an absolute address into a
-  // register of a symbol this section does not define, whose number or field
-  // the next instruction completes; and a mov of a 64-bit absolute address,
-  // whose fragment ended with it.
-  uint16_t Family = getEndFamily(*After, 4);
-  size_t LastFixup = After->getFixups().size() - 1;
-  bool Abs = Family == COFF::IMAGE_REL_LLVM_ADDR32_REG;
+  // The instruction's site is its first fixup. That of the load of a pointer
+  // the linker binds the next instruction completes. A scan decides the
+  // flags at it, but for a call's or in a thread-local base, which keep
+  // their forms, and at a lea or load of a symbol this section does not
+  // define or an absolute address of one, and a register free there where
+  // its form loads the address into one; a lea or load into a register it
+  // overwrites ends its fragment for code before it. The forms of any other
+  // absolute address are stated here.
+  MCFragment *In = Frag->getSize() > Begin ? Frag : After;
+  size_t From = In == Frag ? Begin : 0;
+  size_t Site = partition_point(In->getFixups(),
+                                [&](const MCFixup &F) {
+                                  return F.getOffset() < From;
+                                }) -
+                In->getFixups().begin();
+  uint16_t Type = Site < In->getFixups().size()
+                      ? X86::getSiteType(In->getFixups()[Site].getKind())
+                      : 0;
+  uint16_t Family = COFF::getRelocFamily(Type);
+  // An instruction that holds a symbol's field and uses the stack pointer
+  // runs nowhere but where it is. The place before it is stated, so that
+  // the linker may put there the call of what the instruction waits for.
+  bool Stack = Family == COFF::IMAGE_REL_LLVM_ADDR32_IMM
+                   ? COFF::getAddr32Imm(Type).Stack
+                   : (COFF::isRel32Insn(Type) ||
+                      Family == COFF::IMAGE_REL_LLVM_ADDR32_INSN) &&
+                         COFF::getRel32Insn(Type).Stack;
+  if (Stack) {
+    MCSymbol *At = Ctx.createTempSymbol();
+    getAssembler().registerSymbol(*At);
+    At->setFragment(In);
+    At->setOffset(From);
+    MCObjectStreamer::emitRelocDirective(*MCSymbolRefExpr::create(At, Ctx),
+                                         "IMAGE_REL_LLVM_INSERT",
+                                         MCConstantExpr::create(0, Ctx),
+                                         Inst.getLoc());
+  }
   MCValue Target;
-  // Only a load the emitter typed MEM_LOAD has a field that holds no addend.
-  if ((Read || Stated) && Family == COFF::IMAGE_REL_LLVM_MEM_LOAD)
-    Last.Field = {After, LastFixup, true, Read};
-  else if (After == Frag &&
-           (Family == COFF::IMAGE_REL_LLVM_LEA ||
-            Family == COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF ||
-            Family == COFF::IMAGE_REL_LLVM_LEA_NARROW || Abs ||
-            Family == COFF::IMAGE_REL_LLVM_MEM_LOAD) &&
-           After->getFixups().back().getValue()->evaluateAsRelocatable(
-               Target, nullptr) &&
-           Target.getAddSym() && !Target.getSubSym() &&
-           !Target.getSpecifier() &&
-           (Abs || !(Target.getAddSym()->isInSection() &&
-                     &Target.getAddSym()->getSection() == After->getParent())))
-    Last.Field = {After, LastFixup};
-  else if (After != Frag &&
-           getEndFamily(*Frag, 8) == COFF::IMAGE_REL_LLVM_ADDR64_REG)
-    Last.Field = {Frag, Frag->getFixups().size() - 1};
-  if (Family == COFF::IMAGE_REL_LLVM_ADDR32_REG)
-    stateAbsoluteForms(Inst, *After, After->getFixups().back(), STI);
-  else if (After != Frag &&
-           getEndFamily(*Frag, 8) == COFF::IMAGE_REL_LLVM_ADDR64_REG)
-    stateAbsoluteForms(Inst, *Frag, Frag->getFixups().back(), STI);
+  bool Bound = (Read || Stated) && Family == COFF::IMAGE_REL_LLVM_MEM_LOAD;
+  bool Named =
+      Type &&
+      In->getFixups()[Site].getValue()->evaluateAsRelocatable(Target,
+                                                              nullptr) &&
+      Target.getAddSym() && !Target.getSubSym() && !Target.getSpecifier() &&
+      (COFF::isAbsoluteSite(Type) ||
+       !(Target.getAddSym()->isInSection() &&
+         &Target.getAddSym()->getSection() == In->getParent()));
+  bool Decided =
+      !SiteInsts &&
+      ((Bound && !ForCall) ||
+       (Named && is_contained({COFF::IMAGE_REL_LLVM_LEA,
+                               COFF::IMAGE_REL_LLVM_MEM_LOAD,
+                               COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF,
+                               COFF::IMAGE_REL_LLVM_LEA_NARROW,
+                               COFF::IMAGE_REL_LLVM_ADDR32_REG,
+                               COFF::IMAGE_REL_LLVM_ADDR64_REG,
+                               COFF::IMAGE_REL_LLVM_ADDR64_MOFFS},
+                              Family)));
+  bool Split = Decided && !Bound && COFF::isSiteRegFree(Type) &&
+               Family != COFF::IMAGE_REL_LLVM_ADDR32_REG &&
+               Family != COFF::IMAGE_REL_LLVM_ADDR64_REG &&
+               !(Part & X86_MC::FSP_Last);
+  // Of a memory operand at the address, one register at most is added to it,
+  // of 64 bits, with no segment's base.
+  int Mem = X86II::getMemoryOperandIdx(Desc);
+  bool Temp =
+      Named && !Prefixes && isInt<32>(Target.getConstant()) &&
+      (Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS ||
+       (Family == COFF::IMAGE_REL_LLVM_ADDR32_INSN && Mem >= 0 &&
+        !Inst.getOperand(Mem + X86::AddrSegmentReg).getReg() &&
+        !(Inst.getOperand(Mem + X86::AddrBaseReg).getReg() &&
+          Inst.getOperand(Mem + X86::AddrIndexReg).getReg()) &&
+        !X86_MC::is32BitMemOperand(Inst, Mem)));
+  if (Bound)
+    Last.Field = {In, Site, Read};
+  if (Decided || Temp) {
+    Scans.push_back({In, Site, Frag, Begin});
+    Scans.back().FlagsOpen = Decided ? 3 : 0;
+    Scans.back().Open = Temp ? 0xFFFF : 0;
+    if (Temp) {
+      Scans.back().Inst = Inst;
+      Scans.back().STI = &STI;
+    }
+  }
+  // An instruction that states forms of other sizes, now or once a register
+  // is found free for one, ends its fragment for the linker.
+  bool Formed = Family == COFF::IMAGE_REL_LLVM_ADDR32_REG ||
+                Family == COFF::IMAGE_REL_LLVM_ADDR32_PUSH ||
+                Family == COFF::IMAGE_REL_LLVM_ADDR64_REG;
+  if (Formed)
+    stateAbsoluteForms(Inst, *In, In->getFixups()[Site], STI);
+  // Each scan reads its path's instructions in turn, the site's own first,
+  // to at most 32: flags at the first that reads any or writes them, and a
+  // register at the first that reads it or writes it whole. Bytes that are
+  // not its next instruction end the path undecided.
+  for (Scan &S : Scans) {
+    if (S.To)
+      continue;
+    if (S.At != Frag || S.End != Begin || Last.Test) {
+      S.Left = 0;
+      continue;
+    }
+    --S.Left;
+    if (ReadsFlags)
+      S.FlagsOpen = 0;
+    unsigned Written = (WritesFlags || Calls) ? 3 : IncDec;
+    S.FlagsDead |= S.FlagsOpen & Written;
+    S.FlagsOpen &= ~Written;
+    S.Open &= ~ReadRegs;
+    S.Dead |= S.Open & WholeRegs;
+    S.Open &= ~WholeRegs;
+    if (Ahead && !S.Followed) {
+      S.To = Ahead;
+      S.Followed = true;
+    } else if (Stops) {
+      S.Left = 0;
+    }
+  }
   // A site of several instructions ends with its last; the emitter states
-  // the others the linker may resize but a load.
-  if (ForCall)
-    CallLoads.insert(After);
-  finishInstruction(Stated || Read || (Part & X86_MC::FSP_Last), Frag);
+  // the others the linker may resize but a load. An instruction with a
+  // one-byte distance only ends its fragment too, for its jump's op.
+  static constexpr unsigned LoopOpcodes[] = {X86::LOOPNE, X86::LOOPE, X86::LOOP,
+                                             X86::JRCXZ, X86::JECXZ};
+  unsigned LoopOp = find(LoopOpcodes, Opcode) - std::begin(LoopOpcodes);
+  bool IsLoop = LoopOp != std::size(LoopOpcodes);
+  finishInstruction(Stated || Read || Split || Stack || IsLoop || Formed ||
+                        Temp || (Part & X86_MC::FSP_Last),
+                    Frag);
+  for (Scan &S : Scans)
+    if (!S.To && S.Left) {
+      S.At = getCurrentFragment();
+      S.End = getCurFragSize();
+    }
+  erase_if(Scans, [&](const Scan &S) {
+    bool Done = !S.To && (!S.Left || (!S.FlagsOpen && (S.Dead || !S.Open)));
+    if (Done)
+      finishScan(S);
+    return Done;
+  });
+  // Such an instruction counts in ecx behind a 67 prefix. Where nothing but
+  // that byte comes before its opcode, its wide form may be the dec or the
+  // test of its count and one jcc, but for loope and loopne: where the flags
+  // those write are dead after it and at its target, which the scans from
+  // there prove, the target's at once where it is a label of assembly
+  // behind. Bytes counts the instruction's and the prefixes' before it.
+  if (IsLoop) {
+    unsigned Bytes =
+        After == Frag && Prefixes != -1u ? End - Begin + Prefixes : 0;
+    bool Count32 =
+        LoopOp < 3 && Bytes == 3 && Frag->getContents()[End - 3] == '\x67';
+    getWriter().SpanJumpOps[After] = COFF::SpanOpLoop + LoopOp + 5 * Count32;
+    auto *Ref = Inst.getOperand(0).isExpr()
+                    ? dyn_cast<MCSymbolRefExpr>(Inst.getOperand(0).getExpr())
+                    : nullptr;
+    uint8_t Written = LoopOp == 2 ? 1 : 3;
+    bool Behind = Ref && Ref->getSymbol().getFragment();
+    if (Ref && LoopOp >= 2 && Bytes == 2 + (LoopOp == 4 || Count32) &&
+        (!Behind ||
+         (LabelFlags.lookup(&Ref->getSymbol()) & Written) == Written)) {
+      LoopProofs.push_back(
+          {After,
+           COFF::SpanOpLoopDead + (LoopOp == 2 ? 3 * Count32 : LoopOp - 2),
+           Written, uint8_t(Behind ? 1 : 2), true});
+      Scans.push_back({After, 0, getCurrentFragment(), getCurFragSize()});
+      Scans.back().Loop = LoopProofs.size() - 1;
+      if (!Behind) {
+        Scans.push_back({After, 0, nullptr, 0});
+        Scans.back().To = &Ref->getSymbol();
+        Scans.back().Loop = LoopProofs.size() - 1;
+      }
+    }
+  }
   Last.Load = Load && !Read ? Inst.getOperand(0).getReg() : MCRegister();
   if (Opcode == X86::JCC_1 && Inst.getOperand(0).isExpr()) {
     if (auto *To = dyn_cast<MCSymbolRefExpr>(Inst.getOperand(0).getExpr())) {
       Last.Jcc = &To->getSymbol();
       Last.JccCond = Inst.getOperand(1).getImm();
     }
-  } else if (Over && !getCurrentWinFrameInfo() && !Frag->getFixups().empty() &&
-             X86::getSiteFamily(Frag->getFixups().back().getKind()) ==
-                 COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL) {
+  } else if (Over &&
+             ((Opcode == X86::JMP_1 && In == Frag) ||
+              (!getCurrentWinFrameInfo() && !Frag->getFixups().empty() &&
+               X86::getSiteFamily(Frag->getFixups().back().getKind()) ==
+                   COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL))) {
     Last.Over = Over;
     Last.OverCond = OverCond;
     Last.OverFrag = Frag;
@@ -740,97 +1047,161 @@ void X86WinCOFFStreamer::finishImpl() {
     getContext().reportError(SMLoc(), "load of a pointer for a call is not "
                                       "followed by the call through its "
                                       "register");
-  // A section with no site that moves code the linker only compacts: it
-  // writes a direct call over a load and its call, deletes a jmp to another
-  // section at the section's end, and chooses the width of the jumps layout
-  // leaves to it. Only those fragments are the linker's there; code goes
-  // before a lea or load whose flags are dead only where the code moves.
-  for (MCFragment *F : FlagsSites) {
-    MCSection *Sec = F->getParent();
-    if (MovingSections.contains(Sec))
-      continue;
-    F->setLinkerRelaxable(false);
-    if (none_of(*Sec,
-                [](const MCFragment &G) { return G.isLinkerRelaxable(); }))
-      Sec->setFirstLinkerRelaxable(-1u);
-  }
-  // An instruction that layout relaxes into one taking an absolute address
-  // into a register states its forms here, at its field in the long form,
-  // which it takes where the address needs a relocation, as COFF has no 8-bit
-  // absolute one.
-  for (MCSection &Sec : getAssembler())
-    for (MCFragment &F : Sec) {
-      if (!MCII || F.getKind() != MCFragment::FT_Relaxable)
-        continue;
-      MCInst Long = F.getInst();
-      const MCSubtargetInfo &STI = *F.getSubtargetInfo();
-      getAssembler().getBackend().relaxInstruction(Long, STI);
-      const MCOperand &Imm = Long.getOperand(Long.getNumOperands() - 1);
-      MCValue Value;
-      if (!X86_MC::getAddr32Op(Long.getOpcode()) || !Imm.isExpr() ||
-          !Imm.getExpr()->evaluateAsRelocatable(Value, nullptr) ||
-          !Value.getAddSym() || Value.getSubSym())
-        continue;
-      SmallString<16> Code;
-      SmallVector<MCFixup, 1> Fixups;
-      getAssembler().getEmitter().encodeInstruction(Long, Code, Fixups, STI);
-      for (MCFixup Field : Fixups)
-        if (X86::getSiteFamily(Field.getKind()) ==
-            COFF::IMAGE_REL_LLVM_ADDR32_REG) {
-          Field.setOffset(F.getFixedSize() + Field.getOffset());
-          stateAbsoluteForms(Long, F, Field, STI);
-        }
-    }
+  for (const Scan &S : Scans)
+    finishScan(S);
+  Scans.clear();
+  addMarkerSizes();
+  WinCOFFObjectWriter &W = getWriter();
+  // A fragment the linker may resize holds the most bytes it may take from
+  // it and add to it in any link, which its sites' types state; it is the
+  // linker's where they are not none or code may go before its site. A jump
+  // to a point of its section is the linker's until its layout decides. A
+  // tail jmp to another section is a BRANCH_TAIL; a jmp or jcc to another
+  // section of this name reaches with 8 bits where the linker lays the
+  // target near, so its width is the linker's where at most that reach of
+  // bytes that stay lies between it and either end of its section. A section
+  // whose only sites are such jumps to its own points is no resizable one.
   for (MCSection &Sec : getAssembler()) {
-    if (!MCII || !Sec.isLinkerRelaxable() || MovingSections.contains(&Sec))
+    if (!MCII || !Sec.isLinkerRelaxable() || !Sec.isText())
       continue;
-    MCFragment *Last = nullptr;
-    unsigned First = -1u;
+    bool Sites = false;
     uint64_t After = 0;
     for (MCFragment &F : Sec) {
-      F.setLinkerRelaxable(CallLoads.contains(&F));
+      unsigned Goes = F.getLinkerGoes(), Grows = F.getLinkerGrows();
+      bool CodeBefore = false;
+      for (const MCFixup &Fixup : F.getFixups()) {
+        uint16_t Type = X86::getSiteType(Fixup.getKind());
+        MCValue Value;
+        if (!F.isLinkerRelaxable())
+          break;
+        if (!Type || !Fixup.getValue()->evaluateAsRelocatable(Value, nullptr))
+          continue;
+        // A load's specifier makes it a fused read or the load for a call.
+        uint16_t Spec = Value.getSpecifier();
+        if (Spec &&
+            COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_MEM_LOAD) {
+          if (Spec != X86::S_COFF_FUSED && Spec != X86::S_COFF_LOAD_CALL)
+            continue;
+          Type +=
+              (Spec == X86::S_COFF_FUSED ? COFF::IMAGE_REL_LLVM_FUSED_READ
+                                         : COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL) -
+              COFF::IMAGE_REL_LLVM_MEM_LOAD;
+        }
+        // A load of a pointer the linker does not bind keeps its size.
+        CodeBefore |= COFF::mayPutCodeBefore(Type, Value.getConstant());
+        if (!COFF::relocationMayResizeCode(
+                COFF::IMAGE_FILE_MACHINE_AMD64, Type,
+                Value.getAddSym() ? Value.getAddSym()->getName() : ""))
+          continue;
+        COFF::SiteExtent Site = COFF::getSiteExtent(
+            COFF::IMAGE_FILE_MACHINE_AMD64, Type, Value.getConstant());
+        Goes += Site.Before + Site.After - Site.Shortest;
+        Grows += Site.Longest - Site.Before - Site.After;
+      }
+      bool Jump =
+          F.getKind() == MCFragment::FT_Relaxable
+              ? F.getOpcode() == X86::JMP_1 || F.getOpcode() == X86::JCC_1
+              : W.SpanJumpOps.lookup(&F) >= COFF::SpanOpLoop;
+      bool Away = Jump && F.getKind() == MCFragment::FT_Relaxable &&
+                  jumpsAway(F.getInst(), Sec, false);
+      if (Away && (F.getInst().getFlags() & X86::IP_TAIL_JUMP)) {
+        COFF::SiteExtent Site = COFF::getSiteExtent(
+            COFF::IMAGE_FILE_MACHINE_AMD64, COFF::IMAGE_REL_LLVM_BRANCH_TAIL);
+        Goes += Site.Before + Site.After - Site.Shortest;
+      }
+      F.setLinkerSizes(Goes, Grows);
+      F.setLinkerRelaxable((Jump && !Away && F.isLinkerRelaxable()) || Goes ||
+                           Grows || CodeBefore);
+      Sites |= Goes || Grows || CodeBefore;
+      // A jump not yet relaxed may lose more than its bytes so far.
+      uint64_t Size = F.getKind() == MCFragment::FT_Align ||
+                              F.getKind() == MCFragment::FT_BoundaryAlign
+                          ? F.getFixedSize()
+                          : getAssembler().computeFragmentSize(F);
+      After += Size - std::min<uint64_t>(Size, Goes);
+    }
+    unsigned First = -1u;
+    uint64_t Before = 0;
+    for (MCFragment &F : Sec) {
+      uint64_t Stays = F.getKind() == MCFragment::FT_Align ||
+                               F.getKind() == MCFragment::FT_BoundaryAlign
+                           ? F.getFixedSize()
+                           : getAssembler().computeFragmentSize(F);
+      Stays -= std::min<uint64_t>(Stays, F.getLinkerGoes());
+      After -= Stays;
+      Before += Stays;
+      if (F.getKind() == MCFragment::FT_Relaxable &&
+          (F.getOpcode() == X86::JMP_1 || F.getOpcode() == X86::JCC_1) &&
+          !(F.getInst().getFlags() & X86::IP_TAIL_JUMP) &&
+          (Before <= 128 || After <= 127) &&
+          jumpsAway(F.getInst(), Sec, true)) {
+        COFF::SiteExtent Site = COFF::getSiteExtent(
+            COFF::IMAGE_FILE_MACHINE_AMD64,
+            COFF::IMAGE_REL_LLVM_JUMP32 +
+                (F.getOpcode() == X86::JCC_1
+                     ? COFF::BranchOpJcc + F.getOperands()[1].getImm()
+                     : COFF::BranchOpJmp));
+        F.setLinkerSizes(F.getLinkerGoes() + Site.Before + Site.After -
+                             Site.Shortest,
+                         F.getLinkerGrows());
+        F.setLinkerRelaxable();
+        Sites = true;
+      }
       if (F.isLinkerRelaxable())
         First = std::min(First, F.getLayoutOrder());
-      if (F.getKind() != MCFragment::FT_Data || F.getSize())
-        Last = &F;
-      After += getStays(F);
     }
-    // A jump to another section of this name, and one through a pointer the
-    // linker may bind, reach with 8 bits where the linker lays the target
-    // near, so its width is the linker's where at most that reach stays
-    // between it and the section's end.
-    for (MCFragment &F : Sec) {
-      After -= getStays(F);
-      if (After > 127)
-        continue;
-      bool Far =
-          F.getKind() == MCFragment::FT_Relaxable &&
-                  (F.getOpcode() == X86::JMP_1 || F.getOpcode() == X86::JCC_1)
-              ? jumpsAway(F.getInst(), Sec, true)
-              : isMemJump(F);
-      if (Far) {
-        F.setLinkerRelaxable();
-        First = std::min(First, F.getLayoutOrder());
-      }
+    if (!Sites) {
+      for (MCFragment &F : Sec)
+        F.setLinkerRelaxable(false);
+      First = -1u;
     }
-    // The section ends with a tail jump to another section.
-    bool Tail = Last && any_of(Last->getFixups(), [](const MCFixup &Fixup) {
-                  uint16_t Family = X86::getSiteFamily(Fixup.getKind());
-                  return Family == COFF::IMAGE_REL_LLVM_BRANCH_TAIL ||
-                         Family == COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL;
-                });
-    if (Last && Last->getKind() == MCFragment::FT_Relaxable &&
-        (Last->getInst().getFlags() & X86::IP_TAIL_JUMP))
-      Tail = jumpsAway(Last->getInst(), Sec, false);
-    if (Tail)
-      Last->setLinkerRelaxable();
-    Sec.setFirstLinkerRelaxable(Tail ? std::min(First, Last->getLayoutOrder())
-                                     : First);
-    // A jump to another section may yet be the linker's to narrow.
-    getWriter().Spans[{&Sec, &Sec}];
+    Sec.setFirstLinkerRelaxable(First);
   }
   emitFrames();
   emitWindowsUnwindTables();
+
+  // An exception table whose LEB128 fields measure code the linker resizes
+  // is a section it resizes too: each LEB128 of it is the linker's, so that
+  // its own lengths are spans, and the padding after the first, which the
+  // linker redoes, is stated.
+  for (MCSection &Sec : getAssembler()) {
+    if (!MCII || Sec.getName() != ".xdata")
+      continue;
+    bool Lists = false;
+    for (const MCFragment &F : Sec) {
+      MCValue Value;
+      const MCSymbol *A =
+          F.getKind() == MCFragment::FT_LEB &&
+                  F.getLEBValue().evaluateAsRelocatable(Value, nullptr)
+              ? Value.getAddSym()
+              : nullptr;
+      Lists |= A && A->isInSection() && A->getSection().isLinkerRelaxable() &&
+               A->getSection().isText();
+    }
+    if (!Lists)
+      continue;
+    for (MCFragment &F : Sec) {
+      if (F.getKind() == MCFragment::FT_LEB) {
+        if (!Sec.isLinkerRelaxable())
+          Sec.setFirstLinkerRelaxable(F.getLayoutOrder());
+        F.setLinkerRelaxable();
+      } else if (F.getKind() == MCFragment::FT_Align &&
+                 Sec.isLinkerRelaxable() && !F.hasAlignEmitNops() &&
+                 !F.getAlignFill()) {
+        unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
+                               ? F.getAlignMaxBytesToEmit()
+                               : 0;
+        if (!isUInt<12>(MaxSkip))
+          continue;
+        F.setVarFixups({MCFixup::create(
+            0,
+            MCConstantExpr::create(Log2(F.getAlignment()) | MaxSkip << 9,
+                                   getContext()),
+            getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_ALIGN))});
+        F.setLinkerRelaxable();
+      }
+    }
+  }
 
   MCWinCOFFStreamer::finishImpl();
 }

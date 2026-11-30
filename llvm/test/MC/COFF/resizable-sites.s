@@ -5,9 +5,11 @@
 // RUN: %if aarch64-registered-target %{ llvm-readobj -r --coff-link-records %t.a.o | FileCheck %s --check-prefix=A64 %}
 
 // On Windows Itanium and NT-POSIX each section holds one site between a label
-// and an lea or adr of it: across a site the linker may resize, the address
-// names a label and the section is resizable; across any other the distance is
-// written. A trailing fused read makes an x86-64 section resizable. An ARM64
+// and an lea or adr of it: across a site the linker may resize, the section is
+// resizable and the address is, on x86-64, a span and, on ARM64, names a
+// label; across any other the distance is written. A trailing fused read
+// makes an x86-64 section resizable; a jump to itself reaches in every link
+// and is no site. An ARM64
 // adrp is resizable with the instruction after it, which the linker may fold
 // with it where it is an add, or a load of a word, signed word or doubleword
 // into an integer register, of the address into the adrp's register, its
@@ -20,66 +22,52 @@
 // relocation type then says so, with _FOLD.
 
 // X64: Section ({{[0-9]+}}) .text$jump {
-// X64-NEXT:   0x5 IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0xC IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$jcc {
-// X64-NEXT:   0x5 IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0xC IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$tail {
 // X64-NEXT:   0x1 IMAGE_REL_LLVM_BRANCH_TAIL ext
-// X64-NEXT:   0x8 IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0xF IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$memcall {
 // X64-NEXT:   0x2 IMAGE_REL_LLVM_MEM_CALL __imp_f
-// X64-NEXT:   0x9 IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x10 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$memjump {
 // X64-NEXT:   0x2 IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_f
-// X64-NEXT:   0x9 IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x10 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$memjumpp1 {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_JUMP_TAIL __imp_f
-// X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$load {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_LOAD __imp_f
-// X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$loadrex2 {
 // X64-NEXT:   0x4 IMAGE_REL_LLVM_MEM_LOAD __imp_f
-// X64-NEXT:   0xB IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x12 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$read {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_FUSED_READ __imp_f
-// X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$readrex2 {
 // X64-NEXT:   0x4 IMAGE_REL_LLVM_FUSED_READ __imp_f
-// X64-NEXT:   0xB IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$test {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_FUSED_COMPARE __imp_f
-// X64-NEXT:   0x9 IMAGE_REL_LLVM_JUMP8 $L
-// X64-NEXT:   0xD IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$base {
 // X64-NEXT:   0x0 IMAGE_REL_LLVM_TLS_BASE -
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_LOAD place
 // X64-NEXT:   0x12 IMAGE_REL_LLVM_REL32_INSN place
-// X64-NEXT:   0x19 IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$align {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT:   0x7 IMAGE_REL_LLVM_ALIGN -
-// X64-NEXT:   0xC IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$call {
 // X64-NEXT:   0x1 IMAGE_REL_LLVM_BRANCH32 ext
@@ -92,7 +80,6 @@
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$cell {
 // X64-NEXT:   0x3 IMAGE_REL_LLVM_MEM_LOAD .refptr.f
-// X64-NEXT:   0xA IMAGE_REL_AMD64_SREL32 $L
 // X64-NEXT:   0x11 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // X64-NEXT: }
 // X64-NEXT: Section ({{[0-9]+}}) .text$var {
@@ -113,6 +100,72 @@
 // X64-NEXT: ResizableSection: .text$base (
 // X64-NEXT: ResizableSection: .text$align (
 // X64-NEXT: ResizableSection: .text$cell (
+// X64-NEXT: }
+// X64-NEXT: Group {
+// X64-NEXT: Kind: Spans (0x5)
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$tail (
+// X64-NEXT:   Target: .text$tail (0)
+// X64-NEXT:   0x8 REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$memcall (
+// X64-NEXT:   Target: .text$memcall (0)
+// X64-NEXT:   0x9 REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$memjump (
+// X64-NEXT:   Target: .text$memjump (0)
+// X64-NEXT:   0x9 REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$memjumpp1 (
+// X64-NEXT:   Target: .text$memjumpp1 (0)
+// X64-NEXT:   0xA REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$load (
+// X64-NEXT:   Target: .text$load (0)
+// X64-NEXT:   0xA REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$loadrex2 (
+// X64-NEXT:   Target: .text$loadrex2 (0)
+// X64-NEXT:   0xB REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$read (
+// X64-NEXT:   Target: .text$read (0)
+// X64-NEXT:   0xA REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$readrex2 (
+// X64-NEXT:   Target: .text$readrex2 (0)
+// X64-NEXT:   0xB REL32
+// X64-NEXT: }
+
+// The je after a fused test is always the linker's, short (je, op 5).
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$test (
+// X64-NEXT:   Target: .text$test (0)
+// X64-NEXT:   0x9 JUMP32 51
+// X64-NEXT:   0xD REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$base (
+// X64-NEXT:   Target: .text$base (0)
+// X64-NEXT:   0x19 REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$align (
+// X64-NEXT:   Target: .text$align (0)
+// X64-NEXT:   0xC REL32
+// X64-NEXT: }
+// X64-NEXT: Spans {
+// X64-NEXT:   Field: .text$cell (
+// X64-NEXT:   Target: .text$cell (0)
+// X64-NEXT:   0xA REL32
+// X64-NEXT: }
 // X64-NEXT: }
 
 // A64: Section ({{[0-9]+}}) .text$add {

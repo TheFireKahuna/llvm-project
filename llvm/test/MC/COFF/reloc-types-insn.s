@@ -55,9 +55,10 @@
   rep; data16; movl t(%rip), %eax
 
 // A 64-bit load of a symbol plus an offset, after an immediate of 0x48,
-// states its register: MEM_LOAD_OFF, 0x8380 for rax.
+// states its register: MEM_LOAD_OFF, 0x8380 for rax, plus 64 as the
+// cmpxchg after it writes every flag.
 // CHECK:      Offset: 0x4C
-// CHECK-NEXT: Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33664)
+// CHECK-NEXT: Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33728)
   movb $0x48, %al
   movq t+8(%rip), %rax
 

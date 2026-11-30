@@ -18,7 +18,7 @@
 // assembler says in the flags of the object's link records that it checked
 // them. The linker may delete a read, so the section that holds one is
 // listed as resizable and no distance across one is the assembler's: a jump
-// over one has a relocation, and so has a lea of a label beyond one.
+// over one is a span, and so is a lea of a label beyond one.
 
 // CHECK:      Section ({{[0-9]+}}) .text {
 // CHECK-NEXT:   0x3 IMAGE_REL_LLVM_FUSED_READ __imp_f
@@ -26,25 +26,36 @@
 // CHECK-NEXT:   0x15 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // CHECK-NEXT:   0x20 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // CHECK-NEXT:   0x2A IMAGE_REL_LLVM_FUSED_READ __imp_f
-// CHECK-NEXT:   0x2F IMAGE_REL_LLVM_JUMP8
 // CHECK-NEXT:   0x33 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // CHECK-NEXT:   0x43 IMAGE_REL_LLVM_FUSED_READ __imp_f
 // CHECK-NEXT:   0x4D IMAGE_REL_LLVM_FUSED_COMPARE __imp_f
-// CHECK-NEXT:   0x53 IMAGE_REL_LLVM_JUMP8
 // CHECK-NEXT: }
 // CHECK-NEXT: Section ({{[0-9]+}}) .text$r {
 // CHECK-NEXT:   0x3 IMAGE_REL_LLVM_FUSED_READ __imp_f
-// CHECK-NEXT:   0xA IMAGE_REL_AMD64_SREL32
 // CHECK-NEXT: }
 // CHECK:      ResizableSection: .text (
 // CHECK-NEXT: ResizableSection: .text$r (
+// CHECK:      Kind: Spans (0x5)
+// CHECK-NEXT: Spans {
+// CHECK-NEXT:   Field: .text (
+// CHECK-NEXT:   Target: .text (0)
+// CHECK-NEXT:   0x2F JUMP32 92
+// CHECK-NEXT:   0x53 JUMP32 52
+// CHECK-NEXT: }
+// CHECK-NEXT: Spans {
+// CHECK-NEXT:   Field: .text$r (
+// CHECK-NEXT:   Target: .text$r (0)
+// CHECK-NEXT:   0xA REL32
+// CHECK-NEXT: }
 // CHECK:      Flags: 0x8
 
 // The field of a fused read holds twice the length of the instruction after
 // it, with its prefixes, plus one where that transfers control or may fuse
 // with a branch that does, or zero where no instruction is seen to follow,
-// under the bit that says that a test after the read leaves its flags dead.
-// DIS:      48 8b 35 04 00 00 00   movq
+// under the bit that says the flags are dead at the read: a xor writes them
+// all, a return written by hand proves nothing, and nor does a fused test,
+// which the linker may delete.
+// DIS:      48 8b 35 24 00 00 00   movq
 // DIS-NEXT: 31 c0                  xorl %eax, %eax
 // DIS-NEXT: d5 48 8b 05 03 00 00 00 movq
 // DIS-NEXT: c3                     retq

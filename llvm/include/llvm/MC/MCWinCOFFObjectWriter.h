@@ -9,6 +9,7 @@
 #ifndef LLVM_MC_MCWINCOFFOBJECTWRITER_H
 #define LLVM_MC_MCWINCOFFOBJECTWRITER_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -111,22 +112,14 @@ public:
   /// The labels of the fused markers in order, by which markers at one offset
   /// are told apart.
   std::vector<const MCSymbol *> FusedMarkers;
-  /// The fields, by fragment and offset, of the ARM64 adds whose type states
-  /// that the next instruction alone reads them (COFF::getFoldType).
-  DenseSet<std::pair<const MCFragment *, uint32_t>> FoldedParts;
+  /// The ARM64 fields, by fragment and offset, whose relocation has the
+  /// type that states the instruction at it, in place of the native one.
+  DenseMap<std::pair<const MCFragment *, uint32_t>, uint16_t> StatedTypes;
   /// The SiteForms group's entries as they are written, and their index.
   SmallString<0> SiteForms;
   StringMap<unsigned> SiteFormIndex;
   /// The index of the SiteForms entry \p Entry, an encoded form.
   unsigned addSiteForm(StringRef Entry);
-
-  /// A dispatch through a jump table: its branch, table, base and load, and
-  /// the count and type of its entries.
-  struct SwitchTable {
-    const MCSymbol *Symbols[4];
-    uint64_t Count, Type, Flags;
-  };
-  std::vector<SwitchTable> SwitchTables;
 
   /// A span: the offset of its field, its COFF::SpanKind and operand.
   struct Span {
@@ -134,16 +127,43 @@ public:
     unsigned Kind;
     int64_t Operand;
   };
-  /// The spans by the section of their fields and the code section they
-  /// depend on. A code section with a list of its own is one the linker only
-  /// compacts, where a span states every value a span can.
+  /// The spans by the section of their fields and the section they measure.
   MapVector<std::pair<const MCSection *, const MCSection *>,
             SmallVector<Span, 0>>
       Spans;
-  bool statesSpans(const MCSection &Sec) const;
   /// States the field of \p Fixup in \p F as a span over \p Code.
   void addSpan(const MCFragment &F, const MCFixup &Fixup, const MCSection &Code,
                unsigned Kind, int64_t Operand = 0);
+  /// The COFF::SpanJump32 op of the jump that ends a fragment, where the
+  /// instruction does not state it: one with a one-byte distance only, and a
+  /// jmp that the jcc rel8 directly before it jumps over, the two being one
+  /// jump. A jmp through a pointer that such a jcc jumps over is here too,
+  /// and an ARM64 b that the branch of a short reach directly before it
+  /// jumps over, by SpanOpPair plus that branch's op.
+  DenseMap<const MCFragment *, unsigned> SpanJumpOps;
+
+  /// A jump that ends a fragment of a section the linker may resize, to a
+  /// point of that section: the distance its field holds; the bytes it loses
+  /// as its shortest form; the operand of its SpanJump32 span where the
+  /// linker chooses its form; the bits of the distance its shortest form
+  /// holds; whether it has that form; and whether it is the linker's
+  /// whatever its distance.
+  struct SectionJump {
+    MCFragment *F;
+    const MCSymbol *To;
+    int64_t Value, Own;
+    unsigned Operand, Reach;
+    bool Short, Always, Stated = false;
+  };
+  /// Decides, once the layout is done, which of a section's \p Jumps are the
+  /// linker's: one in its shortest form is final where it holds with every
+  /// site between it and its target at its longest and all padding the
+  /// linker redoes at its most, and one in a longer form where the shortest
+  /// would not hold with every site between at its shortest. A jump that is
+  /// the linker's counts as a site between the points of the others, so the
+  /// sites are the least fixed point. Adds the sizes of each such jump to
+  /// its fragment, and leaves the fragments of the rest the assembler's.
+  void stateJumps(MutableArrayRef<SectionJump> Jumps);
 
   /// Of a section with loops that a cache line keeps: the places 0, 16, 32
   /// and 48 bytes into a line (bits 0 to 3) the assembler bars it from, and

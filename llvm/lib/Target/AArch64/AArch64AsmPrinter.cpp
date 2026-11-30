@@ -2082,8 +2082,6 @@ void AArch64AsmPrinter::LowerJumpTableDest(llvm::MCStreamer &OutStreamer,
   int JTIdx = MI.getOperand(4).getIndex();
   int Size = AArch64FI->getJumpTableEntrySize(JTIdx);
 
-  emitJumpTableLoadLabel(JTIdx);
-
   // This has to be first because the compression pass based its reachability
   // calculations on the start of the JumpTableDest instruction.
   auto Label =
