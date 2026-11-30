@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 // What code runs before it observes an address of a delay-loaded DLL whose
-// gate still holds its thunk. The caller has pushed x30 and, above it, the
-// address of the DLL's list, which __llvm_delay_resolve binds. Every
-// register, the flags and the floating-point status are as the caller left
-// them when this returns, but x30, which the caller reloads.
+// gate still holds its thunk. The caller has pushed x30, which it reloads,
+// under the address an unwinder resumes at. The word 32 bytes before where
+// this returns holds the distance, from the word's own end, of the DLL's
+// list, which __llvm_delay_resolve binds. Every register, the flags and the
+// floating-point status are as the caller left them when this returns.
 
 #if defined(__aarch64__)
 
@@ -62,7 +63,10 @@ __llvm_delay_ensure:
   mrs x17, fpsr
   stp x16, x17, [sp, #144]
   vector stp
-  ldr x0, [x29, #24]
+  ldr x0, [x29, #8]
+  ldursw x1, [x0, #-32]
+  add x0, x0, x1
+  sub x0, x0, #28
   bl __llvm_delay_resolve
   vector ldp
   ldp x16, x17, [sp, #144]
