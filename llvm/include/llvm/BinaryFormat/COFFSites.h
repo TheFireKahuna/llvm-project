@@ -751,6 +751,18 @@ constexpr IndexSite getIndexSite(uint16_t Machine, uint64_t Fact) {
           AMD64 || (Fact & SiteFactIndexFirstArm),
           !AMD64 && (Fact & SiteFactIndexSecondArm)};
 }
+constexpr uint64_t makeIndexSite(uint16_t Machine, const IndexSite &S) {
+  ChainStep First = getIndexSite(Machine, S.Word).Step;
+  unsigned Refine = S.Step == ChainStep::Second   ? 3
+                    : S.Step == ChainStep::Select ? 2
+                                                  : S.Step != First;
+  return S.Word | (S.ViaFirst ? SiteFactViaFirst : 0) |
+         Refine << SiteFactIndexStepShift |
+         (Machine != IMAGE_FILE_MACHINE_AMD64 && S.FirstArm
+              ? SiteFactIndexFirstArm
+              : 0) |
+         (S.SecondArm ? SiteFactIndexSecondArm : 0);
+}
 
 /// SiteFactThreadPointer: bits 0-4 the register, bits 5-13 the SiteForms
 /// entry that is the instruction with that register in the place of the one

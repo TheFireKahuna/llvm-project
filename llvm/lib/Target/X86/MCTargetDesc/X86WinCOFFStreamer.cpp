@@ -38,36 +38,15 @@ namespace {
 class X86WinCOFFStreamer : public MCWinCOFFStreamer {
   Win64EH::UnwindEmitter EHStreamer;
 
-  // The field of a fused read, whose value the next instruction completes.
-  struct PendingField {
-    MCFragment *Frag = nullptr;
-    size_t Fixup = 0;
-    // The bytes of the prefix-only instructions after the load.
-    size_t Prefixes = 0;
-  };
-  // What the last instruction leaves for the next, only set where MCII is.
-  struct {
-    // The bytes of the prefix-only instructions that end where it ended, -1u
-    // where a label is among them, whether one that a direct jump may not
-    // drop is among them, and whether they are addr32 alone.
-    unsigned PrefixRun = 0;
-    bool PrefixKept = false, Addr32 = false;
-    // A fused test whose je or jne is due.
-    bool Test = false;
-    // The register of a load of a pointer for the call due, and of one that
-    // is no fused read.
-    MCRegister CallLoad, Load;
-    PendingField Field;
-  } Last;
+  // The prefix-only instructions that end where the last instruction ended,
+  // -1u where a label is among them.
+  unsigned PrefixRun = 0;
   bool mayDeleteJump();
   using MCWinCOFFStreamer::addSiteForm;
   unsigned addSiteForm(const MCInst &I, uint64_t Piece, int64_t Disp,
                        const MCSubtargetInfo &STI);
   MCInst getMemInst(unsigned Opcode, MCRegister Reg, MCRegister Base,
                     unsigned Flags) const;
-  void stateAbsoluteForms(const MCInst &Inst, MCFragment &F,
-                          const MCFixup &Field, const MCSubtargetInfo &STI,
-                          MCRegister Temp = MCRegister());
   FusedSiteForm getFusedSiteForm(const MCInst &Inst, const MCSubtargetInfo &STI,
                                  const PendingMarker &Site,
                                  unsigned RegOp) override;
@@ -78,23 +57,12 @@ public:
                      std::unique_ptr<MCObjectWriter> OW)
       : MCWinCOFFStreamer(C, std::move(AB), std::move(CE), std::move(OW)) {
     if (C.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
-        C.getTargetTriple().isX86_64()) {
+        C.getTargetTriple().isX86_64())
       MCII.reset(getTheX86_64Target().createMCInstrInfo());
-      // The wide form: two loads, the rotate and the key's xor.
-      TlsBaseInsts = 4;
-      FusedForms[size_t(COFF::FusedUse::Add)] =
-          "lea of a constant directly after the load of a pointer";
-      FusedForms[size_t(COFF::FusedUse::Access)] =
-          "load or store through a register alone";
-      FusedForms[size_t(COFF::FusedUse::Index)] =
-          "use of the word of a record that its fact states";
-      FusedForms[size_t(COFF::FusedUse::Test)] =
-          "test of a 64-bit register against itself";
-    }
   }
 
   void reset() override {
-    Last = {};
+    PrefixRun = 0;
     MCWinCOFFStreamer::reset();
   }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
@@ -104,16 +72,6 @@ public:
   void emitCVFPOData(const MCSymbol *ProcSym, SMLoc Loc) override;
   void finishImpl() override;
 };
-
-// Adds \p States to the value of \p Fixup, whose field states its site.
-static void addToField(MCFixup &Fixup, uint64_t States, MCContext &Ctx) {
-  Fixup =
-      MCFixup::create(Fixup.getOffset(),
-                      MCBinaryExpr::createAdd(
-                          Fixup.getValue(), MCConstantExpr::create(States, Ctx),
-                          Ctx, Fixup.getLoc()),
-                      Fixup.getKind(), Fixup.isPCRel());
-}
 
 // The SiteForms entry of \p I as the emitter encodes it: its bytes up to its
 // first fixup's 32-bit field, that field as \p Piece with \p Disp and the
@@ -289,89 +247,6 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   return Form;
 }
 
-// States the forms the linker writes for \p Inst where it cannot give it its
-// absolute address, which \p Field of \p F holds: the operation reading the
-// address from the linker's word, or pushing that word, and for a 64-bit mov
-// also its lea; or the load of the word of the address's symbol into \p Temp,
-// a register free at the site, and the instruction through \p Temp with the
-// rest of the address.
-void X86WinCOFFStreamer::stateAbsoluteForms(const MCInst &Inst, MCFragment &F,
-                                            const MCFixup &Field,
-                                            const MCSubtargetInfo &STI,
-                                            MCRegister Temp) {
-  uint16_t Type = getCOFFSiteType(Field.getKind());
-  const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
-  MCValue Target;
-  if (!Field.getValue()->evaluateAsRelocatable(Target, nullptr) ||
-      !Target.getAddSym() || Target.getSubSym())
-    return;
-  MCRegister Reg = Inst.getOperand(0).isReg() ? Inst.getOperand(0).getReg()
-                   : Desc.implicit_uses().empty()
-                       ? MCRegister()
-                       : MCRegister(Desc.implicit_uses()[0]);
-  unsigned Flags = Inst.getFlags() & X86::IP_USE_REX2;
-  MCSymbol *At = getContext().createTempSymbol();
-  getAssembler().registerSymbol(*At);
-  At->setFragment(&F);
-  At->setOffset(Field.getOffset());
-  unsigned Forms[] = {~0u, ~0u};
-  if (COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_ADDR64_REG) {
-    Forms[0] =
-        addSiteForm(getMemInst(X86::MOV64rm, Reg, X86::RIP, Flags),
-                    COFF::SiteFormWordPCRel32, Target.getConstant(), STI);
-    Forms[1] = addSiteForm(getMemInst(X86::LEA64r, Reg, X86::RIP, Flags),
-                           COFF::SiteFormPCRel32, Target.getConstant(), STI);
-  } else if (!Temp) {
-    Forms[0] =
-        addSiteForm(getMemInst(X86_MC::getAddr32Op(Inst.getOpcode())->Load, Reg,
-                               X86::RIP, Flags),
-                    COFF::SiteFormWordPCRel32, Target.getConstant(), STI);
-  } else {
-    // A mov of al to rax is that of its width through the register; any
-    // other adds the register to its memory operand, as its base or index.
-    MCInst Then(Inst);
-    unsigned Tail = 0;
-    if (COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS) {
-      static constexpr unsigned Loads[] = {X86::MOV8rm, X86::MOV16rm,
-                                           X86::MOV32rm, X86::MOV64rm};
-      static constexpr unsigned Stores[] = {X86::MOV8mr, X86::MOV16mr,
-                                            X86::MOV32mr, X86::MOV64mr};
-      unsigned Log2 = (Type - COFF::IMAGE_REL_LLVM_ADDR64_MOFFS) >> 1 & 3;
-      Then = Desc.mayStore()
-                 ? getMemInst(Stores[Log2], Desc.implicit_uses()[0], Temp, 0)
-                 : getMemInst(Loads[Log2], Desc.implicit_defs()[0], Temp, 0);
-    } else {
-      int Mem = X86II::getMemoryOperandIdx(Desc);
-      Then.getOperand(Mem + (Then.getOperand(Mem + X86::AddrBaseReg).getReg()
-                                 ? X86::AddrIndexReg
-                                 : X86::AddrBaseReg))
-          .setReg(Temp);
-      Tail = COFF::getSiteField(Type, COFF::SiteField::After);
-    }
-    Then.getOperand(X86II::getMemoryOperandIdx(MCII->get(Then.getOpcode())) +
-                    X86::AddrDisp) = MCOperand::createImm(Target.getConstant());
-    SmallString<24> Code;
-    SmallVector<MCFixup, 2> Fixups;
-    MCCodeEmitter &Emitter = getAssembler().getEmitter();
-    Emitter.encodeInstruction(getMemInst(X86::MOV64rm, Temp, X86::RIP, 0), Code,
-                              Fixups, STI);
-    size_t Load = Code.size();
-    Emitter.encodeInstruction(Then, Code, Fixups, STI);
-    SiteFormPiece Pieces[] = {
-        {COFF::SiteFormWordInsn, COFF::IMAGE_REL_AMD64_REL32,
-         StringRef(Code.data(), Load)},
-        {COFF::SiteFormBytes, 0,
-         StringRef(Code).slice(Load, Code.size() - Tail)},
-        {COFF::SiteFormTail, Tail, {}}};
-    Forms[0] = addSiteForm(ArrayRef(Pieces).take_front(Tail ? 3 : 2));
-  }
-  // The linker writes the instruction as it is or in one of its forms, so
-  // the fragment the instruction ends is one whose size the linker chooses.
-  for (unsigned Form : Forms)
-    if (Form != ~0u)
-      getWriter().SiteFacts.push_back({At, COFF::SiteFactForm, Form});
-}
-
 // A jmp may be deleted outside an unwind frame, and where it ends an
 // epilogue whose unwinder is right with the jmp gone: version 2's, whose
 // distances are relocations, and version 1's where the epilogue is one
@@ -430,60 +305,45 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   MCFragment *Frag = getCurrentFragment();
   size_t Begin = getCurFragSize();
   // The bytes that may prefix it: the prefix-only instructions directly
-  // before it, unknown where a label is among them or after bytes that no
-  // instruction stated.
-  unsigned Run = Labeled && Last.PrefixRun ? -1u : Last.PrefixRun;
+  // before it in its fragment, unknown where a label is among them or after
+  // bytes that no instruction stated.
+  unsigned Run = Labeled && PrefixRun ? -1u : PrefixRun;
   unsigned Prefixes = Follows ? Run : Begin || Run ? -1u : 0;
+  if (Prefixes > Begin)
+    Prefixes = -1u;
+  // Whether a prefix that a direct jump may not drop is among them, and a
+  // segment override but CS.
+  bool KeptPrefix = false, Segment = false;
+  for (char Byte :
+       Frag->getContents().take_back(Prefixes == -1u ? 0 : Prefixes)) {
+    KeptPrefix |= is_contained(X86::KeptPrefixes, uint8_t(Byte));
+    Segment |= is_contained({0x26, 0x36, 0x3e, 0x64, 0x65}, uint8_t(Byte));
+  }
   uint32_t DeadAt = std::exchange(Dead, 0);
 
   unsigned Flags = Inst.getFlags();
-  // A fused site is one unit to padding, which goes before its marker.
-  unsigned Part = X86_MC::FSP_None;
-  // The je or jne that alone reads a fused test follows it and keeps its
-  // relocation; the load for a call is followed by the call through it.
-  if (Last.Test) {
-    if (Opcode == X86::JCC_1 && Follows &&
-        (Inst.getOperand(1).getImm() == X86::COND_E ||
-         Inst.getOperand(1).getImm() == X86::COND_NE)) {
-      Part = X86_MC::FSP_Last;
-    } else {
-      Ctx.reportError(Inst.getLoc(),
-                      "fused test is not followed by a je or jne");
-    }
-    Last.Test = false;
-  }
-  if (Last.CallLoad) {
-    if (Opcode == X86::CALL64r && Follows && !Labeled && !Inst.getFlags() &&
-        Inst.getOperand(0).getReg() == Last.CallLoad)
-      Part = X86_MC::FSP_Last;
-    else
-      Ctx.reportError(Inst.getLoc(), "load of a pointer for a call is not "
-                                     "followed by the call through its "
-                                     "register");
-    Last.CallLoad = MCRegister();
-  }
+  // A fused site is one unit to padding, which goes before its marker. The
+  // je or jne of a fused test, which keeps its relocation, and the call of a
+  // load for one are its second instruction.
+  uint16_t PrevFamily = COFF::getRelocFamily(Prev.Type);
+  unsigned Part = Follows && is_contained({COFF::IMAGE_REL_LLVM_FUSED_TEST,
+                                           COFF::IMAGE_REL_LLVM_FUSED_TEST_P1,
+                                           COFF::IMAGE_REL_LLVM_FUSED_COMPARE,
+                                           COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL},
+                                          PrevFamily)
+                      ? X86_MC::FSP_Last
+                      : X86_MC::FSP_None;
   unsigned RegOp;
   COFF::FusedUse Use = X86::getFusedUse(Inst, Desc, RegOp);
   selectFusedIndex(Inst, Use, RegOp);
-  // A fused add is the lea of a constant to the register the load before it
-  // wrote.
-  if (Use == COFF::FusedUse::Add &&
-      (!Follows || Last.Load != Inst.getOperand(0).getReg()))
-    Use = COFF::FusedUse::None;
   // A marked site is one instruction, and with its jcc two for a test.
-  if (const PendingMarker *Site = getFusedSite(); Site && Use == Site->Use) {
-    Last.Test = Use == COFF::FusedUse::Test;
-    Part = X86_MC::FSP_First | (Last.Test ? 0 : X86_MC::FSP_Last);
-  }
-  // The compare of a pointer through rip with zero, and the 64-bit load of
-  // one: a fused test or read where its specifier says so, a load for a call,
-  // and a load the linker may resize where it binds the pointer, which only
-  // its name tells.
-  bool IsCmp = (Opcode == X86::CMP64mi8 || Opcode == X86::CMP64mi32) &&
-               Inst.getOperand(X86::AddrBaseReg).getReg() == X86::RIP &&
-               !Inst.getOperand(X86::AddrSegmentReg).getReg() &&
-               Inst.getOperand(X86::AddrNumOperands).isImm() &&
-               !Inst.getOperand(X86::AddrNumOperands).getImm();
+  if (const PendingMarker *Site = getFusedSite(); Site && Use == Site->Use)
+    Part = X86_MC::FSP_First |
+           (Use == COFF::FusedUse::Test ? 0 : X86_MC::FSP_Last);
+  // The compare of a pointer with zero, and the 64-bit load of one: a fused
+  // test or read where its specifier says so, and a load for a call. The
+  // object writer reports a specifier on any other form.
+  bool IsCmp = Opcode == X86::CMP64mi8;
   bool IsLoad = Opcode == X86::MOV64rm;
   const MCOperand *Disp =
       IsCmp || IsLoad ? &Inst.getOperand(IsLoad + X86::AddrDisp) : nullptr;
@@ -494,30 +354,18 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   bool IsTest = IsCmp && Pointer && Spec == X86::S_COFF_FUSED;
   IsLoad = IsLoad && Pointer;
   bool Read = IsLoad && Spec == X86::S_COFF_FUSED;
-  bool Rip =
-      IsLoad && Inst.getOperand(1 + X86::AddrBaseReg).getReg() == X86::RIP;
-  MCRegister ForCall = IsLoad && Spec == X86::S_COFF_LOAD_CALL
-                           ? Inst.getOperand(0).getReg()
-                           : MCRegister();
-  bool Stated =
-      ForCall ||
-      (Rip && COFF::isBoundPointerName(Pointer->getSymbol().getName()));
-  const MCSymbol *Load =
-      Read || (IsLoad && Spec == X86::S_None && Rip &&
-               !Inst.getOperand(1 + X86::AddrSegmentReg).getReg())
-          ? &Pointer->getSymbol()
-          : nullptr;
-  if (IsTest || ForCall) {
-    Last.Test |= IsTest;
+  bool ForCall = IsLoad && Spec == X86::S_COFF_LOAD_CALL;
+  if (IsTest || ForCall)
     Part = X86_MC::FSP_First;
-  }
 
   if (Prefixes)
     Flags |=
         (Prefixes <= 15 ? Prefixes << X86::IP_PREFIX_BYTES_SHIFT
                         : unsigned(X86::IP_AFTER_UNKNOWN)) |
-        (Last.PrefixKept ? unsigned(X86::IP_PREFIX_KEPT) : 0) |
-        (Prefixes == 1 && Last.Addr32 ? unsigned(X86::IP_AFTER_ADDR32) : 0);
+        (KeptPrefix ? unsigned(X86::IP_PREFIX_KEPT) : 0) |
+        (Prefixes == 1 && Frag->getContents().back() == '\x67'
+             ? unsigned(X86::IP_AFTER_ADDR32)
+             : 0);
   if ((Opcode == X86::JMP_1 || Opcode == X86::JMP64m) &&
       STI.hasFeature(X86::Is64Bit) && mayDeleteJump())
     Flags |= X86::IP_TAIL_JUMP;
@@ -555,32 +403,31 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   size_t End = getCurFragSize();
   bool IsPrefix = X86II::isPrefix(Desc.TSFlags);
   // The field of a fused read holds twice the length of the instruction seen
-  // to follow it, plus one where that transfers control or may fuse with a
-  // branch, unless its segment override is not CS, which the linker's CS
-  // overrides would contradict.
-  if (Last.Field.Frag) {
-    bool Kept = Follows && After == Frag &&
-                !is_contained({X86::SS_PREFIX, X86::DS_PREFIX, X86::ES_PREFIX,
-                               X86::FS_PREFIX, X86::GS_PREFIX},
-                              Opcode);
-    if (Kept && IsPrefix) {
-      Last.Field.Prefixes += End - Begin;
-    } else if (Kept && X86_MC::determinePaddingPrefix(Inst, *MCII, STI) ==
-                   X86::CS_Encoding) {
-      bool Transfers = Desc.isBranch() || Desc.isCall() || Desc.isReturn() ||
-                       X86::classifyFirstOpcodeInMacroFusion(Opcode) !=
-                           X86::FirstMacroFusionInstKind::Invalid;
-      addToField(Last.Field.Frag->getFixups()[Last.Field.Fixup],
-                 (Last.Field.Prefixes + End - Begin) << 1 | Transfers, Ctx);
-    }
-    if (!Kept || !IsPrefix)
-      Last.Field.Frag = nullptr;
+  // to follow it, its prefix-only instructions included, plus one where it
+  // transfers control or may fuse with a branch, unless a segment override
+  // but CS is among them or on it, which the linker's CS overrides would
+  // contradict.
+  if (PrevFamily == COFF::IMAGE_REL_LLVM_FUSED_READ && !IsPrefix && Follows &&
+      Prefixes != -1u && !Segment && After == Frag &&
+      X86_MC::determinePaddingPrefix(Inst, *MCII, STI) == X86::CS_Encoding) {
+    bool Transfers = Desc.isBranch() || Desc.isCall() || Desc.isReturn() ||
+                     X86::classifyFirstOpcodeInMacroFusion(Opcode) !=
+                         X86::FirstMacroFusionInstKind::Invalid;
+    MCFixup &Field = Prev.Frag->getFixups()[Prev.Fixup];
+    Field = MCFixup::create(
+        Field.getOffset(),
+        MCBinaryExpr::createAdd(
+            Field.getValue(),
+            MCConstantExpr::create((Prefixes + End - Begin) << 1 | Transfers,
+                                   Ctx),
+            Ctx, Field.getLoc()),
+        Field.getKind(), Field.isPCRel());
   }
   // The markers are fixups where the instruction begins, past any padding.
   // The instruction's site is its first fixup after them. That of a fused
   // read the next instruction completes. The forms of an absolute address are
   // stated here, with those through a register that assembly states free
-  // there, and code may go before a site whose type says so.
+  // there.
   MCFragment *In = Frag->getSize() > Begin ? Frag : After;
   size_t From = In == Frag ? Begin : 0;
   checkFused(Inst, STI, Use, RegOp, Read || IsTest, false, *In, From);
@@ -601,59 +448,106 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
       (COFF::isAbsoluteSite(Type) ||
        !(Target.getAddSym()->isInSection() &&
          &Target.getAddSym()->getSection() == In->getParent()));
-  // Of a memory operand at the address, one register at most is added to it,
-  // of 64 bits, with no segment's base. A register that assembly states dead
-  // at the site but the stack pointer, which moves, may hold the linker's
-  // word of the address.
-  int Mem = X86II::getMemoryOperandIdx(Desc);
-  unsigned Free = DeadAt & 0xFFEF;
-  bool Temp =
-      Free && Named && !Prefixes && isInt<32>(Target.getConstant()) &&
-      (Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS ||
-       (Family == COFF::IMAGE_REL_LLVM_ADDR32_INSN && Mem >= 0 &&
-        !Inst.getOperand(Mem + X86::AddrSegmentReg).getReg() &&
-        !(Inst.getOperand(Mem + X86::AddrBaseReg).getReg() &&
-          Inst.getOperand(Mem + X86::AddrIndexReg).getReg()) &&
-        !X86_MC::is32BitMemOperand(Inst, Mem)));
-  if (Family == COFF::IMAGE_REL_LLVM_FUSED_READ)
-    Last.Field = {In, Site};
-  // The linker may put the call of a guard that waits before an instruction
-  // that reads a symbol of another section, which it then ends a fragment
-  // with.
-  bool Guarded = Named && COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_AMD64,
-                                             Type, COFF::RelocFlag::Waits);
-  // An instruction that states forms of other sizes ends its fragment for the
-  // linker.
-  bool Formed = Temp || Family == COFF::IMAGE_REL_LLVM_ADDR32_REG ||
-                Family == COFF::IMAGE_REL_LLVM_ADDR32_PUSH ||
-                Family == COFF::IMAGE_REL_LLVM_ADDR64_REG;
-  MCRegister Through;
-  const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
-  if (Temp)
-    for (MCPhysReg Reg : MRI.getRegClass(X86::GR64RegClassID))
-      if (!Through && MRI.getEncodingValue(Reg) == countr_zero(Free))
-        Through = Reg;
-  if (Formed)
-    stateAbsoluteForms(Inst, *In, In->getFixups()[Site], STI, Through);
-  // A site of several instructions ends with its last; the emitter states
-  // the others the linker may resize but a load. An instruction with a
-  // one-byte distance only ends its fragment too, its jump in its type.
-  bool IsLoop = is_contained(
-      {X86::LOOPNE, X86::LOOPE, X86::LOOP, X86::JRCXZ, X86::JECXZ}, Opcode);
-  finishInstruction(Stated || Read || Guarded || IsLoop || Formed ||
-                        COFF::mayPutCodeBefore(Type, Target.getConstant()) ||
-                        (Part & X86_MC::FSP_Last),
-                    Frag);
-  Last.Load = Load && !Read ? Inst.getOperand(0).getReg() : MCRegister();
-  // A prefix-only instruction is one byte, which a direct jump may drop
-  // unless it is fs, gs, an operand or address size, lock or rep.
-  uint8_t Byte =
-      getCurFragSize() ? getCurrentFragment()->getContents().back() : 0;
-  Last.PrefixKept = IsPrefix && ((Prefixes && Last.PrefixKept) ||
-                                 is_contained(X86::KeptPrefixes, Byte));
-  Last.Addr32 = IsPrefix && !Prefixes && Byte == 0x67;
-  Last.PrefixRun = !IsPrefix ? 0 : Prefixes == -1u ? Prefixes : Prefixes + 1;
-  Last.CallLoad = ForCall;
+  // Where the linker cannot give the instruction its absolute address, it
+  // writes one of the forms the instruction's row says it has, reading the
+  // address from the linker's word of it: a 64-bit mov's load and lea; the
+  // operation on the word, or its push; or the load of the word into a
+  // register that assembly states dead at the site, but the stack pointer,
+  // which moves, and the instruction through that register with the rest of
+  // the address. A mov of al to rax is then that of its width through the
+  // register; any other adds the register to its memory operand, as its base
+  // or index, where that has one register at most, of 64 bits, and no
+  // segment's base.
+  if (Named && COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_AMD64, Type,
+                                  COFF::RelocFlag::Forms)) {
+    MCRegister Reg = Inst.getOperand(0).isReg() ? Inst.getOperand(0).getReg()
+                     : Desc.implicit_uses().empty()
+                         ? MCRegister()
+                         : MCRegister(Desc.implicit_uses()[0]);
+    unsigned Rex2 = Inst.getFlags() & X86::IP_USE_REX2;
+    int64_t Disp = Target.getConstant();
+    int Mem = X86II::getMemoryOperandIdx(Desc);
+    unsigned Free = Prefixes || !isInt<32>(Disp) ? 0 : DeadAt & 0xFFEF;
+    MCRegister Temp;
+    const MCRegisterInfo &MRI = *Ctx.getRegisterInfo();
+    for (MCPhysReg R : MRI.getRegClass(X86::GR64RegClassID))
+      if (Free && !Temp && MRI.getEncodingValue(R) == countr_zero(Free))
+        Temp = R;
+    bool Through =
+        Temp &&
+        (Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS ||
+         (Family == COFF::IMAGE_REL_LLVM_ADDR32_INSN && Mem >= 0 &&
+          !Inst.getOperand(Mem + X86::AddrSegmentReg).getReg() &&
+          !(Inst.getOperand(Mem + X86::AddrBaseReg).getReg() &&
+            Inst.getOperand(Mem + X86::AddrIndexReg).getReg()) &&
+          !X86_MC::is32BitMemOperand(Inst, Mem)));
+    unsigned Forms[] = {~0u, ~0u};
+    if (Family == COFF::IMAGE_REL_LLVM_ADDR64_REG) {
+      Forms[0] = addSiteForm(getMemInst(X86::MOV64rm, Reg, X86::RIP, Rex2),
+                             COFF::SiteFormWordPCRel32, Disp, STI);
+      Forms[1] = addSiteForm(getMemInst(X86::LEA64r, Reg, X86::RIP, Rex2),
+                             COFF::SiteFormPCRel32, Disp, STI);
+    } else if (Family == COFF::IMAGE_REL_LLVM_ADDR32_REG ||
+               Family == COFF::IMAGE_REL_LLVM_ADDR32_PUSH) {
+      Forms[0] = addSiteForm(
+          getMemInst(X86_MC::getAddr32Op(Opcode)->Load, Reg, X86::RIP, Rex2),
+          COFF::SiteFormWordPCRel32, Disp, STI);
+    } else if (Through) {
+      MCInst Then(Inst);
+      unsigned Tail = 0;
+      if (Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS) {
+        static constexpr unsigned Loads[] = {X86::MOV8rm, X86::MOV16rm,
+                                             X86::MOV32rm, X86::MOV64rm};
+        static constexpr unsigned Stores[] = {X86::MOV8mr, X86::MOV16mr,
+                                              X86::MOV32mr, X86::MOV64mr};
+        unsigned Log2 = COFF::getSiteField(Type, COFF::SiteField::Width);
+        Then = Desc.mayStore()
+                   ? getMemInst(Stores[Log2], Desc.implicit_uses()[0], Temp, 0)
+                   : getMemInst(Loads[Log2], Desc.implicit_defs()[0], Temp, 0);
+      } else {
+        Then.getOperand(Mem + (Then.getOperand(Mem + X86::AddrBaseReg).getReg()
+                                   ? X86::AddrIndexReg
+                                   : X86::AddrBaseReg))
+            .setReg(Temp);
+        Tail = COFF::getSiteField(Type, COFF::SiteField::After);
+      }
+      Then.getOperand(X86II::getMemoryOperandIdx(MCII->get(Then.getOpcode())) +
+                      X86::AddrDisp) = MCOperand::createImm(Disp);
+      SmallString<24> Code;
+      SmallVector<MCFixup, 2> Fixups;
+      MCCodeEmitter &Emitter = getAssembler().getEmitter();
+      Emitter.encodeInstruction(getMemInst(X86::MOV64rm, Temp, X86::RIP, 0),
+                                Code, Fixups, STI);
+      size_t Load = Code.size();
+      Emitter.encodeInstruction(Then, Code, Fixups, STI);
+      SiteFormPiece Pieces[] = {
+          {COFF::SiteFormWordInsn, COFF::IMAGE_REL_AMD64_REL32,
+           StringRef(Code.data(), Load)},
+          {COFF::SiteFormBytes, 0,
+           StringRef(Code).slice(Load, Code.size() - Tail)},
+          {COFF::SiteFormTail, Tail, {}}};
+      Forms[0] = addSiteForm(ArrayRef(Pieces).take_front(Tail ? 3 : 2));
+    }
+    MCSymbol *At = nullptr;
+    for (unsigned Form : Forms) {
+      if (Form == ~0u)
+        continue;
+      if (!At) {
+        At = Ctx.createTempSymbol();
+        getAssembler().registerSymbol(*At);
+        At->setFragment(In);
+        At->setOffset(In->getFixups()[Site].getOffset());
+      }
+      getWriter().SiteFacts.push_back({At, COFF::SiteFactForm, Form});
+    }
+  }
+  // A site of two instructions ends with its second. A prefix-only
+  // instruction is part of the next, which pairs with the one before it.
+  auto Before = Prev;
+  finishInstruction(Inst, Part & X86_MC::FSP_Last, Frag);
+  if (IsPrefix && Follows)
+    Prev = Before;
+  PrefixRun = !IsPrefix ? 0 : Prefixes == -1u ? Prefixes : Prefixes + 1;
 }
 
 void X86WinCOFFStreamer::emitWinEHHandlerData(SMLoc Loc) {
@@ -685,13 +579,6 @@ void X86WinCOFFStreamer::emitCVFPOData(const MCSymbol *ProcSym, SMLoc Loc) {
 }
 
 void X86WinCOFFStreamer::finishImpl() {
-  if (Last.Test)
-    getContext().reportError(SMLoc(),
-                             "fused test is not followed by a je or jne");
-  if (Last.CallLoad)
-    getContext().reportError(SMLoc(), "load of a pointer for a call is not "
-                                      "followed by the call through its "
-                                      "register");
   if (MCII) {
     Win64EH::pinFrameSections(*this);
     getWriter().stateResizableCode();

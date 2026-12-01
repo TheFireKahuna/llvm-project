@@ -1810,8 +1810,34 @@ static bool isPaired(const MCFragment &F) {
              : COFF::getJumpOver(Type);
 }
 
-void WinCOFFObjectWriter::stateResizableCode() {
+uint16_t WinCOFFObjectWriter::getSiteType(const MCFixup &Fixup,
+                                          MCValue &Value) {
+  MCFixupKind Kind = Fixup.getKind();
+  bool Marker = mc::isRelocRelocation(Kind);
+  if ((!Marker && !getCOFFSiteType(Kind)) ||
+      !Fixup.getValue()->evaluateAsRelocatable(Value, nullptr))
+    return 0;
+  if (!Marker)
+    return getCOFFSiteType(Kind);
+  uint16_t Type = getCOFFRelocType(Kind);
+  return COFF::getRelocFamilyIndex(Type) >= 0 ? Type + Value.getConstant()
+                                              : Type;
+}
+
+bool WinCOFFObjectWriter::isSite(uint16_t Type, const MCValue &Value,
+                                 const MCSection &Sec) const {
   uint16_t Machine = TargetObjectWriter->getMachine();
+  const MCSymbol *A = Value.getAddSym();
+  // A jump to a point of its own section is the linker's only where the
+  // section resizes for another site.
+  bool Away = !A || !A->isInSection() || &A->getSection() != &Sec;
+  return COFF::mayPutCodeBefore(Type, Value.getConstant()) ||
+         (Away && COFF::hasRelocFlag(Machine, Type, COFF::RelocFlag::Waits)) ||
+         (COFF::relocationMayResizeCode(Machine, Type, A ? A->getName() : "") &&
+          (Away || COFF::getRelocFamily(Type) != COFF::IMAGE_REL_LLVM_JUMP));
+}
+
+void WinCOFFObjectWriter::stateResizableCode() {
   // A fragment whose instruction the linker may write in a stated form is a
   // site.
   SmallPtrSet<const MCFragment *, 16> Marked;
@@ -1838,36 +1864,12 @@ void WinCOFFObjectWriter::stateResizableCode() {
       });
       bool Site = Marked.contains(&F), Keep = Site;
       for (const MCFixup &Fixup : Fixups) {
-        uint16_t Type = getCOFFSiteType(Fixup.getKind());
-        uint16_t Family = COFF::getRelocFamily(Type);
         MCValue Value;
-        if (!Candidate)
-          break;
-        if (!Fixup.getValue()->evaluateAsRelocatable(Value, nullptr))
-          continue;
-        const MCSymbol *A = Value.getAddSym();
-        // A marker states its type in its kind, a family's member in its
-        // constant, and its site ends the fragment.
-        if (mc::isRelocRelocation(Fixup.getKind())) {
-          Type = getCOFFRelocType(Fixup.getKind());
-          if (COFF::getRelocFamilyIndex(Type) >= 0)
-            Type += Value.getConstant();
-          Site |= COFF::relocationMayResizeCode(Machine, Type,
-                                                A ? A->getName() : "");
-          Keep |= Site;
-          continue;
-        }
-        if (!Type)
-          continue;
-        bool Away = !A || !A->isInSection() || &A->getSection() != &Sec;
-        bool Guarded =
-            Away && COFF::hasRelocFlag(Machine, Type, COFF::RelocFlag::Waits);
-        bool Jump = Family == COFF::IMAGE_REL_LLVM_JUMP;
-        Site |= COFF::mayPutCodeBefore(Type, Value.getConstant()) || Guarded ||
-                (COFF::relocationMayResizeCode(Machine, Type,
-                                               A ? A->getName() : "") &&
-                 (Away || !Jump));
-        Keep |= Site || (Jump && !isPaired(F));
+        uint16_t Type = Candidate ? getSiteType(Fixup, Value) : 0;
+        Site |= Type && isSite(Type, Value, Sec);
+        Keep |= Site || (COFF::getRelocFamily(Type) ==
+                             COFF::IMAGE_REL_LLVM_JUMP &&
+                         !isPaired(F));
       }
       Sites |= Site;
       if (Candidate && Keep) {

@@ -38,24 +38,6 @@ namespace {
 
 class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
   Win64EH::ARM64UnwindEmitter EHStreamer;
-  // The last instruction where it is an adrp, or the add of a part of an
-  // offset, which the linker may fold with the next or delete: its fixup, and
-  // whether assembly states that the next alone reads what the add writes.
-  struct {
-    MCFragment *Frag = nullptr;
-    uint32_t Word = 0;
-    uint16_t Type = 0;
-    size_t Fixup = 0;
-    bool OnlyNextReads = false;
-  } First;
-  // The last instruction where it is a fused read: the pointer it loads, the
-  // register it writes, and whether it and the adrp directly before it, with
-  // no label between them, may be one instruction.
-  struct {
-    const MCSymbol *Pointer = nullptr;
-    MCRegister Reg;
-    bool Paired = false;
-  } LastRead;
 
   FusedSiteForm getFusedSiteForm(const MCInst &Inst, const MCSubtargetInfo &STI,
                                  const PendingMarker &Site,
@@ -66,29 +48,10 @@ public:
                          std::unique_ptr<MCCodeEmitter> CE,
                          std::unique_ptr<MCObjectWriter> OW)
       : MCWinCOFFStreamer(C, std::move(AB), std::move(CE), std::move(OW)) {
-    if (C.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
+    if (C.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
       MCII.reset(getTheAArch64leTarget().createMCInstrInfo());
-      // The wide form: the place's adrp and ldr, the word's ldr, the key's
-      // adrp and ldr, and the eor.
-      TlsBaseInsts = 6;
-      FusedForms[size_t(COFF::FusedUse::Call)] = "blr";
-      FusedForms[size_t(COFF::FusedUse::Jump)] = "br";
-      FusedForms[size_t(COFF::FusedUse::Access)] =
-          "load or store with an offset that is a number";
-      FusedForms[size_t(COFF::FusedUse::Index)] =
-          "use of the word of a record that its fact states";
-      FusedForms[size_t(COFF::FusedUse::Test)] =
-          "cbz or cbnz of a 64-bit register";
-      FusedForms[size_t(COFF::FusedUse::Add)] =
-          "64-bit add of an unshifted immediate";
-    }
   }
 
-  void reset() override {
-    First = {};
-    LastRead = {};
-    MCWinCOFFStreamer::reset();
-  }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
   void emitValueImpl(const MCExpr *Value, unsigned Size, SMLoc Loc) override;
   void emitWinEHHandlerData(SMLoc Loc) override;
@@ -107,36 +70,11 @@ static constexpr std::pair<uint16_t, uint16_t> FoldableParts[] = {
     {AArch64::S_DTPREL_LO12, COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A},
     {AArch64::S_TPREL_LO12, COFF::IMAGE_REL_LLVM_TPOFF_LOW12A}};
 
-// Whether \p Next, directly after the add \p Add of a part of an offset of
-// type \p Type, reads the add's register as its base and alone reads what
-// the add wrote, as COFF::getFoldType states: an add or a load into that
-// register, or with \p OnlyNextReads any add or access that neither stores
-// the register nor indexes by it.
-static bool readsPartAlone(uint16_t Type, uint32_t Add, uint32_t Next,
-                           bool OnlyNextReads) {
-  bool High = Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A ||
-              Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A;
-  bool Lone = Type == COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A ||
-              Type == COFF::IMAGE_REL_LLVM_TPOFF_LOW12A;
-  uint32_t Reg = Add & 31;
-  if ((Add & 0xffc00000) != (High ? 0x91400000u : 0x91000000u) || Reg == 31)
-    return false;
-  bool IsAdd = (Next & 0xffc003e0) == (0x91000000 | Reg << 5);
-  bool IsAccess = (Next & 0x3b0003e0) == (0x39000000 | Reg << 5);
-  bool IsIndexed = (Next & 0x3b200fe0) == (0x38200800 | Reg << 5);
-  if (High ? !IsAdd && !IsAccess
-           : !IsAccess && !IsIndexed && !(Lone && IsAdd))
-    return false;
-  // A load or store of an integer register, which a zero in bits 22 and 23
-  // makes a store; a prefetch loads nothing.
-  uint32_t Opc = Next >> 22 & 3;
-  bool Integer = !IsAdd && !(Next & 0x04000000);
-  bool Load = Integer && Opc && !(Next >> 30 == 3 && Opc == 2);
-  if ((Integer && !Opc && (Next & 31) == Reg) ||
-      (IsIndexed && (Next >> 16 & 31) == Reg))
-    return false;
-  return ((IsAdd || Load) && (Next & 31) == Reg) || OnlyNextReads;
-}
+// The add and the loads that the linker may make one adr or one literal load
+// with the adrp before them, numbered as COFF::FoldKind numbers them, and the
+// loads as COFF::Arm64AccessKind does.
+static constexpr unsigned LiteralForms[] = {AArch64::ADDXri, AArch64::LDRWui,
+                                            AArch64::LDRXui, AArch64::LDRSWui};
 
 // The marker states of an access how it holds its offset, of a record's word
 // which word it loads, of a test cbz or cbnz, and of an index its form, read
@@ -157,12 +95,13 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
   getAssembler().getEmitter().encodeInstruction(Inst, Code, Fixups, STI);
   uint32_t Word = support::endian::read32le(Code.data()),
            Top = Word & 0xffc00000;
-  // The site directly follows the read of its register, which so follows
-  // its adrp, with no label among the three but the site's marker's: only
-  // the adrp before the site gives the site its register.
-  bool Own = Site.Pointer && LastRead.Pointer == Site.Pointer && Follows &&
-             !Labeled && LastRead.Reg == Inst.getOperand(RegOp).getReg() &&
-             LastRead.Paired;
+  // The site directly follows the read of its register, which is one
+  // instruction with its adrp, with no label among the three but the site's
+  // marker's: only the adrp before the site gives the site its register.
+  bool Own = Follows && !Labeled &&
+             Prev.Type == COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
+                              unsigned(COFF::FoldKind::Read) &&
+             Prev.Reg == Inst.getOperand(RegOp).getReg();
   switch (Site.Use) {
   case COFF::FusedUse::Test:
     Form.Type = Opcode == AArch64::CBNZX ? COFF::IMAGE_REL_LLVM_FUSED_TEST_NZ
@@ -186,13 +125,11 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
                                       Site.IndexedRead);
       break;
     }
-    // An ldr of a word, a doubleword or a signed word, which have a literal
-    // form, at an unsigned offset; or an ldp or stp at a signed offset, but
+    // A load with a literal form; or an ldp or stp at a signed offset, but
     // stgp, whose offset counts tag granules.
+    unsigned Load = find(LiteralForms, Opcode) - std::begin(LiteralForms);
     COFF::Arm64AccessKind Kind =
-        Top == 0xb9400000   ? COFF::Arm64AccessKind::LoadW
-        : Top == 0xf9400000 ? COFF::Arm64AccessKind::LoadX
-        : Top == 0xb9800000 ? COFF::Arm64AccessKind::LoadSW
+        Load && Load < std::size(LiteralForms) ? COFF::Arm64AccessKind(Load)
         : (Word & 0x3b800000) == 0x29000000 && Top != 0x69000000
             ? COFF::Arm64AccessKind::Pair
             : COFF::Arm64AccessKind::Scaled;
@@ -254,13 +191,11 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // linker lays it.
   getCurrentSectionOnly()->ensureMinAlignment(Align(4));
   SaveAndRestore Line(LineLabel, true);
-  // The code emitter states the instructions the linker may resize but a
-  // pair and a fused jump that it may delete, which this does.
+  // A pair, and a fused jump that the linker may delete, are this
+  // streamer's to state.
   bool Tail = false, Read = false;
   COFF::FusedUse Use = COFF::FusedUse::None;
   unsigned RegOp = 0;
-  bool OnlyNext = std::exchange(OnlyNextReads, false);
-  const MCSymbol *ReadOf = nullptr;
   beginInstruction();
   scope_exit Emitted([&] {
     if (!MCII)
@@ -269,14 +204,71 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     ArrayRef<char> Code = F->getContents();
     uint32_t Word =
         Code.size() < 4 ? 0 : support::endian::read32le(Code.end() - 4);
+    // An adr, a 64-bit literal ldr and an adrp with an offset that the low
+    // parts after it hold reach an import's address through the linker's
+    // word of it: the word's adrp and ldr into their register, then an adr's
+    // add of its offset. Only code written by hand reaches an import so, as
+    // the compiler reaches one through its pointer.
+    unsigned Opcode = Inst.getOpcode();
+    MCValue Target;
+    bool Names =
+        (Opcode == AArch64::ADR || Opcode == AArch64::LDRXl ||
+         Opcode == AArch64::ADRP) &&
+        Inst.getOperand(1).isExpr() &&
+        !isa<MCSpecifierExpr>(Inst.getOperand(1).getExpr()) &&
+        Inst.getOperand(1).getExpr()->evaluateAsRelocatable(Target, nullptr) &&
+        Target.getAddSym() && !Target.getSubSym();
+    int64_t Offset = Opcode == AArch64::LDRXl ? 0 : Target.getConstant();
+    if (Names && Inst.getLoc().isValid() && !F->getFixups().empty() &&
+        F->getFixups().back().getOffset() + 4 == Code.size() &&
+        (Opcode == AArch64::ADRP ? Offset > 0 && Offset < 4096
+                                 : isUInt<12>(Offset))) {
+      MCRegister Reg = Inst.getOperand(0).getReg();
+      SmallString<12> Words;
+      SmallVector<MCFixup, 1> Fixups;
+      MCCodeEmitter &Emitter = getAssembler().getEmitter();
+      Emitter.encodeInstruction(
+          MCInstBuilder(AArch64::ADRP).addReg(Reg).addImm(0), Words, Fixups,
+          STI);
+      Emitter.encodeInstruction(
+          MCInstBuilder(AArch64::LDRXui).addReg(Reg).addReg(Reg).addImm(0),
+          Words, Fixups, STI);
+      Emitter.encodeInstruction(MCInstBuilder(AArch64::ADDXri)
+                                    .addReg(Reg)
+                                    .addReg(Reg)
+                                    .addImm(Offset)
+                                    .addImm(0),
+                                Words, Fixups, STI);
+      SiteFormPiece Pieces[] = {
+          {COFF::SiteFormWordInsn, COFF::IMAGE_REL_ARM64_PAGEBASE_REL21,
+           StringRef(Words).substr(0, 4)},
+          {COFF::SiteFormWordInsn, COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L,
+           StringRef(Words).substr(4, 4)},
+          {COFF::SiteFormBytes, 0, StringRef(Words).substr(8, 4)}};
+      MCSymbol *At = getContext().createTempSymbol();
+      getAssembler().registerSymbol(*At);
+      At->setFragment(F);
+      At->setOffset(F->getFixups().back().getOffset());
+      getWriter().SiteFacts.push_back(
+          {At, COFF::SiteFactForm,
+           addSiteForm(ArrayRef(Pieces).take_front(
+               Opcode == AArch64::ADR && Offset ? 3 : 2))});
+    }
     // The part of an offset that the instruction holds.
     const MCSpecifierExpr *Part = nullptr;
     for (const MCOperand &MO : Inst)
       if (MO.isExpr() && !Part)
         Part = dyn_cast<MCSpecifierExpr>(MO.getExpr());
     // The instruction directly after an adrp or such an add, with nothing
-    // between them.
-    bool After = First.Frag && Follows && F == BeginFrag;
+    // between them, which held the address's other part.
+    bool After = Follows && F == BeginFrag &&
+                 (Prev.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21 ||
+                  COFF::getFoldType(Prev.Type) != Prev.Type);
+    MCFixup *High = After ? &Prev.Frag->getFixups()[Prev.Fixup] : nullptr;
+    uint32_t First = After ? support::endian::read32le(
+                                 Prev.Frag->getContents().data() +
+                                 High->getOffset())
+                           : 0;
     bool Fold = false;
     // The instructions of a thread-local base site, all but its last still
     // to come, are the site's, which its own type states whole.
@@ -290,139 +282,107 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                        : nullptr;
     MCValue A, B;
     bool Same =
-        After && Low &&
-        First.Frag->getFixups()[First.Fixup].getValue()->evaluateAsRelocatable(
-            A, nullptr) &&
+        After && Low && High->getValue()->evaluateAsRelocatable(A, nullptr) &&
         Low->getValue()->evaluateAsRelocatable(B, nullptr) && A.getAddSym() &&
         A.getAddSym() == B.getAddSym() && !A.getSubSym() && !B.getSubSym() &&
         A.getConstant() == B.getConstant();
-    if (After && First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21) {
+    if (After && Prev.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21) {
       // add Xd, Xd, #lo12, or ldr Wd, ldrsw Xd or ldr Xd, [Xd, #lo12], of the
       // address whose page the adrp of Xd holds: the two are one site, which
       // may be one adr or literal load and which the adrp's type states
       // whole, a load of a pointer that its type states a fused read as one.
       // A label between them is a way to the second alone, whose place in
       // its fragment the first's going would change.
-      uint32_t Reg = First.Word & 31;
-      uint32_t Op = (Word & ~0x3ffc00u) ^ (Reg << 5 | Reg);
+      uint32_t Reg = First & 31;
+      unsigned Kind =
+          find(LiteralForms, Inst.getOpcode()) - std::begin(LiteralForms);
       Fold = !InSite && !Labeled && Same && Reg != 31 &&
-             (Op == 0x91000000 || Op == 0xb9400000 || Op == 0xb9800000 ||
-              Op == 0xf9400000);
-      Stated =
-          COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
-          unsigned(Op == 0x91000000   ? COFF::FoldKind::Add
-                   : Op == 0xb9400000 ? COFF::FoldKind::LoadW
-                   : Op == 0xb9800000 ? COFF::FoldKind::LoadSW
-                   : COFF::getRelocFamily(getCOFFSiteType(Low->getKind())) ==
-                           COFF::IMAGE_REL_LLVM_FUSED_READ
-                       ? COFF::FoldKind::Read
-                       : COFF::FoldKind::LoadX);
-    } else if (After && readsPartAlone(First.Type, First.Word, Word,
-                                       First.OnlyNextReads)) {
-      // After a high part the instruction holds the low part of the same
-      // offset.
-      unsigned LowPart = First.Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A
-                             ? unsigned(AArch64::S_SECREL_LO12)
-                         : First.Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A
-                             ? unsigned(AArch64::S_TPREL_LO12_NC)
-                             : 0;
-      Fold = !LowPart || (Part && Part->getSpecifier() == LowPart && Same);
-      Stated = COFF::getFoldType(First.Type);
+             Kind < std::size(LiteralForms) &&
+             (Word & 0x3ff) == (Reg << 5 | Reg) &&
+             (Kind || !Inst.getOperand(3).getImm());
+      Stated = COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
+               (Kind == unsigned(COFF::FoldKind::LoadX) && Fold &&
+                        COFF::getRelocFamily(getCOFFSiteType(
+                            Low->getKind())) == COFF::IMAGE_REL_LLVM_FUSED_READ
+                    ? unsigned(COFF::FoldKind::Read)
+                    : Kind);
+    } else if (After) {
+      // After the add of a part of an offset into Xd, an instruction that
+      // reads Xd as its base and alone reads what the add wrote, as
+      // COFF::getFoldType states: an add or a load into Xd, or where assembly
+      // states that it alone reads Xd, any add or access that neither stores
+      // Xd nor indexes by it. After a high part it holds the low part of the
+      // same offset.
+      bool High = Prev.Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A ||
+                  Prev.Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A;
+      bool Lone = Prev.Type == COFF::IMAGE_REL_LLVM_DTPOFF_LOW12A ||
+                  Prev.Type == COFF::IMAGE_REL_LLVM_TPOFF_LOW12A;
+      uint32_t Reg = First & 31;
+      bool IsAdd = (Word & 0xffc003e0) == (0x91000000 | Reg << 5);
+      bool IsAccess = (Word & 0x3b0003e0) == (0x39000000 | Reg << 5);
+      bool IsIndexed = (Word & 0x3b200fe0) == (0x38200800 | Reg << 5);
+      // A load or store of an integer register, which a zero in bits 22 and
+      // 23 makes a store; a prefetch loads nothing.
+      uint32_t Opc = Word >> 22 & 3;
+      bool Integer = !IsAdd && !(Word & 0x04000000);
+      bool Load = Integer && Opc && !(Word >> 30 == 3 && Opc == 2);
+      unsigned LowPart =
+          !High ? 0
+          : Prev.Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A
+              ? unsigned(AArch64::S_SECREL_LO12)
+              : unsigned(AArch64::S_TPREL_LO12_NC);
+      Fold = (First & 0xffc00000) == (High ? 0x91400000u : 0x91000000u) &&
+             Reg != 31 &&
+             (High ? IsAdd || IsAccess
+                   : IsAccess || IsIndexed || (Lone && IsAdd)) &&
+             !(Integer && !Opc && (Word & 31) == Reg) &&
+             !(IsIndexed && (Word >> 16 & 31) == Reg) &&
+             (((IsAdd || Load) && (Word & 31) == Reg) || Prev.OnlyNextReads) &&
+             (!LowPart || (Part && Part->getSpecifier() == LowPart && Same));
+      Stated = COFF::getFoldType(Prev.Type);
     }
+    auto Held = Prev;
     if (Fold) {
-      MCFixup &Field = First.Frag->getFixups()[First.Fixup];
-      Field = MCFixup::create(Field.getOffset(), Field.getValue(), Stated,
-                              Field.isPCRel());
-      if (First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21)
+      *High = MCFixup::create(High->getOffset(), High->getValue(), Stated,
+                              High->isPCRel());
+      if (Held.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21)
         *Low = MCFixup::create(
             Low->getOffset(), MCConstantExpr::create(0, getContext()), FK_NONE);
     }
     // The markers follow the instruction's own fixups.
     size_t Fields = F->getFixups().size();
     checkFused(Inst, STI, Use, RegOp, Read, Tail, *F, Code.size() - 4);
-    finishInstruction(Tail || Fold, Fold ? First.Frag : nullptr);
-    bool Paired = Fold && First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
-    First = {};
-    LastRead = {};
-    if (ReadOf)
-      LastRead = {ReadOf, Inst.getOperand(0).getReg(), Paired};
-    uint16_t Type = 0;
-    if (Inst.getOpcode() == AArch64::ADRP)
-      Type = COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
-    else if (Inst.getOpcode() == AArch64::ADDXri && Part)
+    finishInstruction(Inst, Fold, Fold ? Held.Frag : nullptr);
+    // The next instruction pairs with a pair by its first instruction's
+    // fixup, and with an adrp or the add of a part of an offset by its own.
+    if (Fold) {
+      Prev.Frag = Held.Frag;
+      Prev.Fixup = Held.Fixup;
+      Prev.Type = Stated;
+    }
+    uint16_t Type = Inst.getOpcode() == AArch64::ADRP
+                        ? COFF::IMAGE_REL_ARM64_PAGEBASE_REL21
+                        : 0;
+    if (Inst.getOpcode() == AArch64::ADDXri && Part)
       for (auto [Spec, PartType] : FoldableParts)
         if (Part->getSpecifier() == Spec)
           Type = PartType;
-    if (Type && Fields)
-      First = {F, Word, Type, Fields - 1, OnlyNext};
-    // An adr, a 64-bit literal ldr and an adrp with an offset that the low
-    // parts after it hold reach an import's address through the linker's
-    // word of it: the word's adrp and ldr into their register, then an adr's
-    // add of its offset. Only code written by hand reaches an import so, as
-    // the compiler reaches one through its pointer.
-    unsigned Opcode = Inst.getOpcode();
-    MCValue Target;
-    if (!Inst.getLoc().isValid() ||
-        (Opcode != AArch64::ADR && Opcode != AArch64::LDRXl &&
-         Opcode != AArch64::ADRP) ||
-        F->getFixups().empty() ||
-        F->getFixups().back().getOffset() + 4 != Code.size() ||
-        !Inst.getOperand(1).isExpr() ||
-        isa<MCSpecifierExpr>(Inst.getOperand(1).getExpr()) ||
-        !Inst.getOperand(1).getExpr()->evaluateAsRelocatable(Target,
-                                                             nullptr) ||
-        !Target.getAddSym() || Target.getSubSym())
-      return;
-    int64_t Offset = Opcode == AArch64::LDRXl ? 0 : Target.getConstant();
-    if (Opcode == AArch64::ADRP ? Offset <= 0 || Offset >= 4096
-                                : !isUInt<12>(Offset))
-      return;
-    MCRegister Reg = Inst.getOperand(0).getReg();
-    SmallString<12> Words;
-    SmallVector<MCFixup, 1> Fixups;
-    MCCodeEmitter &Emitter = getAssembler().getEmitter();
-    Emitter.encodeInstruction(
-        MCInstBuilder(AArch64::ADRP).addReg(Reg).addImm(0), Words, Fixups,
-        STI);
-    Emitter.encodeInstruction(
-        MCInstBuilder(AArch64::LDRXui).addReg(Reg).addReg(Reg).addImm(0),
-        Words, Fixups, STI);
-    Emitter.encodeInstruction(MCInstBuilder(AArch64::ADDXri)
-                                  .addReg(Reg)
-                                  .addReg(Reg)
-                                  .addImm(Offset)
-                                  .addImm(0),
-                              Words, Fixups, STI);
-    SiteFormPiece Pieces[] = {
-        {COFF::SiteFormWordInsn, COFF::IMAGE_REL_ARM64_PAGEBASE_REL21,
-         StringRef(Words).substr(0, 4)},
-        {COFF::SiteFormWordInsn, COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L,
-         StringRef(Words).substr(4, 4)},
-        {COFF::SiteFormBytes, 0, StringRef(Words).substr(8, 4)}};
-    MCSymbol *At = getContext().createTempSymbol();
-    getAssembler().registerSymbol(*At);
-    At->setFragment(F);
-    At->setOffset(F->getFixups().back().getOffset());
-    getWriter().SiteFacts.push_back(
-        {At, COFF::SiteFactForm,
-         addSiteForm(ArrayRef(Pieces).take_front(
-             Opcode == AArch64::ADR && Offset ? 3 : 2))});
+    if (Type && Fields) {
+      Prev.Frag = F;
+      Prev.Fixup = Fields - 1;
+      Prev.Type = Type;
+    }
   });
   if (MCII) {
-    // A 64-bit ldr of a pointer loads it, and is a fused read where its
-    // relocation states so.
-    const MCSymbol *Load = nullptr;
+    // A fused read is a 64-bit ldr of a pointer.
     for (const MCOperand &MO : Inst) {
       auto *SE =
           MO.isExpr() ? dyn_cast<MCSpecifierExpr>(MO.getExpr()) : nullptr;
-      if (!SE || (SE->getSpecifier() != AArch64::S_FUSED_LO12 &&
-                  SE->getSpecifier() != AArch64::S_LO12))
+      if (!SE || SE->getSpecifier() != AArch64::S_FUSED_LO12)
         continue;
-      auto *Pointer = dyn_cast<MCSymbolRefExpr>(SE->getSubExpr());
-      Read = SE->getSpecifier() == AArch64::S_FUSED_LO12;
-      if (Inst.getOpcode() == AArch64::LDRXui && Pointer)
-        Load = &Pointer->getSymbol();
-      else if (Read)
+      Read = true;
+      if (Inst.getOpcode() != AArch64::LDRXui ||
+          !isa<MCSymbolRefExpr>(SE->getSubExpr()))
         getContext().reportError(Inst.getLoc(),
                                  "fused read is not a 64-bit ldr of a pointer");
     }
@@ -432,8 +392,6 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     const PendingMarker *Site = getFusedSite();
     Tail = Site && Site->Use == COFF::FusedUse::Jump && Use == Site->Use &&
            !getCurrentWinFrameInfo();
-    if (Read)
-      ReadOf = Load;
   }
 
   // On Windows Itanium and NT-POSIX the relocation type of a b states whether

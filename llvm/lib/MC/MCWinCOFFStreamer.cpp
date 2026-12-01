@@ -524,9 +524,23 @@ static uint16_t getMachine(const MCContext &Context) {
                                               : COFF::IMAGE_FILE_MACHINE_ARM64;
 }
 
-// What a fused site is called, by how it reads its register.
-static const char *const FusedKinds[] = {"",    "",       "call",  "jump",
-                                         "add", "access", "index", "test"};
+// What a fused site is called, by how it reads its register, and the
+// instruction it is at on AMD64 and on ARM64.
+static constexpr struct {
+  const char *Kind, *AMD64, *ARM64;
+} FusedForms[] = {
+    {"", "", ""},
+    {"", "", ""},
+    {"call", "", "blr"},
+    {"jump", "", "br"},
+    {"add", "lea of a constant directly after the load of a pointer",
+     "64-bit add of an unshifted immediate"},
+    {"access", "load or store through a register alone",
+     "load or store with an offset that is a number"},
+    {"index", "use of the word of a record that its fact states",
+     "use of the word of a record that its fact states"},
+    {"test", "test of a 64-bit register against itself",
+     "cbz or cbnz of a 64-bit register"}};
 
 // Whether the marker at \p Offset, which \p Site receives, is a label at
 // offset \p Size of \p F.
@@ -559,11 +573,13 @@ unsigned MCWinCOFFStreamer::addSiteForm(ArrayRef<SiteFormPiece> Pieces) {
 void MCWinCOFFStreamer::reportMisplacedFusedSite(const PendingMarker &Site) {
   getContext().reportError(
       Site.Loc,
-      Twine("fused ") + FusedKinds[size_t(Site.Use)] +
+      Twine("fused ") + FusedForms[size_t(Site.Use)].Kind +
           (COFF::relocationNamesNoSymbol(getMachine(getContext()), Site.Type)
                ? " is not at a "
                : " does not name a pointer at a ") +
-          FusedForms[size_t(Site.Use)]);
+          (getMachine(getContext()) == COFF::IMAGE_FILE_MACHINE_AMD64
+               ? FusedForms[size_t(Site.Use)].AMD64
+               : FusedForms[size_t(Site.Use)].ARM64));
 }
 
 void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
@@ -576,7 +592,7 @@ void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
   From->getParent()->setFirstLinkerRelaxable(
       MCSection::UndecidedLinkerRelaxable);
   for (MCFragment *F = From;; F = F->getNext()) {
-    for (MCFixup &Fixup : F->getFixups())
+    for (MCFixup &Fixup : concat<MCFixup>(F->getFixups(), F->getVarFixups()))
       Fixup.setLinkerRelaxable();
     if (F == Last)
       break;
@@ -586,33 +602,62 @@ void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
 
 void MCWinCOFFStreamer::beginInstruction() {
   BeginFrag = getCurrentFragment();
+  BeginFixups = BeginFrag->getFixups().size();
+  BeginFacts = getWriter().SiteFacts.size();
   Follows = getInstEnd() == std::pair(BeginFrag, getCurFragSize());
   Labeled = std::exchange(Labels, 0);
 }
 
-void MCWinCOFFStreamer::finishInstruction(bool Resizable, MCFragment *From) {
+void MCWinCOFFStreamer::finishInstruction(const MCInst &Inst, bool Resizable,
+                                          MCFragment *From) {
+  // The fixups the instruction emitted follow those its first fragment held,
+  // and a fragment whose size layout chooses holds only its own. The next
+  // instruction pairs with its last. It ends a site where one states a site
+  // or a jump, as the writer decides once the section is complete, and where
+  // forms of it are stated.
+  WinCOFFObjectWriter &W = getWriter();
+  Prev = {nullptr, 0, 0,
+          Inst.getNumOperands() && Inst.getOperand(0).isReg()
+              ? Inst.getOperand(0).getReg()
+              : MCRegister(),
+          std::exchange(OnlyNextReads, false)};
+  for (MCFragment *F = BeginFrag;; F = F->getNext()) {
+    bool Var = !F->getVarFixups().empty();
+    ArrayRef<MCFixup> Fixups = Var ? F->getVarFixups() : F->getFixups();
+    for (size_t I = F == BeginFrag && !Var ? BeginFixups : 0;
+         I != Fixups.size(); ++I) {
+      MCValue Value;
+      Prev.Frag = F;
+      Prev.Fixup = I;
+      Prev.Type = W.getSiteType(Fixups[I], Value);
+      Resizable |= Prev.Type && (W.isSite(Prev.Type, Value, *F->getParent()) ||
+                                 COFF::getRelocFamily(Prev.Type) ==
+                                     COFF::IMAGE_REL_LLVM_JUMP);
+    }
+    if (F == getCurrentFragment())
+      break;
+  }
+  for (size_t I = BeginFacts, E = W.SiteFacts.size(); I != E; ++I)
+    Resizable |= W.SiteFacts[I].Fact == COFF::SiteFactForm && W.SiteFacts[I].At;
   if (SiteInsts && !--SiteInsts)
     Resizable = true;
   if (Resizable)
     endResizableCode(From);
-  // A jump ends its fragment, and is the last fixup the instruction emitted.
-  // A conditional one may be one jump with a jmp or b directly after it: on
+}
+
+unsigned MCWinCOFFStreamer::takeJumpOver() {
+  // A conditional jump may be one jump with a jmp or b directly after it: on
   // AMD64 a jcc rel8, whose two bytes the linker deletes.
-  const MCFixup *Last = nullptr;
-  for (MCFragment *F = BeginFrag; F != getCurrentFragment(); F = F->getNext()) {
-    ArrayRef<MCFixup> Fixups =
-        F->getVarFixups().empty() ? F->getFixups() : F->getVarFixups();
-    if (!Fixups.empty())
-      Last = &Fixups.back();
-  }
-  uint16_t Type = Last ? getCOFFSiteType(Last->getKind()) : 0;
-  COFF::Jump J = COFF::getJump(Type - COFF::IMAGE_REL_LLVM_JUMP);
-  PrevJump = COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_JUMP &&
-                     J.Inverts && !J.Over &&
-                     (J.Short || getMachine(getContext()) !=
-                                     COFF::IMAGE_FILE_MACHINE_AMD64)
-                 ? Type - COFF::IMAGE_REL_LLVM_JUMP
-                 : 0;
+  unsigned Jump = Prev.Type - COFF::IMAGE_REL_LLVM_JUMP;
+  COFF::Jump J = COFF::getJump(Jump);
+  return std::exchange(JumpsOver, false) && Follows &&
+                 COFF::getRelocFamily(Prev.Type) ==
+                     COFF::IMAGE_REL_LLVM_JUMP &&
+                 J.Inverts && !J.Over &&
+                 (J.Short || getMachine(getContext()) !=
+                                 COFF::IMAGE_FILE_MACHINE_AMD64)
+             ? Jump
+             : 0;
 }
 
 void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
@@ -633,9 +678,12 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
     return getContext().reportError(Loc, Name + " is not at the instruction "
                                                 "it marks");
   Labels -= Labels != 0;
-  // The linker may resize a thread-local base's instructions.
+  // The linker may resize a thread-local base's instructions, the wide form:
+  // on AMD64 two loads, the rotate and the key's xor; on ARM64 the place's
+  // adrp and ldr, the word's ldr, the key's adrp and ldr, and the eor.
   if (Type == COFF::IMAGE_REL_LLVM_TLS_BASE)
-    SiteInsts = TlsBaseInsts;
+    SiteInsts =
+        getMachine(getContext()) == COFF::IMAGE_FILE_MACHINE_AMD64 ? 4 : 6;
   if (Expr)
     visitUsedExpr(*Expr);
   auto *Pointer = dyn_cast_or_null<MCSymbolRefExpr>(Expr);
@@ -752,16 +800,12 @@ void MCWinCOFFStreamer::checkFused(const MCInst &Inst,
       else
         Form = getFusedSiteForm(Inst, STI, Site,
                                 Sources[First || Sources.size() == 1 ? 0 : 1]);
-      SiteInsts = 1;
     } else if (IsSite) {
       Form = getFusedSiteForm(Inst, STI, Site, RegOp);
-      // The linker may resize a site of one instruction with it.
-      if (Use != COFF::FusedUse::Jump &&
-          COFF::relocationMayResizeCode(
-              Machine, Form.Type, Site.Pointer ? Site.Pointer->getName() : ""))
-        SiteInsts = 1;
     } else if (Site.Use != COFF::FusedUse::None) {
+      // Nothing pairs with a site that is not one.
       reportMisplacedFusedSite(Site);
+      Form.Type = 0;
     }
     if (Site.Use == COFF::FusedUse::Jump)
       Form.Type = IsSite && Tail ? COFF::IMAGE_REL_LLVM_FUSED_JUMP_TAIL
@@ -771,26 +815,21 @@ void MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     // two is the chain's select; and the instruction tells the steps that
     // read one value apart.
     if (Site.Index >= 0) {
-      unsigned Code = Site.Index & 15, Refine = 0;
-      if (Code <= COFF::SiteFactIndexForm) {
-        // Whether the marker before this one, and the one after it, is a
-        // fused index of the same pointer.
-        bool HasPrev = I && Markers[I - 1].Index >= 0 &&
-                       Markers[I - 1].Pointer == Site.Pointer;
-        bool HasNext = I + 1 != E && Markers[I + 1].Index >= 0 &&
-                       Markers[I + 1].Pointer == Site.Pointer;
-        if (HasPrev)
-          Refine = 3;
-        else if (Code > COFF::SiteFactIndexPlace && HasNext)
-          Refine = 2;
-        else if (Code != COFF::SiteFactIndexBase &&
-                 Code != COFF::SiteFactIndexForm)
-          Refine = Form.SecondStep;
-      }
+      COFF::IndexSite Index = COFF::getIndexSite(
+          Machine, Site.Index | Form.IndexBits |
+                       uint64_t(Form.SecondStep)
+                           << COFF::SiteFactIndexStepShift);
+      bool HasPrev = I && Markers[I - 1].Index >= 0 &&
+                     Markers[I - 1].Pointer == Site.Pointer;
+      bool HasNext = I + 1 != E && Markers[I + 1].Index >= 0 &&
+                     Markers[I + 1].Pointer == Site.Pointer;
+      if (Index.Step != COFF::ChainStep::None && HasPrev)
+        Index.Step = COFF::ChainStep::Second;
+      else if (Index.Step != COFF::ChainStep::None &&
+               Index.Word > COFF::SiteFactIndexPlace && HasNext)
+        Index.Step = COFF::ChainStep::Select;
       Site.Facts.push_back(
-          {COFF::SiteFactIndex, Site.Index |
-                                    Refine << COFF::SiteFactIndexStepShift |
-                                    Form.IndexBits});
+          {COFF::SiteFactIndex, COFF::makeIndexSite(Machine, Index)});
     }
     if (Site.ThreadPointer >= 0)
       Site.Facts.push_back({COFF::SiteFactThreadPointer,

@@ -13,8 +13,6 @@
 // RUN: llvm-readobj --coff-link-records %t.1.o | FileCheck %s --check-prefix=BIT
 // RUN: %{x64} -filetype=obj -defsym=BIT=2 %s -o %t.2.o
 // RUN: llvm-readobj --coff-link-records %t.2.o | FileCheck %s --check-prefix=BIT
-// RUN: not %{x64} -filetype=obj -defsym=END=1 %s -o /dev/null 2>&1 | \
-// RUN:   FileCheck %s --check-prefix=X64-END --implicit-check-not=error:
 // RUN: %if aarch64-registered-target %{ %{a64} -filetype=obj %s -o %t.a.o %}
 // RUN: %if aarch64-registered-target %{ llvm-readobj -r --coff-link-records %t.a.o | FileCheck %s --check-prefix=A64 %}
 // RUN: %if aarch64-registered-target %{ not %{a64} -filetype=obj -defsym=ERR=1 %s -o /dev/null 2>&1 | \
@@ -174,9 +172,9 @@ __imp_l:
   .text
 
 .ifdef ERR
-// An add writes the flags, and any other lea, or one that does not follow
-// the load of its register, adds to no pointer that the linker can find.
-// X64-ERR-COUNT-9: error: fused add is not at a lea of a constant directly after the load of a pointer
+// An add writes the flags, and any other lea adds to no pointer that the
+// linker can find.
+// X64-ERR-COUNT-5: error: fused add is not at a lea of a constant directly after the load of a pointer
   movq __imp_v(%rip), %rax
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
   addq $16, %rax
@@ -192,20 +190,6 @@ __imp_l:
   movq __imp_v(%rip), %rax
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
   leaq 0x8000000(%rax), %rax
-  movq __imp_v(%rip), %rax
-  nop
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 16(%rax), %rax
-  movq __imp_v(%rip), %rax
-  .byte 0x90
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 16(%rax), %rax
-  movq __imp_v(%rip), %rcx
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 16(%rax), %rax
-  movq __imp_v@FUSED(%rip), %rax
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
-  leaq 16(%rax), %rax
 
 // X64-ERR-COUNT-7: error: fused access does not name a pointer at a load or store through a register alone
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
@@ -229,23 +213,6 @@ __imp_l:
   testq %rax, %rcx
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testl %eax, %eax
-// Either form of a fused test is followed directly by its je or jne.
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
-  testq %rax, %rax
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test is not followed by a je or jne
-  jb 1b
-  cmpq $0, __imp_v@FUSED(%rip)
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test is not followed by a je or jne
-  nop
-  cmpq $0, __imp_v@FUSED(%rip)
-  .byte 0x90
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test is not followed by a je or jne
-  je 1b
-.endif
-
-.ifdef END
-// X64-END: error: fused test is not followed by a je or jne
-  cmpq $0, __imp_v@FUSED(%rip)
 .endif
 .endif
 

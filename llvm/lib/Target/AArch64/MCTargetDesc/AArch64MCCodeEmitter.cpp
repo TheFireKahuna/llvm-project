@@ -864,10 +864,6 @@ void AArch64MCCodeEmitter::encodeInstruction(const MCInst &MI,
     if (M >= 0)
       Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
                               COFF::IMAGE_REL_LLVM_JUMP + M, true);
-    if (COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_ARM64,
-                           getCOFFSiteType(Fixup.getKind()),
-                           COFF::RelocFlag::Resizes))
-      Fixup.setLinkerRelaxable();
   }
 }
 

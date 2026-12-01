@@ -2186,10 +2186,8 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
   if (CB.size() - StartByte > 15)
     Ctx.reportError(MI.getLoc(), "instruction length exceeds the limit of 15");
 
-  // On Windows Itanium and NT-POSIX the linker may change the size of a call
-  // or jump through a pointer that it binds and of a jump whose width the
-  // assembler chooses, and may delete a jmp that no unwind frame covers and
-  // a fused test. Each has one fixup.
+  // On Windows Itanium and NT-POSIX a site's type states what the linker may
+  // do with the instruction, which has one fixup.
   if (!Fixups.empty() && STI.hasFeature(X86::Is64Bit) &&
       STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
     stateAbsoluteFields(MI, StartByte, CB, Fixups, STI);
@@ -2271,10 +2269,6 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
           Fixups.back().getOffset(), Fixups.back().getValue(),
           Fixups.back().getKind() + 4 * Over, Fixups.back().isPCRel());
     }
-    if (COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_AMD64,
-                           getCOFFSiteType(Fixups.back().getKind()),
-                           COFF::RelocFlag::Resizes))
-      Fixups.back().setLinkerRelaxable();
   }
 #ifndef NDEBUG
   // FIXME: Verify.
@@ -2294,7 +2288,7 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
 // instead, where the same operation can read the address from memory, which
 // form the streamer states, as one that pushes it does; so does the mov of a
 // 64-bit address, which the linker may write as a load of it or a lea, and
-// whose fragment it ends, and the mov of al to rax from or to one.
+// the mov of al to rax from or to one.
 void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
                                            uint64_t StartByte,
                                            SmallVectorImpl<char> &CB,
@@ -2339,8 +2333,6 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
                                   {COFF::SiteField::Store, Desc.mayStore()}})
                 : COFF::makeSite(COFF::IMAGE_REL_LLVM_ADDR64_REG,
                                  {{COFF::SiteField::Rex2, Rex2}}));
-      if (!Moffs)
-        Fixup.setLinkerRelaxable();
       continue;
     }
     if (Fixup.getKind() != FK_Data_4 &&

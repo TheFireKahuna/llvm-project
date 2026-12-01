@@ -479,19 +479,14 @@ void MCObjectStreamer::emitInstToData(const MCInst &Inst,
       continue;
     MarkedLinkerRelaxable = true;
     // Set the fragment's order within the subsection for use by
-    // MCAssembler::relaxAlign. Windows Itanium and NT-POSIX decide which
-    // fragments are linker-relaxable once the section is complete.
-    bool Decides =
-        getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
+    // MCAssembler::relaxAlign.
     auto *Sec = F->getParent();
     if (!Sec->isLinkerRelaxable())
-      Sec->setFirstLinkerRelaxable(Decides ? MCSection::UndecidedLinkerRelaxable
-                                           : F->getLayoutOrder());
+      Sec->setFirstLinkerRelaxable(F->getLayoutOrder());
     // Do not add data after a linker-relaxable instruction. The difference
     // between a new label and a label at or before the linker-relaxable
     // instruction cannot be resolved at assemble-time.
-    if (!Decides)
-      F->setLinkerRelaxable();
+    F->setLinkerRelaxable();
     newFragment();
   }
   F->appendFixups(Fixups);
@@ -515,14 +510,10 @@ void MCObjectStreamer::emitInstToFragment(const MCInst &Inst,
     if (!Fixup.isLinkerRelaxable() || MarkedLinkerRelaxable)
       continue;
     MarkedLinkerRelaxable = true;
-    bool Decides =
-        getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
     auto *Sec = F->getParent();
     if (!Sec->isLinkerRelaxable())
-      Sec->setFirstLinkerRelaxable(Decides ? MCSection::UndecidedLinkerRelaxable
-                                           : F->getLayoutOrder());
-    if (!Decides)
-      F->setLinkerRelaxable();
+      Sec->setFirstLinkerRelaxable(F->getLayoutOrder());
+    F->setLinkerRelaxable();
   }
   F->setVarFixups(Fixups);
 

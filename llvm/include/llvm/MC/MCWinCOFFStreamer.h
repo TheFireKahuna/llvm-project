@@ -39,7 +39,7 @@ public:
     CurSymbol = nullptr;
     Markers.clear();
     Labels = 0;
-    PrevJump = 0;
+    Prev = {};
     JumpsOver = false;
     OnlyNextReads = false;
     Dead = 0;
@@ -100,10 +100,8 @@ protected:
   SmallVector<const MCSymbol *, 0> Symvers;
 
   /// The instruction descriptions against which a Windows Itanium or NT-POSIX
-  /// object's fused relocation types are completed, and the target's name for
-  /// the instruction of a fused site of each use.
+  /// object's fused relocation types are completed.
   std::unique_ptr<const MCInstrInfo> MCII;
-  StringRef FusedForms[size_t(COFF::FusedUse::Test) + 1];
   /// A marker, from its .reloc until the next instruction, which completes
   /// its type and at whose start it becomes a fixup: a fused site's, or a
   /// thread-local base's. Expr is the pointer it names; Index and
@@ -156,35 +154,43 @@ protected:
     return {Site.Type};
   }
 
-  /// The instructions still to come of a resizable site, and the number in a
-  /// thread-local base's site.
+  /// The instructions still to come of a thread-local base's site.
   unsigned SiteInsts = 0;
-  unsigned TlsBaseInsts = 0;
   /// Ends the current fragment as code the linker may resize, so that the
   /// assembler resolves no distance across it; with padding between, the code
   /// begins in \p From.
   void endResizableCode(MCFragment *From = nullptr);
-  /// Where the current instruction began, whether it directly follows the
-  /// last, and whether a label that something may jump to is between them.
+  /// Where the current instruction began, the fixups of its fragment and the
+  /// site facts then, whether it directly follows the last, and whether a
+  /// label that something may jump to is between them.
   MCFragment *BeginFrag = nullptr;
+  unsigned BeginFixups = 0, BeginFacts = 0;
   bool Follows = false, Labeled = false;
   /// Such labels since the last instruction, but those of markers.
   unsigned Labels = 0;
-  /// The JUMP number of the last instruction where it is a conditional jump
-  /// that a jmp or b after it may be one jump with, and whether assembly
-  /// stated COFF::SiteFactJumpOver of the next instruction.
-  unsigned PrevJump = 0;
+  /// The last instruction, with which the next one directly after it may be
+  /// a pair: its last fixup, the relocation type that fixup states, the
+  /// register it writes, and whether assembly stated that the next alone
+  /// reads that register. A target's pairs are read from the type.
+  struct {
+    MCFragment *Frag = nullptr;
+    unsigned Fixup = 0;
+    uint16_t Type = 0;
+    MCRegister Reg;
+    bool OnlyNextReads = false;
+  } Prev;
+  /// Assembly stated COFF::SiteFactJumpOver of the next instruction.
   bool JumpsOver = false;
   /// The JUMP number of the conditional that the jmp or b emitted next is one
   /// jump with, as assembly stated, or 0.
-  unsigned takeJumpOver() {
-    return std::exchange(JumpsOver, false) && Follows ? PrevJump : 0;
-  }
+  unsigned takeJumpOver();
   /// A target calls this before it emits an instruction, and
-  /// finishInstruction once it has. \p Resizable says that the linker may
-  /// resize the instruction or the site it ends, which began in \p From.
+  /// finishInstruction once it has emitted \p Inst. \p Resizable says that
+  /// the instruction ends a pair the linker may resize, which began in
+  /// \p From.
   void beginInstruction();
-  void finishInstruction(bool Resizable, MCFragment *From = nullptr);
+  void finishInstruction(const MCInst &Inst, bool Resizable,
+                         MCFragment *From = nullptr);
 
   /// A piece of a SiteForms entry: a COFF::SiteFormPiece, its operand (a
   /// field's displacement, a count, or a relocation type) and its bytes.

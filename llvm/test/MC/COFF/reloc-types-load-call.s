@@ -8,9 +8,6 @@
 // RUN: not %{mc} -triple x86_64-unknown-windows-itanium -filetype=obj \
 // RUN:   -defsym=ERR=1 %s -o /dev/null 2>&1 | \
 // RUN:   FileCheck %s --check-prefix=ERR --implicit-check-not=error:
-// RUN: not %{mc} -triple x86_64-unknown-windows-itanium -filetype=obj \
-// RUN:   -defsym=END=1 %s -o /dev/null 2>&1 | \
-// RUN:   FileCheck %s --check-prefix=END --implicit-check-not=error:
 // RUN: not %{mc} -triple x86_64-pc-windows-msvc -filetype=obj %s \
 // RUN:   -o /dev/null 2>&1 | FileCheck %s --check-prefix=MSVC
 // RUN: %{mc} -triple x86_64-unknown-windows-itanium -filetype=obj \
@@ -85,24 +82,6 @@
   callq *%rax
 
 .else
-// The call is through the register the load wrote, directly after it.
-// ERR-COUNT-5: error: load of a pointer for a call is not followed by the call through its register
-// ERR: error: label between the load of a pointer for a call and the call
-  movq __imp_f@LOAD_CALL(%rip), %rax
-  callq *%rcx
-  movq __imp_f@LOAD_CALL(%rip), %rax
-  nop
-  callq *%rax
-  movq __imp_f@LOAD_CALL(%rip), %rax
-  .byte 0x90
-  callq *%rax
-  movq __imp_f@LOAD_CALL(%rip), %rax
-  jmpq *%rax
-  movq __imp_f@LOAD_CALL(%rip), %rax
-  notrack callq *%rax
-  movq __imp_f@LOAD_CALL(%rip), %rax
-2:
-  callq *%rax
 // The load is a mov of 64 bits through RIP with a REX prefix, of the pointer
 // itself.
 // ERR-COUNT-4: error: @LOAD_CALL is not on a 64-bit mov of a pointer into one of the first sixteen registers
@@ -114,9 +93,4 @@
   callq *%rax
   callq *__imp_f@LOAD_CALL(%rip)
 1:
-.endif
-
-.ifdef END
-// END: error: load of a pointer for a call is not followed by the call through its register
-  movq __imp_f@LOAD_CALL(%rip), %rax
 .endif

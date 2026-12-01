@@ -140,6 +140,14 @@ public:
   /// States the field of \p Fixup in \p F as a span over \p Code.
   void addSpan(const MCFragment &F, const MCFixup &Fixup, const MCSection &Code,
                unsigned Kind, int64_t Operand = 0);
+  /// The relocation type that \p Fixup states of its instruction, its value
+  /// given \p Value: a site's kind, or a marker's, a family's member in the
+  /// constant; 0 for any other.
+  static uint16_t getSiteType(const MCFixup &Fixup, MCValue &Value);
+  /// Whether \p Type, of value \p Value in \p Sec, ends a site the linker may
+  /// resize: one it may write at another size or put code before, and one
+  /// before which it may put a guard's call, which reads another section.
+  bool isSite(uint16_t Type, const MCValue &Value, const MCSection &Sec) const;
   /// Before layout, of each code section the linker may resize: which
   /// fragments are the linker's, by their sites' types, forms and markers,
   /// and whether the section is resizable at all.
