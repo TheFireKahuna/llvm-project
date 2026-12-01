@@ -5,24 +5,24 @@
 // RUN: llvm-readobj -r --expand-relocs %t.n.o | FileCheck %s
 
 // On Windows Itanium and NT-POSIX the marker of a fused access is one of
-// 8192 numbers from 0xA000: the instruction's length, plus 16 times the entry
+// 8192 numbers from 0xC000: the instruction's length, plus 16 times the entry
 // of the object's SiteForms group that is its direct form, the emitter's
 // encoding of the access relative to rip, so that a linker rewrites it
 // without decoding it.
 
 // mov 4(%rax), %ecx: 8b 0d, entry 0.
 // CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40963)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (49155)
 // The same with an immediate after the displacement: 83 3d, entry 1.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40980)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (49172)
 // Through the register's low half: 67 8b 0d, entry 2.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (40996)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (49188)
 // mov (%r9), %edx: the REX byte that only named the base goes, entry 3.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41011)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (49203)
 // mov 8(%r9), %rdx: REX stays for its W bit, entry 4.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41028)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (49220)
 // vmovsd (%r9), %xmm0: three VEX bytes become two, entry 5.
-// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (41045)
+// CHECK:      Type: IMAGE_REL_LLVM_FUSED_ACCESS (49237)
 
 // Each entry is the bytes up to the 32-bit field, the field relative to rip
 // with the displacement it adds, and the access's last bytes, copied.

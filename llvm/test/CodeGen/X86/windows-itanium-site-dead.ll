@@ -8,13 +8,13 @@
 ;; from the function's liveness: at the lea of a function's address, a site,
 ;; the flags, which no instruction reads before the call writes them, and the
 ;; registers the call clobbers that nothing reads first. The lea's type then
-;; says the flags are dead: LEA is 0x8200, plus 2 where they are.
+;; says the flags are dead: LEA is 0x808C, plus 2 where they are.
 
 ; CHECK-LABEL: f:
 ; CHECK:       .site_fact 17, {{[0-9]+}}
 ; CHECK-NEXT:  leaq g(%rip), %rax
 
-; OBJ:      Type: IMAGE_REL_LLVM_LEA (33282)
+; OBJ:      Type: IMAGE_REL_LLVM_LEA (32910)
 ; OBJ-NEXT: Symbol: g
 
 ; MSVC-LABEL: f:

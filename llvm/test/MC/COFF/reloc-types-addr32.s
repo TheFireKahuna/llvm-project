@@ -18,15 +18,15 @@
 // MSVC: IMAGE_REL_AMD64_ADDR32 g
 
 // An instruction that takes the address into a register, or compares or
-// tests it against one, is ADDR32_REG, 0xE000: the register, 64 where the
+// tests it against one, is ADDR32_REG, 0xA000: the register, 64 where the
 // flags are dead at it, 128 where it writes the whole register, and 256
 // times the bytes before the field. Its load form is a SiteForm. The
 // assembler infers nothing of the flags.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57922)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57923)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57729)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58250)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58246)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41538)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41539)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41345)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41866)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41862)
   .site_fact 17, 0x10000
   cmpl $g, %edx
   .site_fact 17, 0x10000
@@ -37,31 +37,31 @@
   retq
 
 // Its number says, with 64, that assembly states the flags dead at it.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57793)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41409)
   .site_fact 17, 0x10000
   movl $g, %ecx
   testl %eax, %eax
 
 // A push of the address is ADDR32_PUSH, whose form pushes the word. Any
-// other immediate is ADDR32_IMM, 0x8340: twice the bytes before the field,
+// other immediate is ADDR32_IMM, 0x80E0: twice the bytes before the field,
 // plus one where the instruction uses the stack pointer, as a mov to it
 // does.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_PUSH (32870)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_IMM (33604)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_IMM (33603)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_IMM (32996)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_IMM (32995)
   pushq $g
   movl $g, (%rax)
   movl $g, %esp
 
-// The displacement of a memory operand is ADDR32_INSN, 0x9800, whose number
+// The displacement of a memory operand is ADDR32_INSN, 0x9000, whose number
 // is a REL32_INSN's: a read of four bytes at the address alone is 3, one at
 // an address that a register moves 15, and a store 0. Its form loads the
 // word into the first register that assembly states dead at it, the
 // instruction's own here, and adds that to the operand.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39299)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39183)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39296)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39331)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (37251)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (37135)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (37248)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (37283)
   .site_fact 17, 0x2
   movl g, %ecx
   .site_fact 17, 0x2
@@ -71,10 +71,10 @@
   .site_fact 17, 0x8
   cmpl $5, g
 
-// The mov of a 64-bit address to a register is ADDR64_REG, 0x8480: the
-// register, and 64 where the flags are dead at it.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_REG (33987)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_REG (33993)
+// The mov of a 64-bit address to a register is ADDR64_REG, 0x80A0, plus 2
+// where the flags are dead at it; the register is its opcode's.
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_REG (32930)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_REG (32930)
   .site_fact 17, 0x10000
   movabsq $g, %rbx
   .site_fact 17, 0x10000
@@ -88,12 +88,12 @@
   .quad g
 
 // The mov of al, ax, eax or rax from or to a 64-bit address is
-// ADDR64_MOFFS, 0xF180: 1 for a store, twice the width's log2, and 8 where
+// ADDR64_MOFFS, 0x80C0: 1 for a store, twice the width's log2, and 8 where
 // the flags are dead. Where no register is free, it has no form; the stack
 // pointer, which moves, is none.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (61836)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (61824)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (61831)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (32972)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (32960)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (32967)
   .site_fact 17, 0x10001
   movabsl g, %eax
   testl %eax, %eax
@@ -107,8 +107,8 @@
 
 // In an image limited to the low 2 GB, a 64-bit operation on the address,
 // and a lea of it of 16 bits, are ADDR32_REG too.
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58177)
-// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58432)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (41793)
+// CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (42048)
   .site_fact 17, 0x10000
   addq $g, %rcx
   .site_fact 17, 0x10000

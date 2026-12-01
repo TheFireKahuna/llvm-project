@@ -229,7 +229,7 @@ TEST(COFFRelocTest, Families) {
   // A number past a family's last is no type, and ARM64 has the families
   // its rows name.
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_AMD64,
-                           IMAGE_REL_LLVM_MEM_LOAD_CALL + 4));
+                           IMAGE_REL_LLVM_ADDR64_REG + 4));
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_MEM_LOAD));
   EXPECT_TRUE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_FUSED_READ));
   EXPECT_FALSE(
