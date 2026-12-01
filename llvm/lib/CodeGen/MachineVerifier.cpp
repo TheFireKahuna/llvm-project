@@ -36,6 +36,7 @@
 #include "llvm/CodeGen/GlobalISel/GenericMachineInstrs.h"
 #include "llvm/CodeGen/LiveInterval.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/LiveRangeCalc.h"
 #include "llvm/CodeGen/LiveStacks.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -74,6 +75,7 @@
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/MathExtras.h"
@@ -90,6 +92,11 @@
 #include <utility>
 
 using namespace llvm;
+
+static cl::opt<bool> VerifyLiveIns(
+    "verify-live-ins", cl::Hidden,
+    cl::desc("Check after register allocation that each block's live-ins "
+             "hold every register its code and its successors read"));
 
 namespace {
 
@@ -3597,6 +3604,32 @@ void MachineVerifier::visitMachineFunctionAfter() {
           }
         }
       }
+
+  // Check after register allocation that the live-in list of each MBB holds
+  // every register that its code and its successors' live-ins make live into
+  // it, which a walk back from a block's live-outs relies on to tell what is
+  // dead in it. A Windows Itanium or NT-POSIX object states what is dead at
+  // an instruction from such a walk. A pristine register is live everywhere.
+  if (MRI->tracksLiveness() && MF->getProperties().hasNoVRegs() &&
+      (VerifyLiveIns ||
+       TM->getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())) {
+    BitVector Pristine = MF->getFrameInfo().getPristineRegs(*MF);
+    for (const MachineBasicBlock &MBB : *MF) {
+      LivePhysRegs Needed, Listed(*TRI);
+      computeLiveIns(Needed, MBB);
+      Listed.addLiveIns(MBB);
+      for (unsigned Reg : Pristine.set_bits())
+        Listed.addReg(Reg);
+      for (MCPhysReg Reg : Needed)
+        if (!isReserved(Reg) && !Listed.contains(Reg)) {
+          report("Live-in list misses a register that is live into the block",
+                 &MBB);
+          OS << printReg(Reg, TRI) << " is live into "
+             << printMBBReference(MBB) << '\n';
+          break;
+        }
+    }
+  }
 
   for (auto CSInfo : MF->getCallSitesInfo())
     if (!CSInfo.first->isCall())
