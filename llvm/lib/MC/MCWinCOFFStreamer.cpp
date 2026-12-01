@@ -27,7 +27,6 @@
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/MC/MCObjectWriter.h"
-#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSymbolCOFF.h"
 #include "llvm/MC/MCTargetOptions.h"
@@ -602,9 +601,10 @@ void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
 
 void MCWinCOFFStreamer::beginInstruction() {
   BeginFrag = getCurrentFragment();
+  BeginOffset = getCurFragSize();
   BeginFixups = BeginFrag->getFixups().size();
   BeginFacts = getWriter().SiteFacts.size();
-  Follows = getInstEnd() == std::pair(BeginFrag, getCurFragSize());
+  Follows = getInstEnd() == std::pair(BeginFrag, BeginOffset);
   Labeled = std::exchange(Labels, 0);
 }
 
@@ -731,85 +731,59 @@ void MCWinCOFFStreamer::selectFusedIndex(const MCInst &Inst,
     RegOp = COFF::getFusedIndexOperand(Inst, RegOp);
 }
 
-// Whether \p Inst reads the register of its operand \p RegOp in that operand
-// alone, or as a test in the two it tests against each other.
-static bool readsFusedRegisterOnce(const MCInst &Inst, const MCInstrDesc &Desc,
-                                   const MCRegisterInfo &MRI,
-                                   COFF::FusedUse Use, unsigned RegOp) {
-  MCRegister Reg = Inst.getOperand(RegOp).getReg();
-  if (any_of(Desc.implicit_uses(), [&](MCPhysReg Implicit) {
-        return MRI.regsOverlap(Implicit, Reg);
-      }))
-    return false;
-  for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E; ++I)
-    if (I != RegOp && (Use != COFF::FusedUse::Test || I != RegOp + 1) &&
-        Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg() &&
-        MRI.regsOverlap(Inst.getOperand(I).getReg(), Reg))
-      return false;
-  return true;
-}
-
 // The linker rewrites a fused site as its type says, which the instruction at
 // its marker completes; that the instruction reads what the marker's load
 // wrote is the statement of whoever writes the marker.
-void MCWinCOFFStreamer::checkFused(const MCInst &Inst,
-                                   const MCSubtargetInfo &STI,
-                                   COFF::FusedUse Use, unsigned RegOp,
-                                   bool IsRead, bool Tail, MCFragment &F,
-                                   uint64_t Offset) {
-  if (IsRead)
-    getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
-  if (Markers.empty())
-    return;
-  const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
-  const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
-  uint16_t Machine = getMachine(getContext());
-  const PendingMarker *Own = getFusedSite();
-  // The markers follow the fixups of the instruction's own fields that begin
-  // where it does, in the order assembly stated them.
+unsigned MCWinCOFFStreamer::checkFused(const MCInst &Inst,
+                                       const MCSubtargetInfo &STI,
+                                       COFF::FusedUse Use, unsigned RegOp) {
+  // The instruction begins past any padding before it. The markers follow
+  // the fixups of its own fields that begin where it does, in the order
+  // assembly stated them.
+  MCFragment &F = BeginFrag->getSize() > BeginOffset ? *BeginFrag
+                                                     : *getCurrentFragment();
+  uint64_t Offset = &F == BeginFrag ? BeginOffset : 0;
   unsigned Fixup = partition_point(F.getFixups(),
                                    [&](const MCFixup &Field) {
                                      return Field.getOffset() <= Offset;
                                    }) -
                    F.getFixups().begin();
+  if (Markers.empty())
+    return Fixup;
+  const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
+  uint16_t Machine = getMachine(getContext());
+  const PendingMarker *Own = getFusedSite();
   SmallVector<MCFixup, 2> Fixups;
   for (size_t I = 0, E = Markers.size(); I != E; ++I) {
     PendingMarker &Site = Markers[I];
     FusedSiteForm Form{Site.Type};
-    // A fused site begins at its marker, and reads its register as the
-    // marker's type says, in one operand only, but a test against itself.
-    bool IsSite =
-        &Site == Own && Use == Site.Use &&
-        (Site.Pointer || COFF::relocationNamesNoSymbol(Machine, Site.Type)) &&
-        readsFusedRegisterOnce(Inst, Desc, MRI, Use, RegOp);
+    // A fused site begins at its marker, and has the form the marker's type
+    // says. A reader of a value a record chain derived reads it in its first
+    // register source where the code says ViaFirst, and otherwise in its
+    // second or only one; the linker may resize it, or delete it with its
+    // chain.
+    unsigned Op = RegOp;
+    bool IsSite = &Site == Own && Use == Site.Use;
     if (readsDerived(Site.Index, Site.Use)) {
-      // A reader of a value a record chain derived reads it in its first
-      // register source where the code says ViaFirst, and otherwise in its
-      // second or only one. The linker may resize the instruction, or delete
-      // it with its chain.
       SmallVector<unsigned, 3> Sources;
       for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E;
            ++I)
         if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
           Sources.push_back(I);
-      bool First = Site.Index & COFF::SiteFactViaFirst;
-      if (!Site.Pointer || Sources.empty())
-        getContext().reportError(Site.Loc, "fused index of a derived value is "
-                                           "not at an instruction that reads "
-                                           "it");
-      else
-        Form = getFusedSiteForm(Inst, STI, Site,
-                                Sources[First || Sources.size() == 1 ? 0 : 1]);
-    } else if (IsSite) {
-      Form = getFusedSiteForm(Inst, STI, Site, RegOp);
+      IsSite = !Sources.empty();
+      if (IsSite)
+        Op = Sources[Site.Index & COFF::SiteFactViaFirst || Sources.size() == 1
+                         ? 0
+                         : 1];
+    }
+    if (IsSite &&
+        (Site.Pointer || COFF::relocationNamesNoSymbol(Machine, Site.Type))) {
+      Form = getFusedSiteForm(Inst, STI, Site, Op);
     } else if (Site.Use != COFF::FusedUse::None) {
       // Nothing pairs with a site that is not one.
       reportMisplacedFusedSite(Site);
       Form.Type = 0;
     }
-    if (Site.Use == COFF::FusedUse::Jump)
-      Form.Type = IsSite && Tail ? COFF::IMAGE_REL_LLVM_FUSED_JUMP_TAIL
-                                 : COFF::IMAGE_REL_LLVM_FUSED_JUMP;
     // The fact of a fused index states its step of a record chain: the second
     // marker of one pointer at an instruction states only that; the first of
     // two is the chain's select; and the instruction tells the steps that
@@ -852,11 +826,10 @@ void MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     for (auto [Fact, Value] : Site.Facts)
       getWriter().SiteFacts.push_back(
           {nullptr, Fact, Value, &F, uint32_t(Fixup + I)});
-    if (Site.Use != COFF::FusedUse::None)
-      getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
   }
   F.insertRelocFixups(Fixups);
   Markers.clear();
+  return Fixup + Fixups.size();
 }
 
 // COFF has no symbol versions: the versioned name is an external alias of
@@ -949,14 +922,15 @@ void MCWinCOFFStreamer::finishImpl() {
       continue;
     Sec.setFirstLinkerRelaxable(First);
     for (MCFragment &F : Sec) {
+      if (F.getKind() == MCFragment::FT_LEB)
+        F.setLinkerRelaxable();
+      if (F.getKind() != MCFragment::FT_Align)
+        continue;
       unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
                              ? F.getAlignMaxBytesToEmit()
                              : 0;
-      if (F.getKind() == MCFragment::FT_LEB)
-        F.setLinkerRelaxable();
-      else if (F.getKind() == MCFragment::FT_Align &&
-               F.getLayoutOrder() > First && !F.hasAlignEmitNops() &&
-               !F.getAlignFill() && isUInt<12>(MaxSkip))
+      if (F.getLayoutOrder() > First && !F.hasAlignEmitNops() &&
+          !F.getAlignFill() && isUInt<12>(MaxSkip))
         getWriter().stateAlign(F, F.getAlignment(), 0, MaxSkip);
     }
   }

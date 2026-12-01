@@ -191,17 +191,13 @@ __imp_l:
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
   leaq 0x8000000(%rax), %rax
 
-// X64-ERR-COUNT-7: error: fused access does not name a pointer at a load or store through a register alone
+// X64-ERR-COUNT-5: error: fused access does not name a pointer at a load or store through a register alone
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   movl (%rax,%rcx), %ecx
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   movl %fs:(%rax), %ecx
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   leal 4(%rax), %ecx
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
-  movq %rax, (%rax)
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
-  mulq (%rax)
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   movl v(%rax), %ecx
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
@@ -257,13 +253,11 @@ __imp_l:
   add w0, w8, #8
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   sub x0, x8, #8
-// A64-ERR-COUNT-4: error: fused access does not name a pointer at a load or store with an offset that is a number
+// A64-ERR-COUNT-3: error: fused access does not name a pointer at a load or store with an offset that is a number
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, x1]
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, #4]!
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
-  str x8, [x8]
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, :lo12:v]
 // A64-ERR-COUNT-2: error: fused test does not name a pointer at a cbz or cbnz of a 64-bit register

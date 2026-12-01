@@ -77,9 +77,11 @@ static constexpr unsigned LiteralForms[] = {AArch64::ADDXri, AArch64::LDRWui,
                                             AArch64::LDRXui, AArch64::LDRSWui};
 
 // The marker states of an access how it holds its offset, of a record's word
-// which word it loads, of a test cbz or cbnz, and of an index its form, read
-// from the emitted word where the opcode does not tell; and of an access or
-// an add whether it directly follows the fused read of its register.
+// which word it loads, of a test cbz or cbnz, of a br whether the linker may
+// delete it, which it may where no unwind frame covers it, and of an index
+// its form, read from the emitted word where the opcode does not tell; and of
+// an access or an add whether it directly follows the fused read of its
+// register.
 MCWinCOFFStreamer::FusedSiteForm
 AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
                                          const MCSubtargetInfo &STI,
@@ -103,6 +105,10 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
                               unsigned(COFF::FoldKind::Read) &&
              Prev.Reg == Inst.getOperand(RegOp).getReg();
   switch (Site.Use) {
+  case COFF::FusedUse::Jump:
+    if (!getCurrentWinFrameInfo())
+      Form.Type = COFF::IMAGE_REL_LLVM_FUSED_JUMP_TAIL;
+    break;
   case COFF::FusedUse::Test:
     Form.Type = Opcode == AArch64::CBNZX ? COFF::IMAGE_REL_LLVM_FUSED_TEST_NZ
                                          : COFF::IMAGE_REL_LLVM_FUSED_TEST;
@@ -191,9 +197,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // linker lays it.
   getCurrentSectionOnly()->ensureMinAlignment(Align(4));
   SaveAndRestore Line(LineLabel, true);
-  // A pair, and a fused jump that the linker may delete, are this
-  // streamer's to state.
-  bool Tail = false, Read = false;
+  // A pair is this streamer's to state.
   COFF::FusedUse Use = COFF::FusedUse::None;
   unsigned RegOp = 0;
   beginInstruction();
@@ -282,8 +286,10 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                        : nullptr;
     MCValue A, B;
     bool Same =
-        After && Low && High->getValue()->evaluateAsRelocatable(A, nullptr) &&
-        Low->getValue()->evaluateAsRelocatable(B, nullptr) && A.getAddSym() &&
+        After && Low &&
+        High->getValue()->evaluateAsRelocatable(A, getAssemblerPtr()) &&
+        Low->getValue()->evaluateAsRelocatable(B, getAssemblerPtr()) &&
+        A.getAddSym() &&
         A.getAddSym() == B.getAddSym() && !A.getSubSym() && !B.getSubSym() &&
         A.getConstant() == B.getConstant();
     if (After && Prev.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21) {
@@ -351,7 +357,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     }
     // The markers follow the instruction's own fixups.
     size_t Fields = F->getFixups().size();
-    checkFused(Inst, STI, Use, RegOp, Read, Tail, *F, Code.size() - 4);
+    checkFused(Inst, STI, Use, RegOp);
     finishInstruction(Inst, Fold, Fold ? Held.Frag : nullptr);
     // The next instruction pairs with a pair by its first instruction's
     // fixup, and with an adrp or the add of a part of an offset by its own.
@@ -380,18 +386,13 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
           MO.isExpr() ? dyn_cast<MCSpecifierExpr>(MO.getExpr()) : nullptr;
       if (!SE || SE->getSpecifier() != AArch64::S_FUSED_LO12)
         continue;
-      Read = true;
       if (Inst.getOpcode() != AArch64::LDRXui ||
           !isa<MCSymbolRefExpr>(SE->getSubExpr()))
         getContext().reportError(Inst.getLoc(),
                                  "fused read is not a 64-bit ldr of a pointer");
     }
-    // A br that no unwind frame covers may be deleted, as a b there may.
     Use = AArch64_MC::getFusedUse(Inst, RegOp);
     selectFusedIndex(Inst, Use, RegOp);
-    const PendingMarker *Site = getFusedSite();
-    Tail = Site && Site->Use == COFF::FusedUse::Jump && Use == Site->Use &&
-           !getCurrentWinFrameInfo();
   }
 
   // On Windows Itanium and NT-POSIX the relocation type of a b states whether

@@ -109,8 +109,6 @@ public:
     SmallVector<const MCExpr *, 2> Operands;
   };
   std::vector<LinkFact> LinkFacts;
-  /// The flags of the object's link records.
-  uint64_t LinkRecordsFlags = 0;
 
   /// A fact of the SiteFacts group: of the first relocation at a label, or
   /// where At is null, of that of fixup Fixup of Frag.
@@ -143,7 +141,7 @@ public:
   /// The relocation type that \p Fixup states of its instruction, its value
   /// given \p Value: a site's kind, or a marker's, a family's member in the
   /// constant; 0 for any other.
-  static uint16_t getSiteType(const MCFixup &Fixup, MCValue &Value);
+  uint16_t getSiteType(const MCFixup &Fixup, MCValue &Value) const;
   /// Whether \p Type, of value \p Value in \p Sec, ends a site the linker may
   /// resize: one it may write at another size or put code before, and one
   /// before which it may put a guard's call, which reads another section.

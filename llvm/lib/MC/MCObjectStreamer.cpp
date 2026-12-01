@@ -76,7 +76,10 @@ void MCObjectStreamer::newFragment() {
     F = allocFragSpace(0);
   }
   new (F) MCFragment();
-  bool Follows = InstEnd == std::pair(getCurrentFragment(), getCurFragSize());
+  // The fragment ended may hold a variable-size tail, which
+  // getCurrentFragment does not expect.
+  bool Follows =
+      CurFrag && InstEnd == std::pair(CurFrag, CurFrag->getFixedSize());
   addFragment(F);
   if (Follows)
     InstEnd = {F, 0};

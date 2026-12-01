@@ -53,7 +53,7 @@
 // A64-NEXT: Value: 35
 
 .ifdef ERR
-// ERR: error: fused index of a derived value is not at an instruction that reads it
+// ERR: error: fused index does not name a pointer at a use of the word of a record that its fact states
 .Le1: .reloc .Le1, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
   .site_fact 8, 2
   retq

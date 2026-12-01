@@ -1159,10 +1159,10 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
                    Row->Expr) &&
       Row->Field >= COFF::RelocField::U16 &&
       Row->Field <= COFF::RelocField::S64;
-  bool Resolved =
-      Fixup.isPCRel() &&
-      OWriter.isSymbolRefDifferenceFullyResolvedImpl(A, F, false, true);
   bool Moves = A.isInSection() && A.getSection().isLinkerRelaxable();
+  bool Resolved =
+      Moves && Fixup.isPCRel() &&
+      OWriter.isSymbolRefDifferenceFullyResolvedImpl(A, F, false, true);
   bool ByOffset =
       (UseSectionSymbol || Resolved) && !IsLiteral && Moves &&
       (IsAbsolute || &A.getSection() != MCSec) &&
@@ -1484,17 +1484,23 @@ uint64_t WinCOFFWriter::writeObject() {
     // whose address a relocation takes. An undefined symbol without a type
     // may be a function, which the linker knows from its definition.
     std::set<uint32_t> Taken[2];
+    uint64_t Flags = 0;
     for (const std::unique_ptr<COFFSection> &Section : Sections) {
       if (!COFF::isGuardCFAddressTakingSection(Section->Name))
         continue;
       // An ARM64 adrp and the fused read of an import pointer after it take
-      // no address.
+      // no address. The container says whether code holds a fused site, such
+      // a read among them.
       for (const COFFRelocation &R : Section->Relocations) {
-        if (!COFF::isGuardCFAddressTakingRelocation(Header.Machine,
-                                                    R.Data.Type) ||
-            (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARM64 &&
-             R.Data.Type == COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
-                                unsigned(COFF::FoldKind::Read)))
+        bool FoldsRead =
+            Header.Machine == COFF::IMAGE_FILE_MACHINE_ARM64 &&
+            R.Data.Type == COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
+                               unsigned(COFF::FoldKind::Read);
+        if (FoldsRead || COFF::hasRelocFlag(Header.Machine, R.Data.Type,
+                                            COFF::RelocFlag::Fused))
+          Flags |= COFF::LinkRecordsFusedChecked;
+        if (FoldsRead || !COFF::isGuardCFAddressTakingRelocation(
+                             Header.Machine, R.Data.Type))
           continue;
         auto *Sym = static_cast<const MCSymbolCOFF *>(R.Symb->MC);
         bool IsImport = R.Symb->Name.starts_with("__imp_");
@@ -1521,7 +1527,7 @@ uint64_t WinCOFFWriter::writeObject() {
     raw_svector_ostream OS(Content), PayloadOS(Payload);
     OS.write(COFF::LinkRecordsMagic, sizeof(COFF::LinkRecordsMagic));
     encodeULEB128(COFF::LinkRecordsVersion, OS);
-    encodeULEB128(OWriter.LinkRecordsFlags, OS);
+    encodeULEB128(Flags, OS);
 
     // A fact names a temporary symbol by its section's index, as
     // .llvm_addrsig does.
@@ -1781,7 +1787,6 @@ void WinCOFFObjectWriter::reset() {
   Spans.clear();
   Paddings.clear();
   LinePlaces.clear();
-  LinkRecordsFlags = 0;
   ObjWriter->reset();
   if (DwoWriter)
     DwoWriter->reset();
@@ -1811,11 +1816,11 @@ static bool isPaired(const MCFragment &F) {
 }
 
 uint16_t WinCOFFObjectWriter::getSiteType(const MCFixup &Fixup,
-                                          MCValue &Value) {
+                                          MCValue &Value) const {
   MCFixupKind Kind = Fixup.getKind();
   bool Marker = mc::isRelocRelocation(Kind);
   if ((!Marker && !getCOFFSiteType(Kind)) ||
-      !Fixup.getValue()->evaluateAsRelocatable(Value, nullptr))
+      !Fixup.getValue()->evaluateAsRelocatable(Value, Asm))
     return 0;
   if (!Marker)
     return getCOFFSiteType(Kind);

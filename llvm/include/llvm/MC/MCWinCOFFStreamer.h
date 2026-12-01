@@ -164,6 +164,7 @@ protected:
   /// site facts then, whether it directly follows the last, and whether a
   /// label that something may jump to is between them.
   MCFragment *BeginFrag = nullptr;
+  uint64_t BeginOffset = 0;
   unsigned BeginFixups = 0, BeginFacts = 0;
   bool Follows = false, Labeled = false;
   /// Such labels since the last instruction, but those of markers.
@@ -204,13 +205,12 @@ protected:
   unsigned addSiteForm(ArrayRef<SiteFormPiece> Pieces);
 
   void reportMisplacedFusedSite(const PendingMarker &Site);
-  /// Completes the types of the markers from \p Inst, just emitted at
-  /// \p Offset of \p F, which reads the register of operand \p RegOp as
-  /// \p Use, is a fused read with \p IsRead, and with \p Tail is a jump the
-  /// linker may delete once direct; and makes each a fixup there.
-  void checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
-                  COFF::FusedUse Use, unsigned RegOp, bool IsRead, bool Tail,
-                  MCFragment &F, uint64_t Offset);
+  /// Completes the types of the markers from \p Inst, just emitted, which
+  /// reads the register of operand \p RegOp as \p Use, and makes each a
+  /// fixup where it begins. Returns the index there of its first fixup after
+  /// them.
+  unsigned checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
+                      COFF::FusedUse Use, unsigned RegOp);
   /// The marker of the next instruction's own site, if it has one: a fused
   /// one whose fact names no value a record chain derived.
   const PendingMarker *getFusedSite() const;

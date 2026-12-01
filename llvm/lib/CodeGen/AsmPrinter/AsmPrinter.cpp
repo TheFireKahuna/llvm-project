@@ -2312,6 +2312,7 @@ void AsmPrinter::emitFunctionBody() {
         // A jump that the conditional branch before it jumps over, to the
         // block after it in its section, is one jump with it.
         if (MI.isBarrier() && (MI.isBranch() || MI.isCall()) &&
+            MI.getIterator() != MBB.instr_begin() &&
             TM.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
           const MachineInstr &Prev = *prev_nodbg(MI.getIterator(), MBB.instr_begin());
           const MachineBasicBlock *Next = MBB.getNextNode();

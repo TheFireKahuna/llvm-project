@@ -340,22 +340,18 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   if (const PendingMarker *Site = getFusedSite(); Site && Use == Site->Use)
     Part = X86_MC::FSP_First |
            (Use == COFF::FusedUse::Test ? 0 : X86_MC::FSP_Last);
-  // The compare of a pointer with zero, and the 64-bit load of one: a fused
-  // test or read where its specifier says so, and a load for a call. The
+  // The compare of a pointer with zero that its specifier states a fused
+  // test, and the 64-bit load of one for a call, begin a site of two. The
   // object writer reports a specifier on any other form.
   bool IsCmp = Opcode == X86::CMP64mi8;
-  bool IsLoad = Opcode == X86::MOV64rm;
   const MCOperand *Disp =
-      IsCmp || IsLoad ? &Inst.getOperand(IsLoad + X86::AddrDisp) : nullptr;
+      IsCmp || Opcode == X86::MOV64rm ? &Inst.getOperand(!IsCmp + X86::AddrDisp)
+                                      : nullptr;
   auto *Pointer = Disp && Disp->isExpr()
                       ? dyn_cast<MCSymbolRefExpr>(Disp->getExpr())
                       : nullptr;
-  uint16_t Spec = Pointer ? Pointer->getSpecifier() : uint16_t(X86::S_None);
-  bool IsTest = IsCmp && Pointer && Spec == X86::S_COFF_FUSED;
-  IsLoad = IsLoad && Pointer;
-  bool Read = IsLoad && Spec == X86::S_COFF_FUSED;
-  bool ForCall = IsLoad && Spec == X86::S_COFF_LOAD_CALL;
-  if (IsTest || ForCall)
+  if (Pointer && Pointer->getSpecifier() ==
+                     (IsCmp ? X86::S_COFF_FUSED : X86::S_COFF_LOAD_CALL))
     Part = X86_MC::FSP_First;
 
   if (Prefixes)
@@ -413,7 +409,9 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     bool Transfers = Desc.isBranch() || Desc.isCall() || Desc.isReturn() ||
                      X86::classifyFirstOpcodeInMacroFusion(Opcode) !=
                          X86::FirstMacroFusionInstKind::Invalid;
+    // The read's site was ended already, and its field stays the linker's.
     MCFixup &Field = Prev.Frag->getFixups()[Prev.Fixup];
+    bool Relaxable = Field.isLinkerRelaxable();
     Field = MCFixup::create(
         Field.getOffset(),
         MCBinaryExpr::createAdd(
@@ -422,6 +420,8 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                                    Ctx),
             Ctx, Field.getLoc()),
         Field.getKind(), Field.isPCRel());
+    if (Relaxable)
+      Field.setLinkerRelaxable();
   }
   // The markers are fixups where the instruction begins, past any padding.
   // The instruction's site is its first fixup after them. That of a fused
@@ -429,12 +429,7 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // stated here, with those through a register that assembly states free
   // there.
   MCFragment *In = Frag->getSize() > Begin ? Frag : After;
-  size_t From = In == Frag ? Begin : 0;
-  checkFused(Inst, STI, Use, RegOp, Read || IsTest, false, *In, From);
-  size_t Site =
-      partition_point(In->getFixups(),
-                      [&](const MCFixup &F) { return F.getOffset() <= From; }) -
-      In->getFixups().begin();
+  size_t Site = checkFused(Inst, STI, Use, RegOp);
   uint16_t Type = Site < In->getFixups().size()
                       ? getCOFFSiteType(In->getFixups()[Site].getKind())
                       : 0;
