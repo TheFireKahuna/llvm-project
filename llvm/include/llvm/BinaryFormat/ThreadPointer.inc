@@ -43,13 +43,11 @@ TP_EXPORT(Probe, __tp_probe, "")
 TP_EXPORT(Personality, __tp_personality, "")
 #undef TP_EXPORT
 
-/* The link's: the absolute symbol that states an image's own place, and the
- * export of an image whose form is direct and whose records are named. */
+/* The link's: the absolute symbol that states an image's own place. */
 #ifndef TP_SYMBOL
 #define TP_SYMBOL(Id, Name)
 #endif
 TP_SYMBOL(Place, __tp_place)
-TP_SYMBOL(Unit, __tp_unit)
 #undef TP_SYMBOL
 
 #ifndef TP_INC

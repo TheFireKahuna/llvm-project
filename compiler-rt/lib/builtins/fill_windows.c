@@ -132,15 +132,17 @@ void __llvm_delay_resolve(const struct DelayList *List) {
 // read-only memory that holds words the fill writes where they are, and Sealed
 // the read-only section that the linker gives the others, which begins with a
 // word that is set once the fill has written. The header gives the number of
-// cells that are name words, which follow the other vague cells, and ends
-// with the entry of a DLL's offer table that names the DLL itself, or zero.
+// cells that are name words, which follow the vague cells; the entry of a
+// DLL's offer table that names the DLL itself, or zero; and the number of
+// vague cells. A vague cell takes the instance that the executable's offer
+// table names, and a name word that instance's name word.
 struct FillRange {
   uint32_t Rva, Size;
 };
 struct FillList {
   uint32_t Ranges, Cells, Words, Names;
   struct FillRange Sealed;
-  uint32_t Self, Pad;
+  uint32_t Self, Vague;
 };
 // A word, and the entry of an import's address table that it is computed
 // from, which is 8-aligned, with the kind of the word in its low three bits:
@@ -168,10 +170,8 @@ struct FillWord {
 enum { WordAddress, WordValue, WordInit, WordImport, WordCell, WordTlsOffset };
 // Where the table names a cell's slot, a call cell takes what a call of the
 // default reaches, an address cell the default's address in every image, and
-// a default's check cell what its check transfers to. A vague cell takes the
-// instance that the executable's offer table names, and a name word that
-// instance's name word.
-enum { CellCall, CellAddress, CellCheck, CellVague, CellName };
+// a default's check cell what its check transfers to.
+enum { CellCall, CellAddress, CellCheck };
 // An offer table's entry for a function, one that names a word holding the
 // instance's address, and one of an instance that its DLL added since a
 // release that an older image may have been linked against; the bits of the
@@ -997,9 +997,7 @@ static inline __attribute__((always_inline)) void walkWords(struct Pass *P,
   // own word otherwise holds its own instance, which a first fill finds it
   // holding, and an import keeps what the loader bound it to.
   uint32_t I = 0;
-  for (; Imports && I != L->Cells &&
-         (W[I].Source & 63) == (WordCell | CellVague << 3);
-       ++I) {
+  for (; Imports && I != L->Vague; ++I) {
     const char *Own = __ImageBase + (uint32_t)W[I].Addend;
     const Unaligned *Now = (const Unaligned *)(__ImageBase + W[I].Word);
     const char *E = offerEntry(&T.Offers, W[I].Source >> 8, 1);

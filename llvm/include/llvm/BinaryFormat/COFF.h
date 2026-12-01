@@ -1479,6 +1479,10 @@ enum LinkImageField : uint64_t {
   /// The epoch digest that DLLs offering an entity and importing from the
   /// image import, by name after LinkOffersEpochPrefix.
   LinkImageEpoch = 6,
+  /// The image exports a thread-local's record and its thread-locals lie at
+  /// one place from each thread's pointer, so an importer may add a
+  /// variable's place to it.
+  LinkImageDirect = 8,
 };
 static const char LinkOffersEpochPrefix[] = "__llvm_offers$";
 

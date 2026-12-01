@@ -2606,8 +2606,9 @@ Error object::readCOFFLinkImages(StringRef Payload,
       if (C && Size > Payload.size() - C.tell())
         return malformed("a field longer than the group");
       uint64_t End = C.tell() + Size;
-      if (C && Tag == COFF::LinkImageExecutable) {
-        Image.Executable = true;
+      if (C && (Tag == COFF::LinkImageExecutable ||
+                Tag == COFF::LinkImageDirect)) {
+        (Tag == COFF::LinkImageDirect ? Image.Direct : Image.Executable) = true;
         C.seek(End);
         continue;
       }
@@ -2691,11 +2692,15 @@ void object::writeCOFFLinkImages(raw_ostream &OS,
     encodeULEB128(Image.Imports.size(), OS);
     for (uint32_t Import : Image.Imports)
       encodeULEB128(Import, OS);
-    encodeULEB128(Image.Executable + !Image.Kept.empty() +
+    encodeULEB128(Image.Executable + Image.Direct + !Image.Kept.empty() +
                       !Image.Allowed.empty() + !!Image.Epoch,
                   OS);
     if (Image.Executable) {
       encodeULEB128(COFF::LinkImageExecutable, OS);
+      encodeULEB128(0, OS);
+    }
+    if (Image.Direct) {
+      encodeULEB128(COFF::LinkImageDirect, OS);
       encodeULEB128(0, OS);
     }
     if (Image.Epoch) {

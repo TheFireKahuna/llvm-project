@@ -1682,6 +1682,8 @@ struct COFFLinkImage {
   /// The digest of the image's epoch, or 0 where it exports none.
   uint64_t Epoch = 0;
   bool Executable = false;
+  /// COFF::LinkImageDirect.
+  bool Direct = false;
 };
 
 /// Reads the payload of an Images group. An image that is not well formed is
