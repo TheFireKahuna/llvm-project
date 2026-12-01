@@ -75,6 +75,13 @@ public:
   void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
                       bool HandlerData) const override;
 };
+/// Appends to \p Record the .xdata record that Windows builds from the ARM64
+/// packed unwind word \p Packed before it unwinds through it, for a function
+/// of \p Length bytes, which may be more than the word holds. False for a
+/// word with homed arguments, and for a length no record holds.
+LLVM_ABI bool expandPackedARM64(uint32_t Packed, uint32_t Length,
+                                SmallVectorImpl<uint8_t> &Record);
+
 /// Pins, before \p Streamer decides which of its code sections the linker
 /// may resize, each section whose frames' unwind information states what
 /// resizing would change.

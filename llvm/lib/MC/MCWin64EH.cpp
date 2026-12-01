@@ -17,6 +17,7 @@
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
+#include "llvm/Support/ARMWinEH.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Win64EH.h"
 
@@ -1445,8 +1446,8 @@ static uint32_t ARM64CountOfUnwindCodes(ArrayRef<WinEH::Instruction> Insns) {
 
 // Unwind opcode encodings and restrictions are documented at
 // https://docs.microsoft.com/en-us/cpp/build/arm64-exception-handling
-static void ARM64EmitUnwindCode(MCStreamer &streamer,
-                                const WinEH::Instruction &inst) {
+template <typename Out>
+static void ARM64EmitUnwindCode(Out &streamer, const WinEH::Instruction &inst) {
   uint8_t b, reg;
   switch (static_cast<Win64EH::UnwindOpcodes>(inst.Operation)) {
   default:
@@ -1678,6 +1679,100 @@ static void ARM64EmitUnwindCode(MCStreamer &streamer,
     break;
   }
   }
+}
+
+namespace {
+// Bytes that ARM64EmitUnwindCode writes in place of a streamer.
+struct UnwindCodeBytes {
+  SmallVectorImpl<uint8_t> &Bytes;
+  void emitInt8(uint8_t B) { Bytes.push_back(B); }
+};
+
+// A prologue's register saves: the first, by the pre-indexed form of its
+// code, allocates the whole save area, and each later one stores at the
+// next slot.
+struct ARM64SaveArea {
+  SmallVectorImpl<WinEH::Instruction> &Prolog;
+  unsigned Bytes;
+  bool Allocated = false;
+  unsigned Slot = 0;
+  // Op is a save at an offset; the code after it is its pre-indexed form.
+  static_assert(Win64EH::UOP_SaveRegX == Win64EH::UOP_SaveReg + 1 &&
+                Win64EH::UOP_SaveRegPX == Win64EH::UOP_SaveRegP + 1 &&
+                Win64EH::UOP_SaveFRegX == Win64EH::UOP_SaveFReg + 1 &&
+                Win64EH::UOP_SaveFRegPX == Win64EH::UOP_SaveFRegP + 1);
+  void save(unsigned Op, unsigned Reg, unsigned Slots) {
+    Prolog.emplace_back(Op + !Allocated, nullptr, Reg,
+                        Allocated ? Slot * 8 : Bytes);
+    Allocated = true;
+    Slot += Slots;
+  }
+};
+} // namespace
+
+bool llvm::Win64EH::expandPackedARM64(uint32_t Packed, uint32_t Length,
+                                      SmallVectorImpl<uint8_t> &Record) {
+  using ARM::WinEH::RuntimeFunctionFlag;
+  ARM::WinEH::RuntimeFunctionARM64 RF(support::ulittle32_t(0),
+                                      support::ulittle32_t(Packed));
+  bool Fragment = RF.Flag() == RuntimeFunctionFlag::RFF_PackedFragment;
+  if ((!Fragment && RF.Flag() != RuntimeFunctionFlag::RFF_Packed) || RF.H() ||
+      Length / 4 > 0x3ffff)
+    return false;
+  // The canonical prologue the word describes, in the order the codes list
+  // it: the save area holds the integer registers, lr where CR is 1 and the
+  // floating-point registers, and the frame record and the locals lie below
+  // it. Each allocation is one alloc_l, of any size: MC packs only a frame
+  // whose locals take one decrement, as Windows expands them.
+  unsigned RegI = RF.RegI(), CR = RF.CR(), RegF = RF.RegF() ? RF.RegF() + 1 : 0;
+  SmallVector<WinEH::Instruction, 16> Prolog;
+  ARM64SaveArea Area{Prolog,
+                     unsigned(alignTo((RegI + (CR == 1) + RegF) * 8, 16))};
+  int LocalBytes = RF.FrameSize() * 16 - int(Area.Bytes);
+  bool Frame = LocalBytes > 0 && CR >= 2;
+  Prolog.emplace_back(Win64EH::UOP_End, nullptr, -1, 0);
+  if (CR == 2)
+    Prolog.emplace_back(Win64EH::UOP_PACSignLR, nullptr, -1, 0);
+  // A lone x19 is saved with lr after the area is allocated.
+  if (RegI == 1 && CR == 1) {
+    Prolog.emplace_back(Win64EH::UOP_AllocLarge, nullptr, -1, Area.Bytes);
+    Area.Allocated = true;
+  }
+  unsigned R = 0, F = 0;
+  for (; R + 1 < RegI; R += 2)
+    Area.save(Win64EH::UOP_SaveRegP, 19 + R, 2);
+  if (RegI % 2 && CR == 1)
+    Area.save(Win64EH::UOP_SaveLRPair, 19 + R, 2);
+  else if (RegI % 2 || CR == 1)
+    Area.save(Win64EH::UOP_SaveReg, RegI % 2 ? 19 + R : 30, 1);
+  for (; F + 1 < RegF; F += 2)
+    Area.save(Win64EH::UOP_SaveFRegP, 8 + F, 2);
+  if (RegF % 2)
+    Area.save(Win64EH::UOP_SaveFReg, 8 + F, 1);
+  if (LocalBytes > 0 && (!Frame || LocalBytes > 512))
+    Prolog.emplace_back(Win64EH::UOP_AllocLarge, nullptr, -1, LocalBytes);
+  if (Frame) {
+    Prolog.emplace_back(LocalBytes > 512 ? Win64EH::UOP_SaveFPLR
+                                         : Win64EH::UOP_SaveFPLRX,
+                        nullptr, -1, LocalBytes > 512 ? 0 : LocalBytes);
+    Prolog.emplace_back(Win64EH::UOP_SetFP, nullptr, -1, 0);
+  }
+  if (Fragment)
+    Prolog.emplace_back(Win64EH::UOP_EndC, nullptr, -1, 0);
+
+  // The header, then the codes. A whole function has the one epilogue that
+  // ends it, whose codes begin past set_fp; a fragment has none.
+  size_t At = Record.size();
+  Record.resize(At + 4);
+  UnwindCodeBytes Out{Record};
+  for (const WinEH::Instruction &Inst : reverse(Prolog))
+    ARM64EmitUnwindCode(Out, Inst);
+  uint32_t Header = Length / 4 | alignTo(Record.size() - At - 4, 4) / 4 << 27;
+  if (!Fragment)
+    Header |= 1u << 21 | uint32_t(Frame) << 22;
+  support::endian::write32le(&Record[At], Header);
+  Record.resize(alignTo(Record.size(), 4));
+  return true;
 }
 
 // Returns the epilog symbol of an epilog with the exact same unwind code

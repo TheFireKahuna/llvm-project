@@ -10,7 +10,6 @@
 #define LLVM_SUPPORT_ARMWINEH_H
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Endian.h"
 
@@ -516,14 +515,6 @@ inline size_t HeaderWords(const ExceptionDataRecord &XR) {
     return (XR.Data[0] & 0xffc00000) ? 1 : 2;
   return (XR.Data[0] & 0xff800000) ? 1 : 2;
 }
-
-/// Appends to \p Record the .xdata record that Windows builds from the packed
-/// unwind data of \p RF before it unwinds through it, as ntdll's
-/// RtlpExpandCompactToFull does, for a function of \p Length bytes, which may
-/// be more than the packed word holds. False for a word with homed arguments,
-/// whose record has an epilogue of its own, and for a length no record holds.
-LLVM_ABI bool expandPackedARM64(const RuntimeFunctionARM64 &RF, uint32_t Length,
-                                SmallVectorImpl<uint8_t> &Record);
 }
 }
 }
