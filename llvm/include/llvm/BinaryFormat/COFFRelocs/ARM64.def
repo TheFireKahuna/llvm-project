@@ -100,9 +100,9 @@ COFF_LLVM_FAMILY_ROW(PAGEBASE_REL21_FOLD, 4, Adr21, Page, Whole,  0, None,   Res
 COFF_LLVM_FAMILY_ROW(LEA,          1,  Imm12,    RVA,    Lo12,  0, None,   Address | Wraps | Paired, Address, 0, 4, Address)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD,     1,  Imm12Ldr, RVA,    Lo12,  0, None,   Address | Wraps | Paired, Load, 0, 4, Load)
 COFF_LLVM_FAMILY_ROW(FUSED_READ,   1,  Imm12Ldr, RVA,    Lo12,  0, None,   Resizes | Fused | Wraps, Read, 0, 4, Read)
-COFF_LLVM_FAMILY_ROW(FUSED_WORD,   6,  None,     None,   Whole, 0, Access, Resizes | Fused, Use, 0, 4, UseOffset)
+COFF_LLVM_FAMILY_ROW(FUSED_WORD,   6,  None,     None,   Whole, 0, Access, Resizes | Fused, Use, 0, 4, Record)
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS, 16, None,     None,   Whole, 0, Access, Fused, Use, 0, 4, UseOffset)
-COFF_LLVM_FAMILY_ROW(FUSED_INDEX,  10, None,     None,   Whole, 0, Index,  Fused, Use, 0, 4, Use)
+COFF_LLVM_FAMILY_ROW(FUSED_INDEX,  10, None,     None,   Whole, 0, Index,  Resizes | Fused, Use, 0, 4, IndexAdd)
 COFF_LLVM_FAMILY_ROW(SPAN_LEB,     2,  None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 0, Uleb)
 COFF_LLVM_FAMILY_ROW(SPAN_JUMP,    256, None,    None,   Whole, 0, None,   NoSymbol | Resizes | Branch, Branch, 0, 4, Span19)
 // clang-format on

@@ -625,16 +625,20 @@ enum : uint8_t {
   Page, Opaque,
   /// A site whose code its object states; the base of the image's
   /// thread-locals; a place before an instruction; a load and the call
-  /// through its register; a LEB128 that is not signed, and one that is.
-  Stated = 14, Tls, Insert, LoadCall, Uleb, Sleb,
+  /// through its register; a LEB128 that is not signed, and one that is; and
+  /// the load of a word of a thread-local's record.
+  Stated = 14, Tls, Insert, LoadCall, Uleb, Sleb, Record,
   /// An AMD64 jump: a jmp; a jcc; a jcc over a jmp, direct or through a
   /// pointer; an instruction with a distance of one byte only; and that
   /// where the flags are dead after it, by how it counts.
   Jmp, Jcc, Over, JumpOver, Loop, Dec64, Test64, Test32, Dec32,
   /// An ARM64 page with the instruction after it, by that instruction; a
   /// site that reads a load's register, by its use; a branch of a short
-  /// reach, by its field.
+  /// reach, by its field; and a site that reads a value of a thread-local
+  /// record's chain: an add of two registers, an access of 1 to 16 bytes at
+  /// the sum of two, a load through one, and one that only reads registers.
   PairAdd, PairW, PairX, PairSW, UseCall, UseJump, UseOffset, Span19, Span14,
+  IndexAdd, Index1, Index2, Index4, Index8, Index16, IndexLoad, IndexReg,
   /// A gate's test: where the flags are dead or the register is the site's
   /// own; out of a branch's reach; where the flags are live; and the call
   /// that one then takes out of line.

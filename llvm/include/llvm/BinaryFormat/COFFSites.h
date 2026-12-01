@@ -418,6 +418,20 @@ constexpr uint16_t makeFusedWord(uint16_t Machine, unsigned Word, bool Indexed,
                                               {SiteField::Length, Length}});
 }
 
+/// The word that a FUSED_WORD of \p Type loads, and whether only fused
+/// indexes read its register.
+struct FusedWord {
+  uint8_t Word;
+  bool Indexed;
+};
+constexpr FusedWord getFusedWord(uint16_t Machine, uint16_t Type) {
+  unsigned M = Type - IMAGE_REL_LLVM_FUSED_WORD;
+  if (Machine != IMAGE_FILE_MACHINE_AMD64)
+    return {uint8_t(M % 3 == 2 ? 12 : M % 3 * 8), M >= 3};
+  return {uint8_t(getSiteField(Type, SiteField::Word)),
+          bool(getSiteField(Type, SiteField::Indexed))};
+}
+
 /// How the access an ARM64 FUSED_ACCESS marks holds its offset, in M's low
 /// three bits: an unsigned immediate scaled by the size, the three loads with
 /// a literal form apart; or an ldp or stp's signed 7-bit one. Arm64OwnSite:
@@ -491,6 +505,15 @@ inline unsigned getFormClass(uint16_t Machine, uint16_t Type) {
   case FormClass::Uleb:
   case FormClass::PairAdd:
     return R->Form + M;
+  case FormClass::IndexAdd: {
+    // By Arm64IndexKind.
+    constexpr uint8_t ByKind[] = {
+        FormClass::IndexAdd, FormClass::Index1,    FormClass::Index2,
+        FormClass::Index4,   FormClass::Index8,    FormClass::Index16,
+        FormClass::Use,      FormClass::IndexLoad, FormClass::IndexReg,
+        FormClass::IndexLoad};
+    return ByKind[M];
+  }
   case FormClass::Jump:
     return getJumpOver(Type) ? FormClass::JumpOver : FormClass::Jump;
   case FormClass::Span19:
@@ -755,8 +778,8 @@ constexpr uint64_t makeThreadPointerSite(const ThreadPointerSite &S) {
 /// Whether the linker may resize the code at \p Type against \p Symbol in an
 /// AMD64 or ARM64 object LLVM wrote for Windows Itanium or NT-POSIX: what its
 /// row says, and also an AMD64 load of a pointer it binds, an AMD64 site whose
-/// number says the flags are dead and that overwrites its register, a fused
-/// index, and an ARM64 load of the key through its import pointer. The
+/// number says the flags are dead and that overwrites its register, and an
+/// ARM64 load of the key through its import pointer. The
 /// assembler ends a fragment at such code, and states spans of it.
 inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
                                     StringRef Symbol = {}) {
@@ -767,8 +790,6 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
   if (AMD64 && getSiteField(Type, SiteField::FlagsDead) &&
       isSiteRegFree(Type) &&
       Family != IMAGE_REL_LLVM_ADDR32_REG)
-    return true;
-  if (Family == IMAGE_REL_LLVM_FUSED_INDEX)
     return true;
   if (!AMD64 && Family == IMAGE_REL_LLVM_FUSED_ACCESS)
     return Symbol.consume_front("__imp_") && Symbol == TP::Key;
