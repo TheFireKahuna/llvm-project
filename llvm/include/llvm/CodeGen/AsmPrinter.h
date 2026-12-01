@@ -1063,6 +1063,13 @@ public:
   /// facts of the site.
   void emitFusedSite(const FusedSite &Site, const MCSymbol *Pointer);
 
+#ifdef EXPENSIVE_CHECKS
+  /// Checks the current function's fused sites and record chains against its
+  /// code as it is emitted, and reports a fatal error where the linker could
+  /// not rewrite them as their facts say.
+  void verifyFusedSites();
+#endif
+
   //===------------------------------------------------------------------===//
   // CodeView Helper Routines
   //===------------------------------------------------------------------===//

@@ -61,6 +61,7 @@
 #include "llvm/CodeGen/MachineModuleInfoImpls.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineOptimizationRemarkEmitter.h"
+#include "llvm/CodeGen/ReachingDefAnalysis.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -2101,6 +2102,9 @@ void AsmPrinter::emitDanglingPrefetchTargets() {
 /// EmitFunctionBody - This method emits the body and trailer for a
 /// function.
 void AsmPrinter::emitFunctionBody() {
+#ifdef EXPENSIVE_CHECKS
+  verifyFusedSites();
+#endif
   emitFunctionHeader();
 
   // Emit target-specific gunk before the function body.
@@ -6130,6 +6134,193 @@ void AsmPrinter::findValueOnlySites(
         FusedSites.lookup(Fused.Load).ValueOnly == COFF::SiteFactValueOnly)
       Fused.ValueOnly = COFF::SiteFactValueOnly;
 }
+
+#ifdef EXPENSIVE_CHECKS
+/// Whether \p A is the load \p B or loads the same pointer.
+static bool isSameLoad(const MachineInstr *A, const MachineInstr *B) {
+  return A == B || (A && B && A->isIdenticalTo(*B, MachineInstr::IgnoreDefs));
+}
+
+// The linker rewrites a fused site as though the register it reads held only
+// what its load gave it, and may drop a fused read, a word of a record that
+// fused indexes alone read, and the values of a record chain. Reaching
+// definitions computed afresh once every edit is made, in which a call defines
+// what it clobbers and an exception leaves from a call, check both on every
+// path. A call, a jump, a test or an add reads a register that only its load
+// or one identical to it wrote; any other site, and an instruction that reads
+// a chain's value, reads one that only such a load, an access or a chain of
+// the same pointer wrote, through copies, and never what the register held on
+// entry. An access that names the thread pointer's register holds there what
+// its chain read, but for the chain's own writes. What the linker may drop
+// reaches, through copies, only instructions it rewrites with the same
+// pointer. A kill changes no bit of a register.
+void AsmPrinter::verifyFusedSites() {
+  if (FusedSites.empty() && DerivedReads.empty())
+    return;
+  const TargetInstrInfo *TII = MF->getSubtarget().getInstrInfo();
+  const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+  ReachingDefInfo RDI(/*CallsDefine=*/true);
+  RDI.run(*MF);
+
+  // Each instruction that reads a value the linker rewrites, the load that
+  // names it, and whether it reads the pointer alone.
+  struct Reader {
+    MachineInstr *MI;
+    const MachineInstr *Load;
+    bool PointerOnly;
+  };
+  SmallVector<Reader, 16> Readers;
+  // The loads whose pointer the linker rewrites each instruction with, and
+  // each instruction whose value it may drop, with its load.
+  DenseMap<const MachineInstr *, SmallVector<const MachineInstr *, 1>>
+      Rewritten;
+  DenseMap<const MachineInstr *, const MachineInstr *> Drops;
+  for (auto &[MI, Site] : FusedSites) {
+    if (Site.Load == MI && Site.Use == COFF::FusedUse::None)
+      Drops[MI] = MI;
+    if (Site.IndexedRead)
+      Drops[MI] = Site.Load;
+    if (!Site.Load)
+      continue;
+    Rewritten[MI].push_back(Site.Load);
+    if (Site.Load != MI)
+      Readers.push_back({const_cast<MachineInstr *>(MI), Site.Load,
+                         Site.Use == COFF::FusedUse::Call ||
+                             Site.Use == COFF::FusedUse::Jump ||
+                             Site.Use == COFF::FusedUse::Test ||
+                             Site.Use == COFF::FusedUse::Add});
+  }
+  for (auto &[MI, Reads] : DerivedReads) {
+    Drops[MI] = Reads.front().Load;
+    for (const DerivedRead &Read : Reads) {
+      Rewritten[MI].push_back(Read.Load);
+      Readers.push_back({const_cast<MachineInstr *>(MI), Read.Load, false});
+    }
+  }
+
+  for (const Reader &R : Readers) {
+    bool Holds = false;
+    for (const MachineOperand &MO : R.MI->operands()) {
+      if (Holds || !MO.isReg() || !MO.readsReg() || !MO.getReg())
+        continue;
+      SmallVector<std::pair<MachineInstr *, Register>, 4> Work = {
+          {R.MI, MO.getReg()}};
+      SmallPtrSet<MachineInstr *, 4> Seen;
+      bool All = true, Any = false;
+      while (All && !Work.empty()) {
+        auto [At, Reg] = Work.pop_back_val();
+        SmallPtrSet<MachineInstr *, 2> Defs;
+        bool FromEntry = false;
+        RDI.getGlobalReachingDefs(At, Reg, Defs, &FromEntry);
+        All = !Defs.empty() && !FromEntry;
+        for (MachineInstr *Def : Defs) {
+          if (isSameLoad(Def, R.Load) ||
+              (!R.PointerOnly &&
+               any_of(Rewritten.lookup(Def), [&](const MachineInstr *Load) {
+                 return isSameLoad(Load, R.Load);
+               }))) {
+            Any = true;
+            continue;
+          }
+          std::optional<DestSourcePair> Copy = TII->isCopyInstr(*Def);
+          if (!Def->isKill() && (R.PointerOnly || !Copy)) {
+            All = false;
+            break;
+          }
+          if (Seen.insert(Def).second)
+            Work.push_back({Def, Def->isKill() ? Reg : Copy->Source->getReg()});
+        }
+      }
+      Holds = All && Any;
+    }
+    if (!Holds)
+      reportFatalInternalError(Twine("fused site in '") + MF->getName() +
+                               "' reads a value its load did not give");
+  }
+
+  for (auto &[MI, Site] : FusedSites) {
+    if (Site.ThreadPointer < 0)
+      continue;
+    const MachineInstr *Load = Site.Load;
+    bool Holds = false;
+    for (auto &[Read, Reads] : DerivedReads) {
+      if (none_of(Reads, [&](const DerivedRead &R) {
+            return isSameLoad(R.Load, Load);
+          }))
+        continue;
+      for (const MachineOperand &MO : Read->operands()) {
+        if (Holds || !MO.isReg() || !MO.readsReg() || !MO.getReg() ||
+            TRI->getEncodingValue(MO.getReg()) != Site.ThreadPointer)
+          continue;
+        SmallPtrSet<MachineInstr *, 2> AtSite, AtRead;
+        bool SiteEntry = false, ReadEntry = false;
+        RDI.getGlobalReachingDefs(const_cast<MachineInstr *>(MI), MO.getReg(),
+                                  AtSite, &SiteEntry);
+        RDI.getGlobalReachingDefs(const_cast<MachineInstr *>(Read),
+                                  MO.getReg(), AtRead, &ReadEntry);
+        Holds = (!SiteEntry || ReadEntry) &&
+                all_of(AtSite, [&](MachineInstr *Def) {
+                  return AtRead.contains(Def) ||
+                         any_of(Rewritten.lookup(Def),
+                                [&](const MachineInstr *Rewrite) {
+                                  return isSameLoad(Rewrite, Load);
+                                });
+                });
+      }
+    }
+    if (!Holds)
+      reportFatalInternalError(Twine("fused site in '") + MF->getName() +
+                               "' names a thread pointer its chain did not "
+                               "read");
+  }
+
+  // A copy of a value the linker may drop is one too; any other reader of
+  // one is an instruction it rewrites with the same pointer.
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (MachineBasicBlock &MBB : *MF)
+      for (MachineInstr &MI : MBB.instrs()) {
+        if (MI.isDebugInstr() || MI.isBundle() || Drops.contains(&MI) ||
+            (!MI.isKill() && !TII->isCopyInstr(MI)))
+          continue;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (!MO.isReg() || !MO.readsReg() || !MO.getReg())
+            continue;
+          SmallPtrSet<MachineInstr *, 2> Defs;
+          RDI.getGlobalReachingDefs(&MI, MO.getReg(), Defs);
+          for (MachineInstr *Def : Defs)
+            if (const MachineInstr *Load = Drops.lookup(Def);
+                Load && !Drops.contains(&MI)) {
+              Drops[&MI] = Load;
+              Changed = true;
+            }
+        }
+      }
+  }
+  for (MachineBasicBlock &MBB : *MF)
+    for (MachineInstr &MI : MBB.instrs()) {
+      if (MI.isDebugInstr() || MI.isBundle() ||
+          (Drops.contains(&MI) && (MI.isKill() || TII->isCopyInstr(MI))))
+        continue;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.readsReg() || !MO.getReg())
+          continue;
+        SmallPtrSet<MachineInstr *, 2> Defs;
+        RDI.getGlobalReachingDefs(&MI, MO.getReg(), Defs);
+        for (MachineInstr *Def : Defs) {
+          const MachineInstr *Load = Drops.lookup(Def);
+          if (Load && none_of(Rewritten.lookup(&MI),
+                              [&](const MachineInstr *Rewrite) {
+                                return isSameLoad(Rewrite, Load);
+                              }))
+            reportFatalInternalError(Twine("'") + MF->getName() +
+                                     "' reads a value the linker may drop "
+                                     "without rewriting the reader");
+        }
+      }
+    }
+}
+#endif
 
 // A fused site has no relocation of its own, so one marks it.
 void AsmPrinter::emitFusedSite(const FusedSite &Site, const MCSymbol *Pointer) {
