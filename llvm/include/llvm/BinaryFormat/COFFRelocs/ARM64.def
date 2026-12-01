@@ -80,7 +80,7 @@ COFF_LLVM_ROW(FUSED_TEST_NZ,           None,     None,   Whole, 0, Test,   Resiz
 COFF_LLVM_ROW(TPOFF_HIGH12A,           Imm12,    TpOff,  Hi12,  0, None,   0, Field, 0, 4, Field)
 COFF_LLVM_ROW(TPOFF_LOW12A_NC,         Imm12,    TpOff,  Lo12,  0, None,   Wraps, Field, 0, 4, Field)
 COFF_LLVM_ROW(TPOFF_LOW12L_NC,         Imm12Ldr, TpOff,  Lo12,  0, None,   Wraps, Field, 0, 4, Field)
-COFF_LLVM_ROW(TLS_BASE,                None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 24, Tls)
+COFF_LLVM_ROW(TLS_BASE,                None,     None,   Whole, 0, None,   NoSymbol | Resizes, Base, 0, 24, Tls)
 COFF_LLVM_ROW(GOTTPOFF_PAGE21,         Adr21,    Page,   Whole, 0, None,   Got | Wraps, Field, 0, 4, Field)
 COFF_LLVM_ROW(GOTTPOFF_LOW12L,         Imm12Ldr, RVA,    Lo12,  0, None,   Got | Wraps, Field, 0, 4, Field)
 COFF_LLVM_ROW(TPOFF_LOW12A,            Imm12,    TpOff,  Whole, 0, None,   0, Field, 0, 4, Field)

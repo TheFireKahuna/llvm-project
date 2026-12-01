@@ -529,6 +529,7 @@ enum class RelocSite : uint8_t {
   Use,       ///< Reads a Read's register as the row's Use says.
   Page,      ///< Its page, for a load of it or the forming of its address.
   Opaque,    ///< A field of an object that states no sites.
+  Base,      ///< Forms the base of its image's thread-locals; names nothing.
   None,      ///< Names no symbol, or nothing depends on where it lives.
 };
 

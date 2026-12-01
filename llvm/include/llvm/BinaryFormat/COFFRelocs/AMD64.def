@@ -68,7 +68,7 @@ COFF_LLVM_ROW(FUSED_ADD,       None, None, Whole,  0, Add, NoSymbol | Resizes | 
 COFF_LLVM_ROW(FUSED_TEST,      None, None, Whole,  0, Test, Resizes | Fused, Test, 0, 3, Test)
 COFF_LLVM_ROW(TPOFF32,         S32,  TpOff, Whole, 0, None, 0, Field, 0, 4, Field)
 COFF_LLVM_ROW(ADDR32_PUSH,     S32,  VA, Whole,    0, None, Address | Wraps | Based | Forms, Address, 1, 4, Stated)
-COFF_LLVM_ROW(TLS_BASE,        None, None, Whole,  0, None, NoSymbol | Resizes, None, 0, 22, Tls)
+COFF_LLVM_ROW(TLS_BASE,        None, None, Whole,  0, None, NoSymbol | Resizes, Base, 0, 22, Tls)
 COFF_LLVM_ROW(INSERT,          None, None, Whole,  0, None, NoSymbol | Resizes, None, 0, 0, Insert)
 COFF_LLVM_FAMILY_ROW(MEM_JUMP,      4,    S32, PCEnd, Whole, 0, None, Resizes, Jump, 2, 4, Jump)
 COFF_LLVM_FAMILY_ROW(SPAN_LEB,      2,    None, None, Whole, 0, None, NoSymbol | Resizes, None, 0, 0, Uleb)
