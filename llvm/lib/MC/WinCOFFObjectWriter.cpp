@@ -155,6 +155,9 @@ class llvm::WinCOFFWriter {
   section_map SectionMap;
   symbol_map SymbolMap;
   section_offset_map SecRelSymbolMap;
+  // The index in its section of the relocation of each fixup that states its
+  // type, as .reloc and a marker do.
+  DenseMap<const MCFixup *, uint32_t> LiteralRelocations;
 
   symbol_list WeakDefaults;
 
@@ -958,6 +961,7 @@ void WinCOFFWriter::reset() {
   SectionMap.clear();
   SymbolMap.clear();
   SecRelSymbolMap.clear();
+  LiteralRelocations.clear();
   WeakDefaults.clear();
   SecRelSymbolCount = 0;
 }
@@ -1033,7 +1037,9 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     Reloc.Data.VirtualAddress = Asm->getFragmentOffset(F) + Fixup.getOffset();
     Reloc.Data.SymbolTableIndex = Target.getConstant();
     Reloc.Data.Type = Literal;
-    SectionMap[F.getParent()]->Relocations.push_back(Reloc);
+    relocations &Relocations = SectionMap[F.getParent()]->Relocations;
+    LiteralRelocations[&Fixup] = Relocations.size();
+    Relocations.push_back(Reloc);
     return;
   }
   if (IsLiteral && !Target.getAddSym())
@@ -1241,6 +1247,8 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   }
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
+    if (IsLiteral)
+      LiteralRelocations[&Fixup] = Sec->Relocations.size();
     Sec->Relocations.push_back(Reloc);
     if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
         (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
@@ -1325,7 +1333,8 @@ void WinCOFFWriter::recordSpan(const MCFragment &F, const MCFixup &Fixup,
   // A section whose spans state its layout states a distance in it by B's
   // offset, without labels.
   if (int Kind = COFF::getSpanKind(Header.Machine, Type);
-      Kind >= int(COFF::SpanData) && &A.getSection() == &B.getSection() &&
+      Kind >= 0 && COFF::isDataSpan(Header.Machine, Kind) &&
+      &A.getSection() == &B.getSection() &&
       A.getSection().isLinkerRelaxable()) {
     OWriter.addSpan(F, Fixup, A.getSection(), Kind, OffsetOfB);
     FixedValue = OffsetOfA - OffsetOfB;
@@ -1600,7 +1609,7 @@ uint64_t WinCOFFWriter::writeObject() {
     }
 
     // SiteFacts: each fact by the index of its relocation in its section's
-    // table. Markers at one offset are its fused relocations in their order.
+    // table, a marker's that of its fixup's.
     if (!OWriter.SiteFacts.empty()) {
       struct Entry {
         COFFSection *Section;
@@ -1608,13 +1617,15 @@ uint64_t WinCOFFWriter::writeObject() {
         uint64_t Fact, Value;
       };
       SmallVector<Entry, 0> Entries;
-      DenseMap<std::pair<const MCSection *, uint64_t>, unsigned> AtOffset;
-      DenseMap<const MCSymbol *, unsigned> Nth;
-      for (const MCSymbol *Marker : OWriter.FusedMarkers)
-        Nth.try_emplace(
-            Marker,
-            AtOffset[{&Marker->getSection(), Asm->getSymbolOffset(*Marker)}]++);
       for (const WinCOFFObjectWriter::SiteFact &Fact : OWriter.SiteFacts) {
+        if (!Fact.At) {
+          auto It =
+              LiteralRelocations.find(&Fact.Frag->getFixups()[Fact.Fixup]);
+          if (It != LiteralRelocations.end())
+            Entries.push_back({SectionMap.lookup(Fact.Frag->getParent()),
+                               It->second, Fact.Fact, Fact.Value});
+          continue;
+        }
         COFFSection *Section = SectionMap.lookup(&Fact.At->getSection());
         uint64_t Offset = Asm->getSymbolOffset(*Fact.At);
         relocations Empty;
@@ -1631,15 +1642,6 @@ uint64_t WinCOFFWriter::writeObject() {
                 COFF::getSiteExtent(Header.Machine, std::prev(Site)->Data.Type)
                     .After)
           --Site;
-        if (auto It = Nth.find(Fact.At); It != Nth.end())
-          for (auto [I, Skip] = std::pair(Site, It->second);
-               I != Relocations.end() && I->Data.VirtualAddress == Offset; ++I)
-            if (COFF::getFusedMarkerUse(Header.Machine, I->Data.Type) !=
-                    COFF::FusedUse::None &&
-                !Skip--) {
-              Site = I;
-              break;
-            }
         // A form of a site whose field the assembler resolved is of none.
         if (Fact.Fact == COFF::SiteFactForm &&
             (Site == Relocations.end() || Site->Data.VirtualAddress != Offset))
@@ -1773,7 +1775,6 @@ void WinCOFFObjectWriter::reset() {
   IncrementalLinkerCompatible = false;
   LinkFacts.clear();
   SiteFacts.clear();
-  FusedMarkers.clear();
   SiteForms.clear();
   SiteFormIndex.clear();
   FixedSizeSections.clear();
@@ -1811,50 +1812,53 @@ static bool isPaired(const MCFragment &F) {
 
 void WinCOFFObjectWriter::stateResizableCode() {
   uint16_t Machine = TargetObjectWriter->getMachine();
-  // .reloc places a marker only once the layout is done, so the fragment of
-  // the instruction a marker marks, which the marker ends, is a site here,
-  // as is one whose instruction the linker may write in a stated form.
+  // A fragment whose instruction the linker may write in a stated form is a
+  // site.
   SmallPtrSet<const MCFragment *, 16> Marked;
   for (const SiteFact &S : SiteFacts)
-    if (S.Fact == COFF::SiteFactForm && S.At->getFragment())
+    if (S.Fact == COFF::SiteFactForm && S.At && S.At->getFragment())
       Marked.insert(S.At->getFragment());
-  for (const auto &Reloc : Asm->getRelocDirectives()) {
-    MCValue At, Value;
-    if (!mc::isRelocRelocation(Reloc.Kind) ||
-        !Reloc.Offset.evaluateAsRelocatable(At, nullptr) || !At.getAddSym() ||
-        At.getConstant() || !At.getAddSym()->getFragment() ||
-        !Reloc.Expr->evaluateAsRelocatable(Value, nullptr))
-      continue;
-    uint16_t Type = getCOFFRelocType(Reloc.Kind);
-    if (COFF::getRelocFamilyIndex(Type) >= 0)
-      Type += Value.getConstant();
-    const MCSymbol *A = Value.getAddSym();
-    if (COFF::relocationMayResizeCode(Machine, Type, A ? A->getName() : ""))
-      Marked.insert(At.getAddSym()->getFragment());
-  }
 
+  // Each code section with candidates is decided once, now that it is
+  // complete. A fragment is the linker's where it ends a site that the linker
+  // may resize, a jump but the conditional of a pair, or an instruction that
+  // reads another section, before which the linker may put a guard's call.
+  // The section is the linker's where it holds a site other than a jump to a
+  // point of its own, and nothing pins it at its size.
   for (MCSection &Sec : *Asm) {
-    if (!Sec.isLinkerRelaxable() || !Sec.isText())
+    if (Sec.firstLinkerRelaxable() != MCSection::UndecidedLinkerRelaxable)
       continue;
-    // A fragment is the linker's where it ends a site that the linker may
-    // resize, a jump but the conditional of a pair, or an instruction that
-    // reads another section, before which the linker may put a guard's call.
-    // The section is the linker's where it holds a site other than a jump to
-    // a point of its own.
     bool Sites = false;
     unsigned First = -1u;
+    SmallVector<MCFragment *, 0> Kept;
     for (MCFragment &F : Sec) {
-      bool Site = Marked.contains(&F), Kept = Site;
-      for (const MCFixup &Fixup :
-           concat<const MCFixup>(F.getFixups(), F.getVarFixups())) {
+      auto Fixups = concat<const MCFixup>(F.getFixups(), F.getVarFixups());
+      bool Candidate = any_of(Fixups, [](const MCFixup &Fixup) {
+        return Fixup.isLinkerRelaxable();
+      });
+      bool Site = Marked.contains(&F), Keep = Site;
+      for (const MCFixup &Fixup : Fixups) {
         uint16_t Type = getCOFFSiteType(Fixup.getKind());
         uint16_t Family = COFF::getRelocFamily(Type);
         MCValue Value;
-        if (!F.isLinkerRelaxable())
+        if (!Candidate)
           break;
-        if (!Type || !Fixup.getValue()->evaluateAsRelocatable(Value, nullptr))
+        if (!Fixup.getValue()->evaluateAsRelocatable(Value, nullptr))
           continue;
         const MCSymbol *A = Value.getAddSym();
+        // A marker states its type in its kind, a family's member in its
+        // constant, and its site ends the fragment.
+        if (mc::isRelocRelocation(Fixup.getKind())) {
+          Type = getCOFFRelocType(Fixup.getKind());
+          if (COFF::getRelocFamilyIndex(Type) >= 0)
+            Type += Value.getConstant();
+          Site |= COFF::relocationMayResizeCode(Machine, Type,
+                                                A ? A->getName() : "");
+          Keep |= Site;
+          continue;
+        }
+        if (!Type)
+          continue;
         bool Away = !A || !A->isInSection() || &A->getSection() != &Sec;
         bool Guarded =
             Away && COFF::hasRelocFlag(Machine, Type, COFF::RelocFlag::Waits);
@@ -1863,19 +1867,21 @@ void WinCOFFObjectWriter::stateResizableCode() {
                 (COFF::relocationMayResizeCode(Machine, Type,
                                                A ? A->getName() : "") &&
                  (Away || !Jump));
-        Kept |= Site || (Jump && !isPaired(F));
+        Keep |= Site || (Jump && !isPaired(F));
       }
-      F.setLinkerRelaxable(F.isLinkerRelaxable() && Kept);
       Sites |= Site;
-      if (F.isLinkerRelaxable())
+      if (Candidate && Keep) {
+        Kept.push_back(&F);
         First = std::min(First, F.getLayoutOrder());
+      }
     }
-    if (!Sites) {
-      for (MCFragment &F : Sec)
-        F.setLinkerRelaxable(false);
-      First = -1u;
+    if (!Sites || keepsSize(Sec, First)) {
+      Sec.setFirstLinkerRelaxable(-1u);
+      continue;
     }
     Sec.setFirstLinkerRelaxable(First);
+    for (MCFragment *F : Kept)
+      F->setLinkerRelaxable();
   }
 }
 
@@ -1961,9 +1967,8 @@ bool WinCOFFObjectWriter::isSymbolRefDifferenceFullyResolvedImpl(
 // of the no-operations that redo it, and no .org or fill of computed length. An
 // alignment of at most the shortest no-operation, and one of a loop that a
 // cache line keeps, pads alike in every link.
-bool WinCOFFObjectWriter::keepsSize(const MCSection &Sec) const {
-  if (!Sec.isLinkerRelaxable())
-    return false;
+bool WinCOFFObjectWriter::keepsSize(const MCSection &Sec,
+                                    unsigned First) const {
   if (FixedSizeSections.contains(&Sec))
     return true;
   // An ARM64 no-operation is 4 bytes, which data is not padded by.
@@ -1971,7 +1976,7 @@ bool WinCOFFObjectWriter::keepsSize(const MCSection &Sec) const {
   if (COFF::isAnyArm64(TargetObjectWriter->getMachine()) && Sec.isText())
     MinNop = 4;
   for (const MCFragment &F : Sec) {
-    bool After = F.getLayoutOrder() > Sec.firstLinkerRelaxable();
+    bool After = F.getLayoutOrder() > First;
     int64_t Count;
     Off = (Off + F.getFixedSize()) % MinNop;
     switch (F.getKind()) {
@@ -1979,9 +1984,11 @@ bool WinCOFFObjectWriter::keepsSize(const MCSection &Sec) const {
       unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
                              ? F.getAlignMaxBytesToEmit()
                              : 0;
+      // An exception table states an alignment by zeros that it may skip.
       if (After && F.getAlignment() > Align(MinNop) && !F.getAlignLoopEnd() &&
-          (F.hasAlignEmitNops() ? !isUInt<12>(MaxSkip) || Off
-                                : !F.isLinkerRelaxable()))
+          (F.hasAlignEmitNops()
+               ? !isUInt<12>(MaxSkip) || Off
+               : Sec.isText() || F.getAlignFill() || !isUInt<12>(MaxSkip)))
         return true;
       if (F.getAlignment() >= Align(MinNop))
         Off = 0;

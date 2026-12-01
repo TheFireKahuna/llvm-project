@@ -16,8 +16,6 @@
 // CC1-DAG:     "-Wget-proc-address-type"
 // CC1-DAG:     "-mframe-pointer=non-leaf"
 // CC1-DAG:     "-funwind-tables=2"
-// CC1-DAG:     "-ffunction-sections"
-// CC1-DAG:     "-fdata-sections"
 // CC1-DAG:     "-ftrivial-auto-var-init=zero"
 // CC1-DAG:     "-pthread"
 // CC1-DAG:     "-fdeclspec"
@@ -55,7 +53,6 @@
 // MANDATORY:      warning: ignoring '-fno-data-sections' option as it is not currently supported for target 'aarch64-pc-windows-ntposix'
 // MANDATORY-NEXT: warning: ignoring '-fno-unwind-tables' option as it is not currently supported for target 'aarch64-pc-windows-ntposix'
 // MANDATORY-DAG:  "-funwind-tables=2"
-// MANDATORY-DAG:  "-fdata-sections"
 
 // The options that would change a function's type id are errors, and so is a
 // hot patch, which would overwrite it. A 16-bit wchar_t is the Win32 face's,

@@ -267,7 +267,7 @@ constexpr unsigned getArm64InvertBit(JumpShape Shape) {
          : Shape >= JumpShape::CmpReg                       ? 21
                                                             : 0;
 }
-/// The type of the field of a span of \p Kind, SpanData or more, on
+/// The type of the field of a span of data of \p Kind (isDataSpan) on
 /// \p Machine: the last three count bytes on AMD64 and instructions on ARM64.
 constexpr uint16_t getSpanType(uint16_t Machine, unsigned Kind) {
   bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
@@ -279,7 +279,8 @@ constexpr uint16_t getSpanType(uint16_t Machine, unsigned Kind) {
       IMAGE_REL_LLVM_SSPAN_WORDS18};
   constexpr uint16_t Bytes[] = {IMAGE_REL_LLVM_USPAN8, IMAGE_REL_LLVM_USPAN16,
                                 IMAGE_REL_LLVM_SSPAN_EPILOGV2};
-  return AMD64 && Kind == SpanData + 2   ? IMAGE_REL_AMD64_SSPAN32
+  return !AMD64 && Kind == SpanPacked    ? IMAGE_REL_LLVM_USPAN_PACKED
+         : AMD64 && Kind == SpanData + 2 ? IMAGE_REL_AMD64_SSPAN32
          : AMD64 && Kind >= SpanData + 6 ? Bytes[Kind - SpanData - 6]
                                          : Types[Kind - SpanData];
 }
@@ -303,10 +304,11 @@ inline int getSpanKind(uint16_t Machine, uint16_t Type) {
     return Row->Field == RelocField::S32 && Row->Expr == RelocExpr::PCEnd
                ? int(SpanRel32 + getRelocK(*Row, Type))
                : -1;
-  return Type == IMAGE_REL_ARM64_BRANCH26     ? 0
-         : Type == IMAGE_REL_ARM64_REL21      ? 3
-         : Type == IMAGE_REL_LLVM_LDR_LITERAL ? 5
-                                              : -1;
+  return Type == IMAGE_REL_ARM64_BRANCH26      ? 0
+         : Type == IMAGE_REL_LLVM_USPAN_PACKED ? int(SpanPacked)
+         : Type == IMAGE_REL_ARM64_REL21       ? 3
+         : Type == IMAGE_REL_LLVM_LDR_LITERAL  ? 5
+                                               : -1;
 }
 /// The field of a span of \p Kind and \p Operand on \p Machine. ARM64's
 /// kinds below SpanData count from their instruction.
@@ -321,10 +323,11 @@ inline RelocField getSpanField(uint16_t Machine, unsigned Kind,
     return getJumpField(Machine, Operand | (Kind == SpanJump8 ? JumpShort : 0));
   if (AMD64)
     return RelocField::S32;
-  return Kind == SpanBack ? RelocField::Back16
-         : Kind == 3      ? RelocField::Adr21
-         : Kind == 5      ? RelocField::Br19
-                          : RelocField::Br26;
+  return Kind == SpanPacked ? RelocField::Packed
+         : Kind == SpanBack ? RelocField::Back16
+         : Kind == 3        ? RelocField::Adr21
+         : Kind == 5        ? RelocField::Br19
+                            : RelocField::Br26;
 }
 
 /// The code of a read of \p Bytes bytes, or of an unfixed width for 0: 0 is

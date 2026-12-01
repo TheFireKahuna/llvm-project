@@ -1353,8 +1353,7 @@ public:
   /// Itanium and NT-POSIX the linker takes a data object's extent from its
   /// section.
   bool hasDefaultDataSections() const {
-    return isOSBinFormatXCOFF() || isWasm() ||
-           isWindowsItaniumOrNTPOSIXEnvironment();
+    return isOSBinFormatXCOFF() || isWasm();
   }
 
   /// Returns the default wchar_t size (in bytes) for this target triple.

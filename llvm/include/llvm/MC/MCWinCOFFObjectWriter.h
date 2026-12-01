@@ -112,15 +112,15 @@ public:
   /// The flags of the object's link records.
   uint64_t LinkRecordsFlags = 0;
 
-  /// A fact of the SiteFacts group, of the first relocation at a label.
+  /// A fact of the SiteFacts group: of the first relocation at a label, or
+  /// where At is null, of that of fixup Fixup of Frag.
   struct SiteFact {
     const MCSymbol *At;
     uint64_t Fact, Value;
+    const MCFragment *Frag = nullptr;
+    uint32_t Fixup = 0;
   };
   std::vector<SiteFact> SiteFacts;
-  /// The labels of the fused markers in order, by which markers at one offset
-  /// are told apart.
-  std::vector<const MCSymbol *> FusedMarkers;
   /// The SiteForms group's entries as they are written, and their index.
   SmallString<0> SiteForms;
   StringMap<unsigned> SiteFormIndex;
@@ -176,8 +176,9 @@ public:
   /// Sections with a value that depends on their layout and that no
   /// relocation states, which the linker may not resize.
   SmallPtrSet<const MCSection *, 0> FixedSizeSections;
-  /// Whether the linker may not resize \p Sec, which it otherwise may.
-  bool keepsSize(const MCSection &Sec) const;
+  /// Whether the linker may not resize \p Sec, which it otherwise may from
+  /// its fragment of order \p First on.
+  bool keepsSize(const MCSection &Sec, unsigned First) const;
 
   WinCOFFObjectWriter(std::unique_ptr<MCWinCOFFObjectTargetWriter> MOTW,
                       raw_pwrite_stream &OS);

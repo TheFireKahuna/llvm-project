@@ -37,13 +37,12 @@ public:
   /// state management
   void reset() override {
     CurSymbol = nullptr;
-    FusedSite.Offset = Behind.Offset = nullptr;
-    DerivedSites.clear();
+    Markers.clear();
+    Labels = 0;
     PrevJump = 0;
     JumpsOver = false;
     OnlyNextReads = false;
     Dead = 0;
-    MarkerCount = 0;
     Symvers.clear();
     MCObjectStreamer::reset();
   }
@@ -105,30 +104,25 @@ protected:
   /// the instruction of a fused site of each use.
   std::unique_ptr<const MCInstrInfo> MCII;
   StringRef FusedForms[size_t(COFF::FusedUse::Test) + 1];
-  /// The marker of a fused site until its instruction is emitted, which
-  /// completes its type. Expr is the pointer it names; Index and
+  /// A marker, from its .reloc until the next instruction, which completes
+  /// its type and at whose start it becomes a fixup: a fused site's, or a
+  /// thread-local base's. Expr is the pointer it names; Index and
   /// ThreadPointer are what COFF::SiteFactIndex and
-  /// COFF::SiteFactThreadPointer state, or -1, and IndexFact and
-  /// ThreadPointerFact where the writer holds those facts; Order is its place
-  /// among the object's markers. A marker of a derived value behind another
-  /// at one instruction waits in Behind for its fact.
+  /// COFF::SiteFactThreadPointer state, or -1; Facts are the rest stated of
+  /// it.
   struct PendingMarker {
-    const MCExpr *Offset = nullptr;
     const MCSymbol *Pointer;
     SMLoc Loc;
     uint16_t Type;
     COFF::FusedUse Use;
     const MCExpr *Expr;
-    int Index;
+    int Index = -1;
     int ThreadPointer = -1;
-    int IndexFact = -1, ThreadPointerFact = -1;
     bool IndexedRead = false;
-    unsigned Order = 0;
-  } FusedSite, Behind;
-  /// The markers of the values a record chain derived that the next
-  /// instruction, of any form, reads.
-  SmallVector<PendingMarker, 2> DerivedSites;
-  unsigned MarkerCount = 0;
+    SmallVector<std::pair<uint64_t, uint64_t>, 1> Facts;
+  };
+  /// The markers of the next instruction, in the order assembly stated them.
+  SmallVector<PendingMarker, 2> Markers;
   /// Assembly stated COFF::SiteFactOnlyNextReads of the next instruction.
   bool OnlyNextReads = false;
   /// What assembly stated dead at the next instruction (COFF::SiteFactDead).
@@ -139,13 +133,14 @@ protected:
   bool LineLabel = false;
 
   /// What a target states of the instruction at a fused marker: the marker's
-  /// type, and the bits of its COFF::SiteFactIndex and
-  /// COFF::SiteFactThreadPointer values beyond what assembly states.
-  /// SecondStep says that a record chain's instruction is the second of the
-  /// two steps that read one value; FormFacts are the marker's
-  /// COFF::SiteFactForm values.
+  /// type, what a type that names no symbol holds in its index, and the bits
+  /// of its COFF::SiteFactIndex and COFF::SiteFactThreadPointer values beyond
+  /// what assembly states. SecondStep says that a record chain's instruction
+  /// is the second of the two steps that read one value; FormFacts are the
+  /// marker's COFF::SiteFactForm values.
   struct FusedSiteForm {
     uint16_t Type;
+    uint32_t Number = 0;
     uint64_t IndexBits = 0;
     uint64_t ThreadPointerBits = 0;
     bool SecondStep = false;
@@ -169,10 +164,12 @@ protected:
   /// assembler resolves no distance across it; with padding between, the code
   /// begins in \p From.
   void endResizableCode(MCFragment *From = nullptr);
-  /// Where the current instruction began, and whether it directly follows
-  /// the last.
+  /// Where the current instruction began, whether it directly follows the
+  /// last, and whether a label that something may jump to is between them.
   MCFragment *BeginFrag = nullptr;
-  bool Follows = false;
+  bool Follows = false, Labeled = false;
+  /// Such labels since the last instruction, but those of markers.
+  unsigned Labels = 0;
   /// The JUMP number of the last instruction where it is a conditional jump
   /// that a jmp or b after it may be one jump with, and whether assembly
   /// stated COFF::SiteFactJumpOver of the next instruction.
@@ -200,17 +197,19 @@ protected:
   /// writes in the place of a site's instructions.
   unsigned addSiteForm(ArrayRef<SiteFormPiece> Pieces);
 
-  void reportMisplacedFusedSite();
-  /// Completes the fused relocation types from \p Inst, emitted next, which
-  /// reads the register of operand \p RegOp as \p Use, is a fused read with
-  /// \p IsRead, and with \p Tail is a jump the linker may delete once direct.
-  /// Returns the pending marker's label where the site begins at \p Inst,
-  /// which a target may move with the site.
-  MCSymbol *checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
-                       COFF::FusedUse Use, unsigned RegOp, bool IsRead,
-                       bool Tail = false);
-  /// Before checkFused: a pending fused index of the TLS index's address is
-  /// the access through it, and any other reads the register of the two that
+  void reportMisplacedFusedSite(const PendingMarker &Site);
+  /// Completes the types of the markers from \p Inst, just emitted at
+  /// \p Offset of \p F, which reads the register of operand \p RegOp as
+  /// \p Use, is a fused read with \p IsRead, and with \p Tail is a jump the
+  /// linker may delete once direct; and makes each a fixup there.
+  void checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
+                  COFF::FusedUse Use, unsigned RegOp, bool IsRead, bool Tail,
+                  MCFragment &F, uint64_t Offset);
+  /// The marker of the next instruction's own site, if it has one: a fused
+  /// one whose fact names no value a record chain derived.
+  const PendingMarker *getFusedSite() const;
+  /// Before checkFused: a fused index of the TLS index's address is the
+  /// access through it, and any other reads the register of the two that
   /// \p Inst adds that its fact names.
   void selectFusedIndex(const MCInst &Inst, COFF::FusedUse &Use,
                         unsigned &RegOp) const;

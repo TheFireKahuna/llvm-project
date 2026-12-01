@@ -166,6 +166,7 @@ void MCWinCOFFStreamer::changeSection(MCSection *Section, uint32_t Subsection) {
 
 void MCWinCOFFStreamer::emitLabel(MCSymbol *S, SMLoc Loc) {
   auto *Symbol = static_cast<MCSymbolCOFF *>(S);
+  Labels += !LineLabel;
   MCObjectStreamer::emitLabel(Symbol, Loc);
 }
 
@@ -346,55 +347,27 @@ void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
     JumpsOver = true;
     return;
   }
+  // A fact stated after a marker is the marker's; any other is that of the
+  // first relocation at a label here, which is no way to anything.
+  PendingMarker *Site = Markers.empty() ? nullptr : &Markers.back();
   if (Fact == COFF::SiteFactIndexedRead) {
-    if (FusedSite.Offset && FusedSite.Use == COFF::FusedUse::Access)
-      FusedSite.IndexedRead = true;
+    if (Site && Site->Use == COFF::FusedUse::Access)
+      Site->IndexedRead = true;
     else
-      getContext().reportError(FusedSite.Offset ? FusedSite.Loc : SMLoc(),
+      getContext().reportError(Site ? Site->Loc : SMLoc(),
                                "site fact 9 is of no fused access");
-    return;
-  }
-  // The marker of a fused site is a label that moves with the site.
-  MCValue Site;
-  const MCSymbol *At = nullptr;
-  int Slot = getWriter().SiteFacts.size();
-  if (!FusedSite.Offset) {
+  } else if (!Site) {
     MCSymbol *Here = getContext().createTempSymbol();
-    emitLabel(Here);
-    At = Here;
-  } else if (FusedSite.Offset->evaluateAsRelocatable(Site, nullptr) &&
-             !Site.getSubSym() && !Site.getConstant()) {
-    At = Site.getAddSym();
+    MCObjectStreamer::emitLabel(Here);
+    getWriter().SiteFacts.push_back({Here, Fact, Value});
+  } else if (Fact == COFF::SiteFactIndex) {
     // The instruction of the site states the rest of each value.
-    if (Fact == COFF::SiteFactIndex) {
-      Value &= 15 | COFF::SiteFactViaFirst;
-      FusedSite.Index = Value;
-      FusedSite.IndexFact = Slot;
-    } else if (Fact == COFF::SiteFactThreadPointer) {
-      Value &= 31;
-      FusedSite.ThreadPointer = Value;
-      FusedSite.ThreadPointerFact = Slot;
-    }
-    // A value a record chain derived leaves the marker to its reader.
-    uint64_t Code = Value & ~COFF::SiteFactViaFirst;
-    bool IsDerived = Fact == COFF::SiteFactIndex &&
-                     FusedSite.Use == COFF::FusedUse::Index &&
-                     Code >= COFF::SiteFactIndexPlace &&
-                     Code <= COFF::SiteFactIndexForm;
-    if (IsDerived)
-      DerivedSites.push_back(FusedSite);
-    else if (Behind.Offset)
-      reportMisplacedFusedSite();
-    if (IsDerived || Behind.Offset) {
-      FusedSite = Behind;
-      Behind.Offset = nullptr;
-    }
+    Site->Index = Value & (15 | COFF::SiteFactViaFirst);
+  } else if (Fact == COFF::SiteFactThreadPointer) {
+    Site->ThreadPointer = Value & 31;
+  } else {
+    Site->Facts.push_back({Fact, Value});
   }
-  if (At)
-    getWriter().SiteFacts.push_back({At, Fact, Value});
-  else
-    getContext().reportError(FusedSite.Loc,
-                             "site fact is of a marker that is at no label");
 }
 
 void MCWinCOFFStreamer::emitCOFFSymbolIndex(MCSymbol const *Symbol) {
@@ -583,33 +556,38 @@ unsigned MCWinCOFFStreamer::addSiteForm(ArrayRef<SiteFormPiece> Pieces) {
   return getWriter().addSiteForm(Entry);
 }
 
-void MCWinCOFFStreamer::reportMisplacedFusedSite() {
+void MCWinCOFFStreamer::reportMisplacedFusedSite(const PendingMarker &Site) {
   getContext().reportError(
-      FusedSite.Loc,
-      Twine("fused ") + FusedKinds[size_t(FusedSite.Use)] +
-          (COFF::relocationNamesNoSymbol(getMachine(getContext()),
-                                         FusedSite.Type)
+      Site.Loc,
+      Twine("fused ") + FusedKinds[size_t(Site.Use)] +
+          (COFF::relocationNamesNoSymbol(getMachine(getContext()), Site.Type)
                ? " is not at a "
                : " does not name a pointer at a ") +
-          FusedForms[size_t(FusedSite.Use)]);
+          FusedForms[size_t(Site.Use)]);
 }
 
 void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
   MCFragment *Last = getCurrentFragment();
   if (!From)
     From = Last;
-  MCSection *Sec = From->getParent();
-  if (!Sec->isLinkerRelaxable())
-    Sec->setFirstLinkerRelaxable(From->getLayoutOrder());
-  for (MCFragment *F = From; F != Last; F = F->getNext())
-    F->setLinkerRelaxable();
-  Last->setLinkerRelaxable();
+  // The code's fixups state that the linker may resize it; which of the
+  // section's fragments are the linker's is decided once the section is
+  // complete.
+  From->getParent()->setFirstLinkerRelaxable(
+      MCSection::UndecidedLinkerRelaxable);
+  for (MCFragment *F = From;; F = F->getNext()) {
+    for (MCFixup &Fixup : F->getFixups())
+      Fixup.setLinkerRelaxable();
+    if (F == Last)
+      break;
+  }
   newFragment();
 }
 
 void MCWinCOFFStreamer::beginInstruction() {
   BeginFrag = getCurrentFragment();
   Follows = getInstEnd() == std::pair(BeginFrag, getCurFragSize());
+  Labeled = std::exchange(Labels, 0);
 }
 
 void MCWinCOFFStreamer::finishInstruction(bool Resizable, MCFragment *From) {
@@ -641,55 +619,67 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
                                            const MCExpr *Expr, SMLoc Loc) {
   std::optional<MCFixupKind> Kind =
       getAssembler().getBackend().getFixupKind(Name);
-  uint16_t Machine = getMachine(getContext());
   uint16_t Type =
       Kind && mc::isRelocRelocation(*Kind) ? getCOFFRelocType(*Kind) : 0;
-  COFF::FusedUse Use =
-      MCII ? COFF::getFusedMarkerUse(Machine, Type) : COFF::FusedUse::None;
-  // A marker's site records it, with the type that the site's instruction
-  // and unwind frame complete.
-  if (Use == COFF::FusedUse::None)
-    MCObjectStreamer::emitRelocDirective(Offset, Name, Expr, Loc);
-  // A thread-local base is at its site, whose instructions the linker may
-  // resize.
-  if (MCII && Type == COFF::IMAGE_REL_LLVM_TLS_BASE) {
-    MCValue Site;
-    if (!isLabelAt(Offset, getCurrentFragment(), getCurFragSize(), Site))
-      getContext().reportError(Loc, Name + " marks code that the linker may "
-                                           "resize and is not at that code");
-    else
-      SiteInsts = TlsBaseInsts;
-  }
-  if (Use == COFF::FusedUse::None)
-    return;
+  COFF::FusedUse Use = COFF::getFusedMarkerUse(getMachine(getContext()), Type);
+  // A marker of a fused site or a thread-local base is a fixup at the start
+  // of the next instruction, which completes its type; its label is no way
+  // to that instruction.
+  if (!MCII ||
+      (Use == COFF::FusedUse::None && Type != COFF::IMAGE_REL_LLVM_TLS_BASE))
+    return MCObjectStreamer::emitRelocDirective(Offset, Name, Expr, Loc);
   MCValue At;
-  if (Offset.evaluateAsRelocatable(At, nullptr) && At.getAddSym() &&
-      !At.getSubSym() && !At.getConstant())
-    getWriter().FusedMarkers.push_back(At.getAddSym());
-  if (FusedSite.Offset && Use == COFF::FusedUse::Index && !Behind.Offset)
-    Behind = FusedSite;
-  else if (FusedSite.Offset)
-    reportMisplacedFusedSite();
+  if (!isLabelAt(Offset, getCurrentFragment(), getCurFragSize(), At))
+    return getContext().reportError(Loc, Name + " is not at the instruction "
+                                                "it marks");
+  Labels -= Labels != 0;
+  // The linker may resize a thread-local base's instructions.
+  if (Type == COFF::IMAGE_REL_LLVM_TLS_BASE)
+    SiteInsts = TlsBaseInsts;
+  if (Expr)
+    visitUsedExpr(*Expr);
   auto *Pointer = dyn_cast_or_null<MCSymbolRefExpr>(Expr);
-  FusedSite = {
-      &Offset, Pointer ? &Pointer->getSymbol() : nullptr, Loc, Type, Use, Expr,
-      -1};
-  FusedSite.Order = MarkerCount++;
+  Markers.push_back({Pointer ? &Pointer->getSymbol() : nullptr,
+                     Loc,
+                     Type,
+                     Use,
+                     Expr,
+                     -1,
+                     -1,
+                     false,
+                     {}});
+}
+
+// Whether a marker of \p Use whose fact states \p Index marks a reader of a
+// value a record chain derived, which leaves the marker to that reader.
+static bool readsDerived(int Index, COFF::FusedUse Use) {
+  return Use == COFF::FusedUse::Index &&
+         (Index & 15) >= int(COFF::SiteFactIndexPlace) &&
+         (Index & 15) <= int(COFF::SiteFactIndexForm);
+}
+
+const MCWinCOFFStreamer::PendingMarker *
+MCWinCOFFStreamer::getFusedSite() const {
+  for (const PendingMarker &Site : Markers)
+    if (Site.Use != COFF::FusedUse::None && !readsDerived(Site.Index, Site.Use))
+      return &Site;
+  return nullptr;
 }
 
 void MCWinCOFFStreamer::selectFusedIndex(const MCInst &Inst,
                                          COFF::FusedUse &Use,
                                          unsigned &RegOp) const {
-  if (!FusedSite.Offset || FusedSite.Use != COFF::FusedUse::Index)
+  const PendingMarker *Site = getFusedSite();
+  if (!Site || Site->Use != COFF::FusedUse::Index)
     return;
-  int Word = FusedSite.Index & ~int(COFF::SiteFactViaFirst);
+  int Word = Site->Index & ~int(COFF::SiteFactViaFirst);
   if (Word == 0)
     Use = Use == COFF::FusedUse::Access ? COFF::FusedUse::Index
                                         : COFF::FusedUse::None;
   else if (!COFF::getTlsRecordWordSize(Word))
     Use = COFF::FusedUse::None;
   else if (Use == COFF::FusedUse::Index &&
-           !(FusedSite.Index & COFF::SiteFactViaFirst))
+           !(Site->Index & COFF::SiteFactViaFirst))
     RegOp = COFF::getFusedIndexOperand(Inst, RegOp);
 }
 
@@ -714,119 +704,81 @@ static bool readsFusedRegisterOnce(const MCInst &Inst, const MCInstrDesc &Desc,
 // The linker rewrites a fused site as its type says, which the instruction at
 // its marker completes; that the instruction reads what the marker's load
 // wrote is the statement of whoever writes the marker.
-MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
-                                        const MCSubtargetInfo &STI,
-                                        COFF::FusedUse Use, unsigned RegOp,
-                                        bool IsRead, bool Tail) {
-  const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
-  MCSymbol *Marker = nullptr;
-  const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
-  // Where a marker is, which must be a label at the instruction.
-  MCValue At;
-  if (Behind.Offset) {
-    reportMisplacedFusedSite();
-    Behind.Offset = nullptr;
-  }
-  uint16_t Machine = getMachine(getContext());
-  // The markers of the instruction, in their order, each with the type its
-  // instruction gives it and what the instruction states of its facts.
-  struct Stated {
-    PendingMarker Site;
-    FusedSiteForm Form;
-  };
-  SmallVector<Stated, 3> Sites;
-  // A reader of a value a record chain derived reads it in its first register
-  // source where the code says ViaFirst, and otherwise in its second or only
-  // one.
-  for (const PendingMarker &Site : DerivedSites) {
-    SmallVector<unsigned, 3> Sources;
-    for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E; ++I)
-      if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
-        Sources.push_back(I);
-    bool First = Site.Index & COFF::SiteFactViaFirst;
-    if (!isLabelAt(*Site.Offset, getCurrentFragment(), getCurFragSize(),
-                   At) ||
-        !Site.Pointer || Sources.empty()) {
-      getContext().reportError(Site.Loc, "fused index of a derived value is "
-                                         "not at an instruction that reads "
-                                         "it");
-      Sites.push_back({Site, {Site.Type}});
-      continue;
-    }
-    unsigned Source = Sources[First || Sources.size() == 1 ? 0 : 1];
-    Sites.push_back({Site, getFusedSiteForm(Inst, STI, Site, Source)});
-    // The linker may resize the instruction, or delete it with its chain.
-    SiteInsts = 1;
+void MCWinCOFFStreamer::checkFused(const MCInst &Inst,
+                                   const MCSubtargetInfo &STI,
+                                   COFF::FusedUse Use, unsigned RegOp,
+                                   bool IsRead, bool Tail, MCFragment &F,
+                                   uint64_t Offset) {
+  if (IsRead)
     getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
-  }
-  DerivedSites.clear();
-  // A fused site begins at its marker, and reads its register as the marker's
-  // type says, in one operand only, but a test against itself.
-  if (FusedSite.Offset) {
-    bool IsSite = Use == FusedSite.Use &&
-                  readsFusedRegisterOnce(Inst, Desc, MRI, Use, RegOp);
-    bool Here =
-        (FusedSite.Pointer ||
-         COFF::relocationNamesNoSymbol(Machine, FusedSite.Type)) &&
-        isLabelAt(*FusedSite.Offset, getCurrentFragment(), getCurFragSize(),
-                  At);
-    if (Here && !At.getConstant())
-      Marker = const_cast<MCSymbol *>(At.getAddSym());
-    // A marker that names no symbol is its target's to record, with the
-    // index its site gives.
-    FusedSiteForm Form{FusedSite.Type};
-    if (Here && IsSite)
-      Form = getFusedSiteForm(Inst, STI, FusedSite, RegOp);
-    if (FusedSite.Use == COFF::FusedUse::Jump)
+  if (Markers.empty())
+    return;
+  const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
+  const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
+  uint16_t Machine = getMachine(getContext());
+  const PendingMarker *Own = getFusedSite();
+  // The markers follow the fixups of the instruction's own fields that begin
+  // where it does, in the order assembly stated them.
+  unsigned Fixup = partition_point(F.getFixups(),
+                                   [&](const MCFixup &Field) {
+                                     return Field.getOffset() <= Offset;
+                                   }) -
+                   F.getFixups().begin();
+  SmallVector<MCFixup, 2> Fixups;
+  for (size_t I = 0, E = Markers.size(); I != E; ++I) {
+    PendingMarker &Site = Markers[I];
+    FusedSiteForm Form{Site.Type};
+    // A fused site begins at its marker, and reads its register as the
+    // marker's type says, in one operand only, but a test against itself.
+    bool IsSite =
+        &Site == Own && Use == Site.Use &&
+        (Site.Pointer || COFF::relocationNamesNoSymbol(Machine, Site.Type)) &&
+        readsFusedRegisterOnce(Inst, Desc, MRI, Use, RegOp);
+    if (readsDerived(Site.Index, Site.Use)) {
+      // A reader of a value a record chain derived reads it in its first
+      // register source where the code says ViaFirst, and otherwise in its
+      // second or only one. The linker may resize the instruction, or delete
+      // it with its chain.
+      SmallVector<unsigned, 3> Sources;
+      for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E;
+           ++I)
+        if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
+          Sources.push_back(I);
+      bool First = Site.Index & COFF::SiteFactViaFirst;
+      if (!Site.Pointer || Sources.empty())
+        getContext().reportError(Site.Loc, "fused index of a derived value is "
+                                           "not at an instruction that reads "
+                                           "it");
+      else
+        Form = getFusedSiteForm(Inst, STI, Site,
+                                Sources[First || Sources.size() == 1 ? 0 : 1]);
+      SiteInsts = 1;
+    } else if (IsSite) {
+      Form = getFusedSiteForm(Inst, STI, Site, RegOp);
+      // The linker may resize a site of one instruction with it.
+      if (Use != COFF::FusedUse::Jump &&
+          COFF::relocationMayResizeCode(
+              Machine, Form.Type, Site.Pointer ? Site.Pointer->getName() : ""))
+        SiteInsts = 1;
+    } else if (Site.Use != COFF::FusedUse::None) {
+      reportMisplacedFusedSite(Site);
+    }
+    if (Site.Use == COFF::FusedUse::Jump)
       Form.Type = IsSite && Tail ? COFF::IMAGE_REL_LLVM_FUSED_JUMP_TAIL
                                  : COFF::IMAGE_REL_LLVM_FUSED_JUMP;
-    if (!COFF::relocationNamesNoSymbol(Machine, FusedSite.Type))
-      Sites.push_back({FusedSite, Form});
-    if (!Here || !IsSite)
-      reportMisplacedFusedSite();
-    // The linker may resize a site of one instruction with it.
-    else if (Use != COFF::FusedUse::Jump &&
-             COFF::relocationMayResizeCode(
-                 Machine, Form.Type,
-                 FusedSite.Pointer ? FusedSite.Pointer->getName() : ""))
-      SiteInsts = 1;
-    FusedSite.Offset = nullptr;
-    getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
-  }
-  // The markers are relocations in the order assembly stated them. One of a
-  // family names its number in its addend. The fact of a fused index states
-  // its step of a record chain: the second marker of one pointer at an
-  // instruction states only that; the first of two is the chain's select;
-  // and the instruction tells the steps that read one value apart.
-  stable_sort(Sites, [](const Stated &A, const Stated &B) {
-    return A.Site.Order < B.Site.Order;
-  });
-  for (size_t I = 0, E = Sites.size(); I != E; ++I) {
-    const PendingMarker &Site = Sites[I].Site;
-    const FusedSiteForm &Form = Sites[I].Form;
-    uint16_t Family = COFF::getRelocFamily(Form.Type);
-    const MCExpr *Expr = Site.Expr;
-    if (Expr && Form.Type != Family)
-      Expr = MCBinaryExpr::createAdd(
-          Expr, MCConstantExpr::create(Form.Type - Family, getContext()),
-          getContext(), Site.Loc);
-    MCObjectStreamer::emitRelocDirective(
-        *Site.Offset, COFF::getLLVMRelocName(Machine, Family), Expr, Site.Loc);
-    MCValue At;
-    if (!Form.FormFacts.empty() &&
-        Site.Offset->evaluateAsRelocatable(At, nullptr) && At.getAddSym())
-      for (uint64_t Value : Form.FormFacts)
-        getWriter().SiteFacts.push_back(
-            {At.getAddSym(), COFF::SiteFactForm, Value});
-    if (Site.IndexFact >= 0) {
+    // The fact of a fused index states its step of a record chain: the second
+    // marker of one pointer at an instruction states only that; the first of
+    // two is the chain's select; and the instruction tells the steps that
+    // read one value apart.
+    if (Site.Index >= 0) {
       unsigned Code = Site.Index & 15, Refine = 0;
       if (Code <= COFF::SiteFactIndexForm) {
         // Whether the marker before this one, and the one after it, is a
         // fused index of the same pointer.
-        bool HasPrev = I && Sites[I - 1].Site.IndexFact >= 0 &&
-                       Sites[I - 1].Site.Pointer == Site.Pointer;
-        bool HasNext = I + 1 != E && Sites[I + 1].Site.IndexFact >= 0 &&
-                       Sites[I + 1].Site.Pointer == Site.Pointer;
+        bool HasPrev = I && Markers[I - 1].Index >= 0 &&
+                       Markers[I - 1].Pointer == Site.Pointer;
+        bool HasNext = I + 1 != E && Markers[I + 1].Index >= 0 &&
+                       Markers[I + 1].Pointer == Site.Pointer;
         if (HasPrev)
           Refine = 3;
         else if (Code > COFF::SiteFactIndexPlace && HasNext)
@@ -835,16 +787,37 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
                  Code != COFF::SiteFactIndexForm)
           Refine = Form.SecondStep;
       }
-      getWriter().SiteFacts[Site.IndexFact].Value =
-          Site.Index | Refine << COFF::SiteFactIndexStepShift | Form.IndexBits;
+      Site.Facts.push_back(
+          {COFF::SiteFactIndex, Site.Index |
+                                    Refine << COFF::SiteFactIndexStepShift |
+                                    Form.IndexBits});
     }
-    if (Site.ThreadPointerFact >= 0)
-      getWriter().SiteFacts[Site.ThreadPointerFact].Value =
-          Site.ThreadPointer | Form.ThreadPointerBits;
+    if (Site.ThreadPointer >= 0)
+      Site.Facts.push_back({COFF::SiteFactThreadPointer,
+                            Site.ThreadPointer | Form.ThreadPointerBits});
+    for (uint64_t Value : Form.FormFacts)
+      Site.Facts.push_back({COFF::SiteFactForm, Value});
+    // A family's member is the addend of the pointer it names; a type that
+    // names no symbol holds its number in its index.
+    uint16_t Family = COFF::getRelocFamily(Form.Type);
+    const MCExpr *Expr = MCConstantExpr::create(Form.Number, getContext());
+    if (Site.Expr && !COFF::relocationNamesNoSymbol(Machine, Form.Type))
+      Expr = Form.Type == Family
+                 ? Site.Expr
+                 : MCBinaryExpr::createAdd(
+                       Site.Expr,
+                       MCConstantExpr::create(Form.Type - Family, getContext()),
+                       getContext(), Site.Loc);
+    Fixups.push_back(
+        MCFixup::create(Offset, Expr, getCOFFRelocFixupKind(Family)));
+    for (auto [Fact, Value] : Site.Facts)
+      getWriter().SiteFacts.push_back(
+          {nullptr, Fact, Value, &F, uint32_t(Fixup + I)});
+    if (Site.Use != COFF::FusedUse::None)
+      getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
   }
-  if (IsRead)
-    getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
-  return Marker;
+  F.insertRelocFixups(Fixups);
+  Markers.clear();
 }
 
 // COFF has no symbol versions: the versioned name is an external alias of
@@ -866,8 +839,8 @@ void MCWinCOFFStreamer::emitELFSymverDirective(const MCSymbol *OriginalSym,
 }
 
 void MCWinCOFFStreamer::finishImpl() {
-  if (FusedSite.Offset)
-    reportMisplacedFusedSite();
+  for (const PendingMarker &Site : Markers)
+    reportMisplacedFusedSite(Site);
   // An alias of an undefined symbol would be an undefined symbol of the
   // versioned name, which nothing defines.
   for (const MCSymbol *Sym : Symvers)
@@ -915,42 +888,39 @@ void MCWinCOFFStreamer::finishImpl() {
   // is a section it resizes too: each LEB128 of it is the linker's, so that
   // its own lengths are spans, and the padding after the first, which the
   // linker redoes, is stated.
+  // It is decided once, as code is: unless something pins it, from its first
+  // LEB128 on.
   for (MCSection &Sec : Asm) {
     if (!MCII || Sec.getName() != ".xdata")
       continue;
     bool Lists = false;
+    unsigned First = -1u;
     for (const MCFragment &F : Sec) {
       MCValue Value;
-      const MCSymbol *A =
-          F.getKind() == MCFragment::FT_LEB &&
-                  F.getLEBValue().evaluateAsRelocatable(Value, nullptr)
-              ? Value.getAddSym()
-              : nullptr;
+      if (F.getKind() != MCFragment::FT_LEB)
+        continue;
+      First = std::min(First, F.getLayoutOrder());
+      const MCSymbol *A = F.getLEBValue().evaluateAsRelocatable(Value, nullptr)
+                              ? Value.getAddSym()
+                              : nullptr;
       Lists |= A && A->isInSection() && A->getSection().isLinkerRelaxable() &&
                A->getSection().isText();
     }
-    if (!Lists)
+    if (!Lists || getWriter().keepsSize(Sec, First))
       continue;
+    Sec.setFirstLinkerRelaxable(First);
     for (MCFragment &F : Sec) {
-      if (F.getKind() == MCFragment::FT_LEB) {
-        if (!Sec.isLinkerRelaxable())
-          Sec.setFirstLinkerRelaxable(F.getLayoutOrder());
+      unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
+                             ? F.getAlignMaxBytesToEmit()
+                             : 0;
+      if (F.getKind() == MCFragment::FT_LEB)
         F.setLinkerRelaxable();
-      } else if (F.getKind() == MCFragment::FT_Align &&
-                 Sec.isLinkerRelaxable() && !F.hasAlignEmitNops() &&
-                 !F.getAlignFill()) {
-        unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
-                               ? F.getAlignMaxBytesToEmit()
-                               : 0;
-        if (isUInt<12>(MaxSkip))
-          getWriter().stateAlign(F, F.getAlignment(), 0, MaxSkip);
-      }
+      else if (F.getKind() == MCFragment::FT_Align &&
+               F.getLayoutOrder() > First && !F.hasAlignEmitNops() &&
+               !F.getAlignFill() && isUInt<12>(MaxSkip))
+        getWriter().stateAlign(F, F.getAlignment(), 0, MaxSkip);
     }
   }
-  // A section the linker may not resize is laid out as one.
-  for (MCSection &Sec : Asm)
-    if (getWriter().keepsSize(Sec))
-      Sec.setFirstLinkerRelaxable(-1u);
 
   MCObjectStreamer::finishImpl();
 }

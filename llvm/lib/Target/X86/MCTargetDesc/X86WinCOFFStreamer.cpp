@@ -48,10 +48,10 @@ class X86WinCOFFStreamer : public MCWinCOFFStreamer {
   // What the last instruction leaves for the next, only set where MCII is.
   struct {
     // The bytes of the prefix-only instructions that end where it ended, -1u
-    // where a label follows them, and whether one that a direct jump may not
-    // drop is among them.
+    // where a label is among them, whether one that a direct jump may not
+    // drop is among them, and whether they are addr32 alone.
     unsigned PrefixRun = 0;
-    bool PrefixKept = false;
+    bool PrefixKept = false, Addr32 = false;
     // A fused test whose je or jne is due.
     bool Test = false;
     // The register of a load of a pointer for the call due, and of one that
@@ -98,7 +98,6 @@ public:
     MCWinCOFFStreamer::reset();
   }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
-  void emitLabel(MCSymbol *Symbol, SMLoc Loc = SMLoc()) override;
   void emitWinEHHandlerData(SMLoc Loc) override;
   void emitWindowsUnwindTables(WinEH::FrameInfo *Frame) override;
   void emitWindowsUnwindTables() override;
@@ -190,6 +189,13 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   if (Site.Use == COFF::FusedUse::Test) {
     Form.Type = Code.size() == 4 ? COFF::IMAGE_REL_LLVM_FUSED_TEST_P1
                                  : COFF::IMAGE_REL_LLVM_FUSED_TEST;
+    return Form;
+  }
+  // An add's index states the lea's length and the constant.
+  if (Site.Use == COFF::FusedUse::Add) {
+    int64_t Addend = Inst.getOperand(1 + X86::AddrDisp).getImm();
+    Form.Number = Code.size() | (uint32_t(Addend) << 1 ^ uint32_t(Addend >> 63))
+                                    << 4;
     return Form;
   }
   if (Site.Use != COFF::FusedUse::Access && Site.Use != COFF::FusedUse::Index)
@@ -366,18 +372,6 @@ void X86WinCOFFStreamer::stateAbsoluteForms(const MCInst &Inst, MCFragment &F,
       getWriter().SiteFacts.push_back({At, COFF::SiteFactForm, Form});
 }
 
-// A label after prefix-only instructions is a way to what follows them.
-void X86WinCOFFStreamer::emitLabel(MCSymbol *Symbol, SMLoc Loc) {
-  if (MCII && !LineLabel) {
-    if (Last.PrefixRun)
-      Last.PrefixRun = -1u;
-    if (Last.CallLoad)
-      getContext().reportError(Loc, "label between the load of a pointer for "
-                                    "a call and the call");
-  }
-  MCWinCOFFStreamer::emitLabel(Symbol, Loc);
-}
-
 // A jmp may be deleted outside an unwind frame, and where it ends an
 // epilogue whose unwinder is right with the jmp gone: version 2's, whose
 // distances are relocations, and version 1's where the epilogue is one
@@ -420,8 +414,7 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // one the assembler could yet lengthen takes its long form now.
   MCValue Value;
   if (Backend.mayNeedRelaxation(Opcode, Inst.getOperands(), STI) &&
-      (((FusedSite.Offset || !DerivedSites.empty()) && Opcode != X86::JMP_1 &&
-        Opcode != X86::JCC_1) ||
+      ((!Markers.empty() && Opcode != X86::JMP_1 && Opcode != X86::JCC_1) ||
        (X86_MC::getAddr32Op(X86::getOpcodeForLongImmediateForm(Opcode)) &&
         Inst.getOperand(Inst.getNumOperands() - 1)
             .getExpr()
@@ -437,10 +430,10 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   MCFragment *Frag = getCurrentFragment();
   size_t Begin = getCurFragSize();
   // The bytes that may prefix it: the prefix-only instructions directly
-  // before it, unknown after a label or bytes that no instruction stated.
-  unsigned Prefixes = Follows                   ? Last.PrefixRun
-                      : Begin || Last.PrefixRun ? -1u
-                                                : 0;
+  // before it, unknown where a label is among them or after bytes that no
+  // instruction stated.
+  unsigned Run = Labeled && Last.PrefixRun ? -1u : Last.PrefixRun;
+  unsigned Prefixes = Follows ? Run : Begin || Run ? -1u : 0;
   uint32_t DeadAt = std::exchange(Dead, 0);
 
   unsigned Flags = Inst.getFlags();
@@ -460,7 +453,7 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     Last.Test = false;
   }
   if (Last.CallLoad) {
-    if (Opcode == X86::CALL64r && Follows && !Inst.getFlags() &&
+    if (Opcode == X86::CALL64r && Follows && !Labeled && !Inst.getFlags() &&
         Inst.getOperand(0).getReg() == Last.CallLoad)
       Part = X86_MC::FSP_Last;
     else
@@ -473,26 +466,12 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   COFF::FusedUse Use = X86::getFusedUse(Inst, Desc, RegOp);
   selectFusedIndex(Inst, Use, RegOp);
   // A fused add is the lea of a constant to the register the load before it
-  // wrote; its marker's index states the lea's length and the constant.
-  if (Use == COFF::FusedUse::Add) {
-    int64_t Addend = Inst.getOperand(1 + X86::AddrDisp).getImm();
-    if (!Follows || Last.Load != Inst.getOperand(0).getReg()) {
-      Use = COFF::FusedUse::None;
-    } else if (FusedSite.Offset && FusedSite.Use == Use) {
-      SmallString<16> Code;
-      SmallVector<MCFixup, 1> Fixups;
-      getAssembler().getEmitter().encodeInstruction(Inst, Code, Fixups, STI);
-      MCObjectStreamer::emitRelocDirective(
-          *FusedSite.Offset, "IMAGE_REL_LLVM_FUSED_ADD",
-          MCConstantExpr::create(
-              Code.size() | (uint32_t(Addend) << 1 ^ uint32_t(Addend >> 63))
-                                << 4,
-              Ctx),
-          FusedSite.Loc);
-    }
-  }
+  // wrote.
+  if (Use == COFF::FusedUse::Add &&
+      (!Follows || Last.Load != Inst.getOperand(0).getReg()))
+    Use = COFF::FusedUse::None;
   // A marked site is one instruction, and with its jcc two for a test.
-  if (FusedSite.Offset && Use == FusedSite.Use) {
+  if (const PendingMarker *Site = getFusedSite(); Site && Use == Site->Use) {
     Last.Test = Use == COFF::FusedUse::Test;
     Part = X86_MC::FSP_First | (Last.Test ? 0 : X86_MC::FSP_Last);
   }
@@ -532,12 +511,13 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     Last.Test |= IsTest;
     Part = X86_MC::FSP_First;
   }
-  MCSymbol *Marker = checkFused(Inst, STI, Use, RegOp, Read || IsTest);
 
   if (Prefixes)
-    Flags |= (Prefixes <= 15 ? Prefixes << X86::IP_PREFIX_BYTES_SHIFT
-                             : unsigned(X86::IP_AFTER_UNKNOWN)) |
-             (Last.PrefixKept ? unsigned(X86::IP_PREFIX_KEPT) : 0);
+    Flags |=
+        (Prefixes <= 15 ? Prefixes << X86::IP_PREFIX_BYTES_SHIFT
+                        : unsigned(X86::IP_AFTER_UNKNOWN)) |
+        (Last.PrefixKept ? unsigned(X86::IP_PREFIX_KEPT) : 0) |
+        (Prefixes == 1 && Last.Addr32 ? unsigned(X86::IP_AFTER_ADDR32) : 0);
   if ((Opcode == X86::JMP_1 || Opcode == X86::JMP64m) &&
       STI.hasFeature(X86::Is64Bit) && mayDeleteJump())
     Flags |= X86::IP_TAIL_JUMP;
@@ -564,11 +544,11 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
         &Reaches->getSection() == getCurrentSectionOnly()))
     Flags |= X86::IP_FLAGS_DEAD;
   if (Flags == Inst.getFlags()) {
-    X86_MC::emitInstruction(*this, Inst, STI, Part, Marker);
+    X86_MC::emitInstruction(*this, Inst, STI, Part);
   } else {
     MCInst Flagged(Inst);
     Flagged.setFlags(Flags);
-    X86_MC::emitInstruction(*this, Flagged, STI, Part, Marker);
+    X86_MC::emitInstruction(*this, Flagged, STI, Part);
   }
 
   MCFragment *After = getCurrentFragment();
@@ -596,17 +576,18 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     if (!Kept || !IsPrefix)
       Last.Field.Frag = nullptr;
   }
-  // The instruction's site is its first fixup. That of a fused read the next
-  // instruction completes. The forms of an absolute address are stated here,
-  // with those through a register that assembly states free there, and code
-  // may go before a site whose type says so.
+  // The markers are fixups where the instruction begins, past any padding.
+  // The instruction's site is its first fixup after them. That of a fused
+  // read the next instruction completes. The forms of an absolute address are
+  // stated here, with those through a register that assembly states free
+  // there, and code may go before a site whose type says so.
   MCFragment *In = Frag->getSize() > Begin ? Frag : After;
   size_t From = In == Frag ? Begin : 0;
-  size_t Site = partition_point(In->getFixups(),
-                                [&](const MCFixup &F) {
-                                  return F.getOffset() < From;
-                                }) -
-                In->getFixups().begin();
+  checkFused(Inst, STI, Use, RegOp, Read || IsTest, false, *In, From);
+  size_t Site =
+      partition_point(In->getFixups(),
+                      [&](const MCFixup &F) { return F.getOffset() <= From; }) -
+      In->getFixups().begin();
   uint16_t Type = Site < In->getFixups().size()
                       ? getCOFFSiteType(In->getFixups()[Site].getKind())
                       : 0;
@@ -657,44 +638,20 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // A site of several instructions ends with its last; the emitter states
   // the others the linker may resize but a load. An instruction with a
   // one-byte distance only ends its fragment too, its jump in its type.
-  static constexpr unsigned LoopOpcodes[] = {X86::LOOPNE, X86::LOOPE, X86::LOOP,
-                                             X86::JRCXZ, X86::JECXZ};
-  unsigned LoopOp = find(LoopOpcodes, Opcode) - std::begin(LoopOpcodes);
-  bool IsLoop = LoopOp != std::size(LoopOpcodes);
+  bool IsLoop = is_contained(
+      {X86::LOOPNE, X86::LOOPE, X86::LOOP, X86::JRCXZ, X86::JECXZ}, Opcode);
   finishInstruction(Stated || Read || Guarded || IsLoop || Formed ||
                         COFF::mayPutCodeBefore(Type, Target.getConstant()) ||
                         (Part & X86_MC::FSP_Last),
                     Frag);
-  // Such an instruction counts in ecx behind a 67 prefix. Where nothing but
-  // that byte comes before its opcode, its wide form may be the dec or the
-  // test of its count and one jcc, but for loope and loopne, where assembly
-  // states the flags dead at it. Bytes counts the instruction's and the
-  // prefixes' before it.
-  if (IsLoop && !After->getFixups().empty()) {
-    unsigned Bytes =
-        After == Frag && Prefixes != -1u ? End - Begin + Prefixes : 0;
-    bool Count32 =
-        LoopOp < 3 && Bytes == 3 && Frag->getContents()[End - 3] == '\x67';
-    bool Dead = (DeadAt >> 16 & 1) && LoopOp >= 2 &&
-                Bytes == 2 + (LoopOp == 4 || Count32);
-    MCFixup &Field = After->getFixups().back();
-    Field = MCFixup::create(Field.getOffset(), Field.getValue(),
-                            COFF::IMAGE_REL_LLVM_JUMP + COFF::JumpShort +
-                                COFF::makeJump(COFF::JumpShape::Count,
-                                               LoopOp + 5 * Count32,
-                                               Dead ? COFF::JumpFlagsDead : 0),
-                            true);
-  }
   Last.Load = Load && !Read ? Inst.getOperand(0).getReg() : MCRegister();
   // A prefix-only instruction is one byte, which a direct jump may drop
   // unless it is fs, gs, an operand or address size, lock or rep.
-  Last.PrefixKept =
-      IsPrefix &&
-      ((Prefixes && Last.PrefixKept) ||
-       is_contained(X86::KeptPrefixes,
-                    uint8_t(getCurFragSize()
-                                ? getCurrentFragment()->getContents().back()
-                                : 0)));
+  uint8_t Byte =
+      getCurFragSize() ? getCurrentFragment()->getContents().back() : 0;
+  Last.PrefixKept = IsPrefix && ((Prefixes && Last.PrefixKept) ||
+                                 is_contained(X86::KeptPrefixes, Byte));
+  Last.Addr32 = IsPrefix && !Prefixes && Byte == 0x67;
   Last.PrefixRun = !IsPrefix ? 0 : Prefixes == -1u ? Prefixes : Prefixes + 1;
   Last.CallLoad = ForCall;
 }
@@ -735,8 +692,10 @@ void X86WinCOFFStreamer::finishImpl() {
     getContext().reportError(SMLoc(), "load of a pointer for a call is not "
                                       "followed by the call through its "
                                       "register");
-  if (MCII)
+  if (MCII) {
+    Win64EH::pinFrameSections(*this);
     getWriter().stateResizableCode();
+  }
   emitFrames();
   emitWindowsUnwindTables();
 

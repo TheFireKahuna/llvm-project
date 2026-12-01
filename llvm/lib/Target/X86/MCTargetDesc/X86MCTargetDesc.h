@@ -33,7 +33,6 @@ class MCRegister;
 class MCRegisterInfo;
 class MCStreamer;
 class MCSubtargetInfo;
-class MCSymbol;
 class MCTargetOptions;
 class MCTargetStreamer;
 class Target;
@@ -122,12 +121,10 @@ enum FusedSitePart : unsigned {
 };
 
 /// Emits \p Inst. A site is one unit to padding: what keeps its branch within
-/// a boundary goes before it and before \p Marker, the label that states it
-/// at its first instruction where it has one, which moves past the padding,
-/// and no padding lengthens an instruction of the site.
+/// a boundary goes before it, and no padding lengthens an instruction of the
+/// site.
 void emitInstruction(MCObjectStreamer &, const MCInst &Inst,
-                     const MCSubtargetInfo &STI, unsigned Part = FSP_None,
-                     MCSymbol *Marker = nullptr);
+                     const MCSubtargetInfo &STI, unsigned Part = FSP_None);
 
 void emitPrefix(MCCodeEmitter &MCE, const MCInst &MI, SmallVectorImpl<char> &CB,
                 const MCSubtargetInfo &STI);

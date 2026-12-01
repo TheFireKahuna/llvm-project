@@ -134,6 +134,7 @@ constexpr COFF::detail::FieldBits COFF::detail::FieldsBits[] = {
       {48, 8}, {60, 3}, {42, 1}, {32, 4}}},               // ThumbMov32
     {4, 2, 2, false, false, {{0, 26}}},                   // MipsJmp
     {2, 16, 0, false, false, {{0, 16}}},                  // Hi16
+    {4, 2, 2, false, false, {{2, 11}}},                   // Packed
     {0, 0, 0, false, false, {}},                          // Pair7
 };
 // clang-format on

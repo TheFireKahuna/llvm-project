@@ -75,6 +75,9 @@ enum IPREFIXES {
   IP_PREFIX_BYTES_SHIFT = 16,
   IP_PREFIX_BYTES = 15U << IP_PREFIX_BYTES_SHIFT,
   IP_AFTER_UNKNOWN = 1U << 20,
+  // Not a prefix: the one prefix-only instruction directly before the
+  // instruction is addr32.
+  IP_AFTER_ADDR32 = 1U << 21,
   // Not a prefix: one of the prefix-only instructions before the instruction
   // is a prefix a direct jump may not drop.
   IP_PREFIX_KEPT = 1U << 22,

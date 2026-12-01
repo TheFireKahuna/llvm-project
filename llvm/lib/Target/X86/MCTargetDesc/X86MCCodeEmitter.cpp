@@ -2216,6 +2216,8 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
     // the jcc rel8 that jumps over it or that the linker may delete it; and
     // its width.
     bool Short = Opcode == X86::JMP_1 || Opcode == X86::JCC_1;
+    static constexpr unsigned Counts[] = {X86::LOOPNE, X86::LOOPE, X86::LOOP,
+                                          X86::JRCXZ, X86::JECXZ};
     unsigned Over =
         (MI.getFlags() & X86::IP_JUMP_OVER) >> X86::IP_JUMP_OVER_SHIFT;
     if (Short || Opcode == X86::JMP_4 || Opcode == X86::JCC_4) {
@@ -2243,6 +2245,25 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
                        N))) &&
              "a jump is not the instruction its type states");
 #endif
+    } else if (unsigned Count = find(Counts, Opcode) - std::begin(Counts);
+               Count != std::size(Counts)) {
+      // A loop, jrcxz or jecxz states its instruction, a loop with the
+      // addr32 directly before it, which makes it count in ecx. Where nothing
+      // else comes before its opcode and assembly states the flags dead at
+      // it, its long form may be the dec or the test of its count and one
+      // jcc, but for loope and loopne.
+      unsigned Flags = MI.getFlags();
+      unsigned Prefixes =
+          (Flags & X86::IP_PREFIX_BYTES) >> X86::IP_PREFIX_BYTES_SHIFT;
+      bool Count32 = Count < 3 && (Flags & X86::IP_AFTER_ADDR32);
+      bool Dead = (Flags & X86::IP_FLAGS_DEAD) && Count >= 2 &&
+                  !(Flags & X86::IP_AFTER_UNKNOWN) && Prefixes == Count32;
+      Fixups.back() = MCFixup::create(
+          Fixups.back().getOffset(), Fixups.back().getValue(),
+          COFF::IMAGE_REL_LLVM_JUMP + COFF::JumpShort +
+              COFF::makeJump(COFF::JumpShape::Count, Count + 5 * Count32,
+                             Dead ? COFF::JumpFlagsDead : 0),
+          true);
     } else if (COFF::getRelocFamily(getCOFFSiteType(Fixups.back().getKind())) ==
                COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL) {
       // Of a jmp through a pointer, the jcc's condition plus one.

@@ -75,6 +75,11 @@ public:
   void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
                       bool HandlerData) const override;
 };
+/// Pins, before \p Streamer decides which of its code sections the linker
+/// may resize, each section whose frames' unwind information states what
+/// resizing would change.
+LLVM_ABI void pinFrameSections(MCStreamer &Streamer);
+
 /// Encode a single WinEH::Instruction as V3 WOD bytes.
 /// Appends encoded bytes to Out.
 LLVM_ABI void EncodeWOD(const WinEH::Instruction &Inst,

@@ -83,6 +83,12 @@ TargetMachine::TargetMachine(const Target &T, StringRef DataLayoutString,
     setSupportsExceptionModel(Model,
                               isExceptionModelSupportedByDefault(TT, Model));
   }
+  // Windows Itanium and NT-POSIX give every function and data object a
+  // section of its own: the linker takes an entity's extent from its section,
+  // its guards and metadata are associated with it, and the linker decides
+  // which code it may resize a section at a time.
+  if (TT.isWindowsItaniumOrNTPOSIXEnvironment())
+    this->Options.FunctionSections = this->Options.DataSections = true;
 }
 
 TargetMachine::~TargetMachine() = default;

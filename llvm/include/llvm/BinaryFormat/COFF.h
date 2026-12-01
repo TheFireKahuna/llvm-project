@@ -535,11 +535,12 @@ enum class RelocSite : uint8_t {
 
 /// Where a value lies in its field. S and U: little-endian integers checked
 /// signed or unsigned; U7: 7 bits of a byte; Words*: 4-byte units, Words18 in
-/// a word's low 18 bits; Epilog: a version-2 epilogue offset, low byte first
-/// and top nibble in the second byte's high nibble; ULEB and SLEB of their
-/// assembled length. ARM64: Imm12 at bit 10 of an add, Imm12Ldr that scaled
-/// by the access size, Adr21 an adr(p) immediate, Br26/19/14/9 branch words,
-/// Back16 a PAuth_LR instruction's unsigned count of instructions back,
+/// a word's low 18 bits; Packed: 4-byte units in bits 2 to 12 of an ARM64
+/// packed unwind word, its length; Epilog: a version-2 epilogue offset, low
+/// byte first and top nibble in the second byte's high nibble; ULEB and SLEB of
+/// their assembled length. ARM64: Imm12 at bit 10 of an add, Imm12Ldr that
+/// scaled by the access size, Adr21 an adr(p) immediate, Br26/19/14/9 branch
+/// words, Back16 a PAuth_LR instruction's unsigned count of instructions back,
 /// Movw16 a movz/movk immediate, LogImm a bitmask immediate, Pair7 an ldp or
 /// stp offset at bit 15 scaled by its registers. Thumb-2 branch halfwords,
 /// a movw/movt pair, a MIPS jump's words, and a value's high 16 bits.
@@ -574,6 +575,7 @@ enum class RelocField : uint8_t {
   ThumbMov32,
   MipsJmp,
   Hi16,
+  Packed,
   Pair7
 };
 
@@ -1423,6 +1425,9 @@ enum SpanKind : unsigned {
   /// The last kind has a meaning in each sort of list. A code section's own
   /// list states its layout, of which no field relocated against it is part,
   /// and another section's list states fields elsewhere, of which no padding
+  /// On ARM64, the length of a packed unwind word, USPAN_PACKED's field; the
+  /// operand is B's offset.
+  SpanPacked = 1,
   /// is part.
   ///
   /// SpanAddend32, in another section's list: a field relocated against the
@@ -1441,7 +1446,7 @@ enum SpanKind : unsigned {
 };
 /// Whether a span of \p Kind on \p Machine has an operand.
 constexpr bool hasSpanOperand(uint16_t Machine, unsigned Kind) {
-  return Kind >= SpanData || Kind == SpanJump32 ||
+  return isDataSpan(Machine, Kind) || Kind == SpanJump32 ||
          (Kind == SpanJump8 && Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
@@ -1450,6 +1455,13 @@ constexpr bool hasSpanOperand(uint16_t Machine, unsigned Kind) {
 /// pieces, each a SiteFormPiece and its operand. A field's value is relative
 /// to the end of the form, or absolute for SiteFormAbs32.
 enum SiteFormPiece : uint64_t {
+/// Whether a span of \p Kind on \p Machine is of a field of data, which holds
+/// the distance from the point its operand states, rather than of an
+/// instruction's.
+constexpr bool isDataSpan(uint16_t Machine, unsigned Kind) {
+  return Kind >= SpanData ||
+         (Kind == SpanPacked && Machine != IMAGE_FILE_MACHINE_AMD64);
+}
   SiteFormBytes = 0,       ///< A count and the bytes.
   SiteFormPCRel32 = 1,     ///< SLEB128 d: the site's target plus d.
   SiteFormWordPCRel32 = 2, ///< SLEB128 d: the linker's word of target + d.

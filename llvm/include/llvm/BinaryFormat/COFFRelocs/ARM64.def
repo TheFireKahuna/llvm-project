@@ -60,6 +60,7 @@ COFF_LLVM_ROW(SSPAN64,                 S64,      Span,   Whole, 0, None,   Paire
 COFF_LLVM_ROW(SSPAN_ULEB,              ULEB,     Span,   Whole, 0, None,   Paired, None, 0, 0, None)
 COFF_LLVM_ROW(SSPAN_SLEB,              SLEB,     Span,   Whole, 0, None,   Paired, None, 0, 0, None)
 COFF_LLVM_ROW(SSPAN_WORDS18,           Words18,  Span,   Whole, 0, None,   Paired, None, 0, 4, None)
+COFF_LLVM_ROW(USPAN_PACKED,            Packed,   Span,   Whole, 0, None,   Paired, None, 0, 4, None)
 COFF_LLVM_ROW(USPAN8,                  U8,       Span,   Whole, 0, None,   Paired, None, 0, 1, None)
 COFF_LLVM_ROW(USPAN16,                 U16,      Span,   Whole, 0, None,   Paired, None, 0, 2, None)
 COFF_LLVM_ROW(USPAN8_W,                Words8,   Span,   Whole, 0, None,   Paired, None, 0, 1, None)

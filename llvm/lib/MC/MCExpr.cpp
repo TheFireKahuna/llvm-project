@@ -351,9 +351,17 @@ static void attemptToFoldSymbolOffsetDifference(const MCAssembler *Asm,
     // a linker-relaxable instruction/alignment, the difference cannot be
     // resolved as it may be changed by the linker. An expression in a set
     // takes the difference as assembled, as it does once layout is available.
+    // In a section whose target has yet to decide which fragments are the
+    // linker's, a fragment holding a linker-relaxable fixup may be.
+    bool Undecided =
+        SecA.firstLinkerRelaxable() == MCSection::UndecidedLinkerRelaxable;
     bool BBeforeRelax = false, AAfterRelax = false;
     for (auto F = FB; F; F = F->getNext()) {
-      if (!InSet && F && F->isLinkerRelaxable()) {
+      if (!InSet && F &&
+          (F->isLinkerRelaxable() ||
+           (Undecided && any_of(F->getFixups(), [](const MCFixup &Fixup) {
+              return Fixup.isLinkerRelaxable();
+            })))) {
         if (&*F != FB || SBOffset != F->getSize())
           BBeforeRelax = true;
         if (&*F != FA || SAOffset == F->getSize())

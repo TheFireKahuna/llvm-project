@@ -138,8 +138,7 @@ public:
   }
 
   void emitFusedSiteBegin(MCObjectStreamer &OS, const MCInst &Inst,
-                          const MCSubtargetInfo &STI, unsigned Part,
-                          MCSymbol *Marker);
+                          const MCSubtargetInfo &STI, unsigned Part);
   void emitInstructionBegin(MCObjectStreamer &OS, const MCInst &Inst,
                             const MCSubtargetInfo &STI);
   void emitInstructionEnd(MCObjectStreamer &OS, const MCInst &Inst,
@@ -440,8 +439,7 @@ bool X86AsmBackend::needAlign(const MCInst &Inst) const {
 }
 
 void X86_MC::emitInstruction(MCObjectStreamer &S, const MCInst &Inst,
-                             const MCSubtargetInfo &STI, unsigned Part,
-                             MCSymbol *Marker) {
+                             const MCSubtargetInfo &STI, unsigned Part) {
   auto &Backend = static_cast<X86AsmBackend &>(S.getAssembler().getBackend());
   bool AutoPadding = S.getAllowAutoPadding();
   if (LLVM_LIKELY(!AutoPadding && !Backend.getCLOpts().pad_for_align)) {
@@ -458,7 +456,7 @@ void X86_MC::emitInstruction(MCObjectStreamer &S, const MCInst &Inst,
   if (S.getAssembler().isBundlingEnabled())
     Part = FSP_None;
   if (Part)
-    Backend.emitFusedSiteBegin(S, Inst, STI, Part, Marker);
+    Backend.emitFusedSiteBegin(S, Inst, STI, Part);
   else
     Backend.emitInstructionBegin(S, Inst, STI);
   S.MCObjectStreamer::emitInstruction(Inst, STI);
@@ -466,10 +464,10 @@ void X86_MC::emitInstruction(MCObjectStreamer &S, const MCInst &Inst,
 }
 
 /// Begins an instruction of a fused site, which no padding enters: a
-/// BoundaryAlign for its branch goes before the whole site and \p Marker.
+/// BoundaryAlign for its branch goes before the whole site.
 void X86AsmBackend::emitFusedSiteBegin(MCObjectStreamer &OS, const MCInst &Inst,
                                        const MCSubtargetInfo &STI,
-                                       unsigned Part, MCSymbol *Marker) {
+                                       unsigned Part) {
   OS.getCurrentFragment()->setAllowAutoPadding(false);
   if (!(Part & X86_MC::FSP_First))
     return;
@@ -494,10 +492,6 @@ void X86AsmBackend::emitFusedSiteBegin(MCObjectStreamer &OS, const MCInst &Inst,
     return;
   PendingBA =
       OS.newSpecialFragment<MCBoundaryAlignFragment>(AlignBoundary, STI);
-  if (Marker) {
-    Marker->setFragment(OS.getCurrentFragment());
-    Marker->setOffset(0);
-  }
 }
 
 /// Open a MCBoundaryAlignFragment for the upcoming instruction so that layout

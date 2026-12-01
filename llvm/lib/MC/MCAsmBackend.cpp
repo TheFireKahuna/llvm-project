@@ -127,6 +127,17 @@ bool MCAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &,
 void MCAsmBackend::maybeAddReloc(const MCFragment &F, const MCFixup &Fixup,
                                  const MCValue &Target, uint64_t &Value,
                                  bool IsResolved) {
+  // A span that layout resolved, where no code it measures resizes, is its
+  // field alone.
+  if (StatesLayoutDeltas && !IsResolved && Target.isAbsolute() &&
+      mc::isRelocRelocation(Fixup.getKind()))
+    if (const COFF::RelocRow *R =
+            COFF::getRelocRow(Asm->getContext().getTargetTriple().isX86_64()
+                                  ? COFF::IMAGE_FILE_MACHINE_AMD64
+                                  : COFF::IMAGE_FILE_MACHINE_ARM64,
+                              getCOFFRelocType(Fixup.getKind()));
+        R && R->Expr == COFF::RelocExpr::Span)
+      return;
   if (!IsResolved)
     Asm->getWriter().recordRelocation(F, Fixup, Target, Value);
   else if (StatesLayoutDeltas && Fixup.isPCRel() &&

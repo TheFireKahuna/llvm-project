@@ -887,12 +887,7 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
     return;
 
   // V3 has a completely different binary layout; dispatch to separate emitter.
-  // It locates an epilogue by its distance from the function's end, which no
-  // relocation states, so a linker must not resize the section.
   if (info->Version == 3) {
-    static_cast<WinCOFFObjectWriter &>(
-        static_cast<MCObjectStreamer &>(streamer).getAssembler().getWriter())
-        .FixedSizeSections.insert(info->TextSection);
     EmitUnwindInfoV3(streamer, info);
     return;
   }
@@ -1090,10 +1085,12 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
 
 bool MCUnwindV2EpilogTargetExpr::evaluateAsRelocatableImpl(
     MCValue &Res, const MCAssembler *Asm) const {
-  if (IsSpan) {
-    Res = MCValue::get(FrameInfo.End, UnwindV2Start);
-    return true;
-  }
+  // The span is a difference layout resolves where no code it measures
+  // resizes.
+  if (IsSpan)
+    return MCExpr::evaluateSymbolicAdd(Asm, false, MCValue::get(FrameInfo.End),
+                                       MCValue::get(nullptr, UnwindV2Start),
+                                       Res);
 
   // Calculate the offset to this epilog, and validate it's within the allowed
   // range.
@@ -1177,9 +1174,12 @@ void llvm::Win64EH::UnwindEmitter::Emit(MCStreamer &Streamer) const {
   }
 }
 
+static void pinFrameSection(MCStreamer &Streamer, const WinEH::FrameInfo *Info);
+
 void llvm::Win64EH::UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
                                                   WinEH::FrameInfo *info,
                                                   bool HandlerData) const {
+  pinFrameSection(Streamer, info);
   // Switch sections (the static function above is meant to be called from
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
@@ -1242,7 +1242,8 @@ static bool ARM64DistanceBounds(MCStreamer &Streamer, const MCSymbol *From,
 }
 
 // Whether the linker may change the distance from \p From to \p To: an
-// instruction that it may resize lies between them.
+// instruction that it may resize lies between them, or, while the section is
+// undecided, one that it may yet resize.
 static bool ARM64MayResize(MCStreamer &Streamer, const MCSymbol *From,
                            const MCSymbol *To) {
   int64_t Unused;
@@ -1251,6 +1252,37 @@ static bool ARM64MayResize(MCStreamer &Streamer, const MCSymbol *From,
               ->evaluateAsAbsolute(
                   Unused,
                   static_cast<MCObjectStreamer &>(Streamer).getAssembler());
+}
+
+// Pins \p Info's section where the linker could change what its unwind
+// information states, which a frame emitted ahead of the section's decision
+// is pinned for when it is emitted: an x64 version 3 frame locates an
+// epilogue by its distance from the function's end, which no relocation
+// states; an ARM64 unwind code stands for one instruction of its prologue or
+// epilogue, and a segment begins at an offset no relocation states.
+static void pinFrameSection(MCStreamer &Streamer,
+                            const WinEH::FrameInfo *Info) {
+  int64_t MinLength, MaxLength;
+  if (Streamer.getContext().getTargetTriple().isAArch64()
+          ? Info->FuncletOrFuncEnd &&
+                ARM64DistanceBounds(Streamer, Info->Begin,
+                                    Info->FuncletOrFuncEnd, MinLength,
+                                    MaxLength) &&
+                ((MaxLength > 0xFFFFC &&
+                  ARM64MayResize(Streamer, Info->Begin,
+                                 Info->FuncletOrFuncEnd)) ||
+                 (Info->PrologEnd &&
+                  ARM64MayResize(Streamer, Info->Begin, Info->PrologEnd)) ||
+                 any_of(Info->EpilogMap,
+                        [&](const auto &I) {
+                          return I.second.End &&
+                                 ARM64MayResize(Streamer, I.first,
+                                                I.second.End);
+                        }))
+          : Info->Version == 3)
+    static_cast<WinCOFFObjectWriter &>(
+        static_cast<MCObjectStreamer &>(Streamer).getAssembler().getWriter())
+        .FixedSizeSections.insert(Info->TextSection);
 }
 
 static uint32_t ARM64CountOfInstructions(ArrayRef<WinEH::Instruction> Insns,
@@ -1804,8 +1836,10 @@ static int checkARM64PackedEpilog(MCStreamer &streamer, WinEH::FrameInfo *info,
   return Offset;
 }
 
+// A part whose prologue ran before it, which has no epilog, is a fragment:
+// Windows expands its packed word to the prologue's codes behind end_c.
 static bool tryARM64PackedUnwind(WinEH::FrameInfo *info, uint32_t FuncLength,
-                                 int PackedEpilogOffset) {
+                                 int PackedEpilogOffset, bool Fragment) {
   if (PackedEpilogOffset == 0) {
     // Fully symmetric prolog and epilog, should be ok for packed format.
     // For CR=3, the corresponding synthesized epilog actually lacks the
@@ -1853,6 +1887,10 @@ static bool tryARM64PackedUnwind(WinEH::FrameInfo *info, uint32_t FuncLength,
       if (Location != Start)
         return false;
       Location = Start2;
+      break;
+    case Win64EH::UOP_EndC:
+      if (!Fragment)
+        return false;
       break;
     case Win64EH::UOP_PACSignLR:
       if (Location != Start2)
@@ -2109,7 +2147,7 @@ static bool tryARM64PackedUnwind(WinEH::FrameInfo *info, uint32_t FuncLength,
   if (RegF > 0)
     RegF--; // Convert from actual number of registers, to value stored
   assert(FuncLength <= 0x7FF && "FuncLength should have been checked earlier");
-  int Flag = 0x01; // Function segments not supported yet
+  int Flag = Fragment ? 0x02 : 0x01;
   int CR = PAC ? 2 : FPLRPair ? 3 : StandaloneLR ? 1 : 0;
   info->PackedInfo |= Flag << 0;
   info->PackedInfo |= (FuncLength & 0x7FF) << 2;
@@ -2277,16 +2315,17 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
                                           PrologCodeBytes, Known)
                  : -1;
 
-  // TODO:
-  // 1. Enable packed unwind info (.pdata only) for multi-segment functions.
-  // 2. Emit packed unwind info (.pdata only) for segments that have neithor
-  //    prolog nor epilog.
-  // The packed format has no relocation for the length of a function that the
-  // linker may resize, and holds a length that must be known here.
-  if (Known && info->Segments.size() == 1 && PackedEpilogOffset >= 0 &&
-      uint32_t(PackedEpilogOffset) < PrologCodeBytes &&
-      !info->HandlesExceptions && SegLength <= 0x7ff && TryPacked &&
-      !ARM64MayResize(streamer, info->Begin, info->FuncletOrFuncEnd)) {
+  // TODO: Enable packed unwind info (.pdata only) for multi-segment
+  // functions. A function whose prologue ran before it and which has no
+  // epilog packs as a fragment, and the length of one the linker may resize
+  // is a span.
+  bool Fragment = !HasEpilogs && any_of(info->Instructions, [](const auto &I) {
+    return I.Operation == Win64EH::UOP_EndC;
+  });
+  if (Known && info->Segments.size() == 1 &&
+      (Fragment || (PackedEpilogOffset >= 0 &&
+                    uint32_t(PackedEpilogOffset) < PrologCodeBytes)) &&
+      !info->HandlesExceptions && SegLength <= 0x7ff && TryPacked) {
     // Matching prolog/epilog and no exception handlers; check if the
     // prolog matches the patterns that can be described by the packed
     // format.
@@ -2294,7 +2333,8 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
     // info->Symbol was already set even if we didn't actually write any
     // unwind info there. Keep using that as indicator that this unwind
     // info has been generated already.
-    if (tryARM64PackedUnwind(info, SegLength, PackedEpilogOffset))
+    if (tryARM64PackedUnwind(info, SegLength, Fragment ? 0 : PackedEpilogOffset,
+                             Fragment))
       return;
   }
 
@@ -2478,20 +2518,6 @@ static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
     return;
   }
   bool Known = MinLength == MaxLength;
-
-  // An unwind code stands for one instruction of its prologue or epilogue, and
-  // a segment begins at an offset that no relocation states, so the linker
-  // must not resize a section where it could change either.
-  if ((info->Segments.size() > 1 &&
-       ARM64MayResize(streamer, info->Begin, info->FuncletOrFuncEnd)) ||
-      (info->PrologEnd &&
-       ARM64MayResize(streamer, info->Begin, info->PrologEnd)) ||
-      any_of(info->EpilogMap, [&](const auto &I) {
-        return I.second.End && ARM64MayResize(streamer, I.first, I.second.End);
-      }))
-    static_cast<WinCOFFObjectWriter &>(
-        static_cast<MCObjectStreamer &>(streamer).getAssembler().getWriter())
-        .FixedSizeSections.insert(info->TextSection);
 
   info->PrologCodeBytes = ARM64CountOfUnwindCodes(info->Instructions);
   for (auto &S : info->Segments)
@@ -3585,6 +3611,15 @@ static void ARM64EmitRuntimeFunction(MCStreamer &streamer,
   streamer.emitValueToAlignment(Align(4));
   for (const auto &S : info->Segments) {
     EmitSymbolRefWithOfs(streamer, info->Begin, S.Offset);
+    // The length of a packed function the linker may resize is a span.
+    if (info->PackedInfo &&
+        ARM64MayResize(streamer, info->Begin, info->FuncletOrFuncEnd)) {
+      auto &OS = static_cast<MCObjectStreamer &>(streamer);
+      OS.ensureHeadroom(4);
+      OS.addFixup(
+          GetSubDivExpr(streamer, info->FuncletOrFuncEnd, info->Begin, 1),
+          getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN_PACKED));
+    }
     if (info->PackedInfo)
       streamer.emitInt32(info->PackedInfo);
     else
@@ -3609,6 +3644,12 @@ static void ARMEmitRuntimeFunction(MCStreamer &streamer,
         MCSymbolRefExpr::create(info->Symbol, MCSymbolRefExpr::VK_COFF_IMGREL32,
                                 context),
         4);
+}
+
+void llvm::Win64EH::pinFrameSections(MCStreamer &Streamer) {
+  for (const auto &CFI : Streamer.getWinFrameInfos())
+    if (!CFI->Symbol)
+      pinFrameSection(Streamer, CFI.get());
 }
 
 void llvm::Win64EH::ARM64UnwindEmitter::Emit(MCStreamer &Streamer) const {
@@ -3649,6 +3690,7 @@ void llvm::Win64EH::ARM64UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
     Streamer.switchSection(info->TextSection);
     info->FuncletOrFuncEnd = Streamer.emitCFILabel();
   }
+  pinFrameSection(Streamer, info);
   // Switch sections (the static function above is meant to be called from
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);

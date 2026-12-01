@@ -38,29 +38,23 @@ namespace {
 
 class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
   Win64EH::ARM64UnwindEmitter EHStreamer;
-  // The labels emitted so far that something may jump to, and the last.
-  unsigned Labels = 0;
-  const MCSymbol *LastLabel = nullptr;
   // The last instruction where it is an adrp, or the add of a part of an
-  // offset, which the linker may fold with the next or delete: its fixup,
-  // whether assembly states that the next alone reads what the add writes,
-  // and the labels before it.
+  // offset, which the linker may fold with the next or delete: its fixup, and
+  // whether assembly states that the next alone reads what the add writes.
   struct {
     MCFragment *Frag = nullptr;
     uint32_t Word = 0;
     uint16_t Type = 0;
     size_t Fixup = 0;
     bool OnlyNextReads = false;
-    unsigned Labels = 0;
   } First;
   // The last instruction where it is a fused read: the pointer it loads, the
-  // register it writes, whether it and the adrp directly before it, with no
-  // label between them, may be one instruction, and the labels before it.
+  // register it writes, and whether it and the adrp directly before it, with
+  // no label between them, may be one instruction.
   struct {
     const MCSymbol *Pointer = nullptr;
     MCRegister Reg;
     bool Paired = false;
-    unsigned Labels = 0;
   } LastRead;
 
   FusedSiteForm getFusedSiteForm(const MCInst &Inst, const MCSubtargetInfo &STI,
@@ -91,14 +85,11 @@ public:
   }
 
   void reset() override {
-    Labels = 0;
-    LastLabel = nullptr;
     First = {};
     LastRead = {};
     MCWinCOFFStreamer::reset();
   }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
-  void emitLabel(MCSymbol *Symbol, SMLoc Loc = SMLoc()) override;
   void emitValueImpl(const MCExpr *Value, unsigned Size, SMLoc Loc) override;
   void emitWinEHHandlerData(SMLoc Loc) override;
   void emitWindowsUnwindTables() override;
@@ -167,14 +158,11 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
   uint32_t Word = support::endian::read32le(Code.data()),
            Top = Word & 0xffc00000;
   // The site directly follows the read of its register, which so follows
-  // its adrp, and the one label among the three is the site's marker's:
-  // only the adrp before the site gives the site its register.
-  auto *Marker = dyn_cast_or_null<MCSymbolRefExpr>(Site.Offset);
-  bool Own =
-      Site.Pointer && LastRead.Pointer == Site.Pointer && Follows &&
-      LastRead.Reg == Inst.getOperand(RegOp).getReg() && LastRead.Paired &&
-      (Labels == LastRead.Labels || (Labels == LastRead.Labels + 1 && Marker &&
-                                     &Marker->getSymbol() == LastLabel));
+  // its adrp, with no label among the three but the site's marker's: only
+  // the adrp before the site gives the site its register.
+  bool Own = Site.Pointer && LastRead.Pointer == Site.Pointer && Follows &&
+             !Labeled && LastRead.Reg == Inst.getOperand(RegOp).getReg() &&
+             LastRead.Paired;
   switch (Site.Use) {
   case COFF::FusedUse::Test:
     Form.Type = Opcode == AArch64::CBNZX ? COFF::IMAGE_REL_LLVM_FUSED_TEST_NZ
@@ -268,7 +256,9 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   SaveAndRestore Line(LineLabel, true);
   // The code emitter states the instructions the linker may resize but a
   // pair and a fused jump that it may delete, which this does.
-  bool Tail = false;
+  bool Tail = false, Read = false;
+  COFF::FusedUse Use = COFF::FusedUse::None;
+  unsigned RegOp = 0;
   bool OnlyNext = std::exchange(OnlyNextReads, false);
   const MCSymbol *ReadOf = nullptr;
   beginInstruction();
@@ -315,7 +305,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
       // its fragment the first's going would change.
       uint32_t Reg = First.Word & 31;
       uint32_t Op = (Word & ~0x3ffc00u) ^ (Reg << 5 | Reg);
-      Fold = !InSite && First.Labels == Labels && Same && Reg != 31 &&
+      Fold = !InSite && !Labeled && Same && Reg != 31 &&
              (Op == 0x91000000 || Op == 0xb9400000 || Op == 0xb9800000 ||
               Op == 0xf9400000);
       Stated =
@@ -347,12 +337,15 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
         *Low = MCFixup::create(
             Low->getOffset(), MCConstantExpr::create(0, getContext()), FK_NONE);
     }
+    // The markers follow the instruction's own fixups.
+    size_t Fields = F->getFixups().size();
+    checkFused(Inst, STI, Use, RegOp, Read, Tail, *F, Code.size() - 4);
     finishInstruction(Tail || Fold, Fold ? First.Frag : nullptr);
     bool Paired = Fold && First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
     First = {};
     LastRead = {};
     if (ReadOf)
-      LastRead = {ReadOf, Inst.getOperand(0).getReg(), Paired, Labels};
+      LastRead = {ReadOf, Inst.getOperand(0).getReg(), Paired};
     uint16_t Type = 0;
     if (Inst.getOpcode() == AArch64::ADRP)
       Type = COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
@@ -360,8 +353,8 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
       for (auto [Spec, PartType] : FoldableParts)
         if (Part->getSpecifier() == Spec)
           Type = PartType;
-    if (Type && !F->getFixups().empty())
-      First = {F, Word, Type, F->getFixups().size() - 1, OnlyNext, Labels};
+    if (Type && Fields)
+      First = {F, Word, Type, Fields - 1, OnlyNext};
     // An adr, a 64-bit literal ldr and an adrp with an offset that the low
     // parts after it hold reach an import's address through the linker's
     // word of it: the word's adrp and ldr into their register, then an adr's
@@ -419,7 +412,6 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     // A 64-bit ldr of a pointer loads it, and is a fused read where its
     // relocation states so.
     const MCSymbol *Load = nullptr;
-    bool Read = false;
     for (const MCOperand &MO : Inst) {
       auto *SE =
           MO.isExpr() ? dyn_cast<MCSpecifierExpr>(MO.getExpr()) : nullptr;
@@ -435,12 +427,11 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                                  "fused read is not a 64-bit ldr of a pointer");
     }
     // A br that no unwind frame covers may be deleted, as a b there may.
-    unsigned RegOp;
-    COFF::FusedUse Use = AArch64_MC::getFusedUse(Inst, RegOp);
+    Use = AArch64_MC::getFusedUse(Inst, RegOp);
     selectFusedIndex(Inst, Use, RegOp);
-    Tail = FusedSite.Offset && FusedSite.Use == COFF::FusedUse::Jump &&
-           Use == FusedSite.Use && !getCurrentWinFrameInfo();
-    checkFused(Inst, STI, Use, RegOp, Read, Tail);
+    const PendingMarker *Site = getFusedSite();
+    Tail = Site && Site->Use == COFF::FusedUse::Jump && Use == Site->Use &&
+           !getCurrentWinFrameInfo();
     if (Read)
       ReadOf = Load;
   }
@@ -464,15 +455,6 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     return MCWinCOFFStreamer::emitInstruction(Flagged, STI);
   }
   MCWinCOFFStreamer::emitInstruction(Inst, STI);
-}
-
-// A label of a line is no way to anything.
-void AArch64WinCOFFStreamer::emitLabel(MCSymbol *Symbol, SMLoc Loc) {
-  if (!LineLabel) {
-    ++Labels;
-    LastLabel = Symbol;
-  }
-  MCWinCOFFStreamer::emitLabel(Symbol, Loc);
 }
 
 void AArch64WinCOFFStreamer::emitValueImpl(const MCExpr *Value, unsigned Size,
@@ -518,8 +500,10 @@ void AArch64WinCOFFStreamer::emitWindowsUnwindTables() {
 }
 
 void AArch64WinCOFFStreamer::finishImpl() {
-  if (MCII)
+  if (MCII) {
+    Win64EH::pinFrameSections(*this);
     getWriter().stateResizableCode();
+  }
   emitFrames();
   emitWindowsUnwindTables();
 

@@ -3538,14 +3538,12 @@ TEST(TripleTest, NormalizeWindows) {
     EXPECT_TRUE(T.isWindowsNTPOSIXEnvironment());
     EXPECT_TRUE(T.isWindowsItaniumOrNTPOSIXEnvironment());
     EXPECT_TRUE(T.isWindowsItaniumABIEnvironment());
-    EXPECT_TRUE(T.hasDefaultDataSections());
     EXPECT_FALSE(T.isOSMSVCRT());
   }
   EXPECT_TRUE(Triple("aarch64-unknown-windows-itanium")
                   .isWindowsItaniumOrNTPOSIXEnvironment());
   EXPECT_FALSE(Triple("x86_64-scei-windows-itanium")
                    .isWindowsItaniumOrNTPOSIXEnvironment());
-  EXPECT_FALSE(Triple("x86_64-scei-windows-itanium").hasDefaultDataSections());
   for (StringRef Str :
        {"i686-unknown-windows-itanium", "thumbv7-unknown-windows-itanium",
         "arm64ec-unknown-windows-itanium", "i686-unknown-windows-ntposix",

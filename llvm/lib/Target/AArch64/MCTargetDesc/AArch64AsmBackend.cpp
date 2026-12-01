@@ -480,7 +480,8 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   bool IsWordSpan =
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN8_W) ||
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN16_W) ||
-      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_SSPAN_WORDS18);
+      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_SSPAN_WORDS18) ||
+      Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN_PACKED);
   if (!IsResolved && Target.getSubSym() &&
       TheTriple.isWindowsItaniumOrNTPOSIXEnvironment() &&
       Kind >= AArch64::fixup_aarch64_add_imm12 &&
@@ -508,7 +509,7 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     if (!isPCRelFixupResolved(Target.getAddSym(), F))
       static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
           .addSpan(F, Fixup, *F.getParent(), COFF::SpanBack);
-  } else if (!Target.isAbsolute() || !IsWordSpan) {
+  } else {
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   }
   if (IsWordSpan || Site) {

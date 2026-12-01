@@ -630,6 +630,13 @@ private:
   // fragment may not be fully resolved.
   unsigned FirstLinkerRelaxable = -1u;
 
+public:
+  /// The FirstLinkerRelaxable of a section with code the linker may resize,
+  /// for a target that decides which once the section's contents are known:
+  /// until then a fragment holding a linker-relaxable fixup is one.
+  static constexpr unsigned UndecidedLinkerRelaxable = -2u;
+
+private:
   /// Whether this section has had instructions emitted into it.
   bool HasInstructions : 1;
 

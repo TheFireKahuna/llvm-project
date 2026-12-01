@@ -33,8 +33,6 @@
 // CC1-DAG:     "-fdeclspec"
 // CC1-DAG:     "-exception-model=seh"
 // CC1-DAG:     "-funwind-tables=2"
-// CC1-DAG:     "-ffunction-sections"
-// CC1-DAG:     "-fdata-sections"
 // CC1-DAG:     "-stack-protector" "2"
 // CC1-DAG:     "-ftrivial-auto-var-init=zero"
 // CC1-DAG:     "-cfguard"
@@ -111,8 +109,6 @@
 // MANDATORY-NEXT: warning: ignoring '-fno-asynchronous-unwind-tables' option as it is not currently supported for target 'x86_64-unknown-windows-itanium'
 // MANDATORY-NEXT: warning: ignoring '-fno-unwind-tables' option as it is not currently supported for target 'x86_64-unknown-windows-itanium'
 // MANDATORY-DAG:  "-funwind-tables=2"
-// MANDATORY-DAG:  "-ffunction-sections"
-// MANDATORY-DAG:  "-fdata-sections"
 
 // The options that would change a function's type id are errors, and so is a
 // hot patch, which would overwrite it; -mguard= has no value for EH
