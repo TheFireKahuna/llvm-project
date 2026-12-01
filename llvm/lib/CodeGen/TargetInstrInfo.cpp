@@ -871,6 +871,12 @@ TargetInstrInfo::foldMemoryOperand(MachineInstr &MI, ArrayRef<unsigned> Ops,
       NewMI->addMemOperand(MF, *I);
     }
   }
+
+  // The folded instruction merges the two, so it keeps the PC sections of
+  // one of them.
+  NewMI->cloneInstrSymbols(MF, MI);
+  if (!NewMI->getPCSections())
+    NewMI->setPCSections(MF, LoadMI.getPCSections());
   return NewMI;
 }
 

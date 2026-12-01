@@ -1,0 +1,53 @@
+# RUN: llc -mtriple=x86_64 -run-pass peephole-opt -verify-machineinstrs -o - %s | FileCheck %s
+
+# An instruction a load folds into keeps the PC sections of one of the two:
+# its own, or else the load's.
+
+--- |
+  define i64 @load(ptr %p, i64 %x) {
+    ret i64 0
+  }
+
+  define i64 @both(ptr %p, i64 %x) {
+    ret i64 0
+  }
+
+  !0 = !{!"load"}
+  !1 = !{!"add"}
+...
+---
+name:            load
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $rdi, $rsi
+
+    ; CHECK-LABEL: name: load
+    ; CHECK:       machineMetadataNodes:
+    ; CHECK-NEXT:  - '![[MD:[0-9]+]] = !{!"load"}'
+    ; CHECK:       ADD64rm {{.*}} pcsections ![[MD]]
+    %0:gr64 = COPY $rdi
+    %1:gr64 = COPY $rsi
+    %2:gr64 = MOV64rm %0, 1, $noreg, 0, $noreg, pcsections !0 :: (load (s64))
+    %3:gr64 = ADD64rr %1, %2, implicit-def dead $eflags
+    $rax = COPY %3
+    RET64 $rax
+...
+---
+name:            both
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $rdi, $rsi
+
+    ; CHECK-LABEL: name: both
+    ; CHECK:       machineMetadataNodes:
+    ; CHECK-NEXT:  - '![[MD:[0-9]+]] = !{!"add"}'
+    ; CHECK:       ADD64rm {{.*}} pcsections ![[MD]]
+    %0:gr64 = COPY $rdi
+    %1:gr64 = COPY $rsi
+    %2:gr64 = MOV64rm %0, 1, $noreg, 0, $noreg, pcsections !0 :: (load (s64))
+    %3:gr64 = ADD64rr %1, %2, implicit-def dead $eflags, pcsections !1
+    $rax = COPY %3
+    RET64 $rax
+...

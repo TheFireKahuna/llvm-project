@@ -1,0 +1,25 @@
+# RUN: llc -mtriple=x86_64 -run-pass x86-fixup-leas -verify-machineinstrs -o - %s | FileCheck %s
+
+# The add that replaces a lea keeps the lea's PC sections.
+
+--- |
+  define i64 @test() {
+    ret i64 0
+  }
+
+  !0 = !{!"foo"}
+...
+---
+name:            test
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $rax, $rbx
+
+    ; CHECK-LABEL: name: test
+    ; CHECK:       machineMetadataNodes:
+    ; CHECK-NEXT:  - '![[MD:[0-9]+]] = !{!"foo"}'
+    ; CHECK:       $rax = ADD64rr $rax, $rbx, implicit-def $eflags, pcsections ![[MD]]
+    $rax = LEA64r $rax, 1, $rbx, 0, $noreg, pcsections !0
+    RET64 $rax
+...
