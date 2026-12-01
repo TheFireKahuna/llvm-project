@@ -26,6 +26,7 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinterAnalysis.h"
+#include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineModuleInfoImpls.h"
 #include "llvm/CodeGen/MachinePassManager.h"
@@ -99,6 +100,37 @@ bool X86AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
 
   SetupMachineFunction(MF);
   fuseImportCalls();
+
+  // The object states what is dead at an instruction that the assembler may
+  // make a site of a symbol: the flags, which the linker's forms of the site
+  // may change, and the registers it may load an address into. One walk of a
+  // block from what lives out of it finds what lives into each instruction.
+  DeadAt.clear();
+  if (mayFuseSites()) {
+    const X86RegisterInfo *TRI = Subtarget->getRegisterInfo();
+    for (const MachineBasicBlock &MBB : MF) {
+      LiveRegUnits Live(*TRI);
+      Live.addLiveOuts(MBB);
+      for (const MachineInstr &MI : reverse(MBB)) {
+        if (MI.isDebugInstr())
+          continue;
+        Live.stepBackward(MI);
+        bool Names = false;
+        for (const MachineOperand &MO : MI.operands())
+          Names |= MO.isGlobal() || MO.isSymbol() || MO.isMCSymbol() ||
+                   MO.isCPI() || MO.isJTI() || MO.isBlockAddress();
+        if (!Names || MI.isCall())
+          continue;
+        uint32_t Dead = Live.available(X86::EFLAGS) ? 1u << 16 : 0;
+        for (MCPhysReg Reg : X86::GR64RegClass)
+          if (TRI->getEncodingValue(Reg) < 16 &&
+              !MF.getRegInfo().isReserved(Reg) && Live.available(Reg))
+            Dead |= 1u << TRI->getEncodingValue(Reg);
+        if (Dead)
+          DeadAt[&MI] = Dead;
+      }
+    }
+  }
 
   if (Subtarget->isTargetCOFF()) {
     bool Local = MF.getFunction().hasLocalLinkage();

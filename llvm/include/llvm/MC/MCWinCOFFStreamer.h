@@ -9,8 +9,6 @@
 #ifndef LLVM_MC_MCWINCOFFSTREAMER_H
 #define LLVM_MC_MCWINCOFFSTREAMER_H
 
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/PointerIntPair.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCDirectives.h"
@@ -39,10 +37,10 @@ public:
   /// state management
   void reset() override {
     CurSymbol = nullptr;
-    RunWrites.clear();
     FusedSite.Offset = Behind.Offset = nullptr;
     DerivedSites.clear();
     OnlyNextReads = false;
+    Dead = 0;
     MarkerCount = 0;
     Symvers.clear();
     MCObjectStreamer::reset();
@@ -101,24 +99,10 @@ protected:
   SmallVector<const MCSymbol *, 0> Symvers;
 
   /// The instruction descriptions against which a Windows Itanium or NT-POSIX
-  /// object's fused relocation types are checked, and the target's name for
+  /// object's fused relocation types are completed, and the target's name for
   /// the instruction of a fused site of each use.
   std::unique_ptr<const MCInstrInfo> MCII;
   StringRef FusedForms[size_t(COFF::FusedUse::Test) + 1];
-  /// What each register unit that the current run wrote holds: the pointer a
-  /// load read (or null), as loaded, as a copy, as a word that a marked access
-  /// through it loaded, or as a value a record chain derived from it. A copy
-  /// of what the run did not write holds any pointer. A run is the
-  /// instructions of one section since the last one that does not fall
-  /// through.
-  enum HeldAs { Loaded, Copied, Word, Derived };
-  using Held = PointerIntPair<const MCSymbol *, 2, HeldAs>;
-  DenseMap<unsigned, Held> RunWrites;
-  MCSectionSubPair RunSection;
-  /// The registers that the instruction checkFused last saw reads, in its
-  /// operands and implicitly, and writes, which a target's scan of what is
-  /// dead at a site reads as well.
-  SmallVector<MCRegister, 4> Reads, Writes;
   /// The marker of a fused site until its instruction is emitted, which
   /// completes its type. Expr is the pointer it names; Index and
   /// ThreadPointer are what COFF::SiteFactIndex and
@@ -145,6 +129,8 @@ protected:
   unsigned MarkerCount = 0;
   /// Assembly stated COFF::SiteFactOnlyNextReads of the next instruction.
   bool OnlyNextReads = false;
+  /// What assembly stated dead at the next instruction (COFF::SiteFactDead).
+  uint32_t Dead = 0;
   /// A label emitted now is that of a line of debug information, which
   /// nothing jumps to: one a line directive emits, and any that the emission
   /// of an instruction does.
@@ -203,14 +189,14 @@ protected:
   unsigned addSiteForm(ArrayRef<SiteFormPiece> Pieces);
 
   void reportMisplacedFusedSite();
-  /// Checks the fused relocation types against \p Inst, emitted next, which
-  /// reads the register of operand \p RegOp as \p Use, loads \p Load whole
-  /// (as a fused read with \p IsRead), and with \p Tail is a jump the linker
-  /// may delete once direct. Returns the pending marker's label where the
-  /// site begins at \p Inst, which a target may move with the site.
+  /// Completes the fused relocation types from \p Inst, emitted next, which
+  /// reads the register of operand \p RegOp as \p Use, is a fused read with
+  /// \p IsRead, and with \p Tail is a jump the linker may delete once direct.
+  /// Returns the pending marker's label where the site begins at \p Inst,
+  /// which a target may move with the site.
   MCSymbol *checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
-                       COFF::FusedUse Use, unsigned RegOp, const MCSymbol *Load,
-                       bool IsRead, bool Tail = false);
+                       COFF::FusedUse Use, unsigned RegOp, bool IsRead,
+                       bool Tail = false);
   /// Before checkFused: a pending fused index of the TLS index's address is
   /// the access through it, and any other reads the register of the two that
   /// \p Inst adds that its fact names.

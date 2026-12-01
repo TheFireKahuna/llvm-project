@@ -80,6 +80,9 @@ enum IPREFIXES {
   // jump may not drop.
   IP_TEST_JUMP = 1U << 21,
   IP_PREFIX_KEPT = 1U << 22,
+  // Not a prefix: assembly states the flags dead at a site the linker may
+  // rewrite.
+  IP_FLAGS_DEAD = 1U << 23,
 };
 
 enum OperandType : unsigned {

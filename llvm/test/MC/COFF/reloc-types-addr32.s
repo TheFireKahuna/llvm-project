@@ -11,30 +11,34 @@
 // On Windows Itanium and NT-POSIX the type of an absolute address in an
 // instruction states the instruction, as that of a field relative to rip
 // does, so that a linker that must run the instruction elsewhere, or have it
-// read the address from a word, reads none of its bytes.
+// read the address from a word, reads none of its bytes. What is dead at an
+// instruction is what assembly states with .site_fact 17 before it: the
+// registers by their encoding's bit, and the flags by bit 16.
 
 // MSVC: IMAGE_REL_AMD64_ADDR32 g
 
 // An instruction that takes the address into a register, or compares or
 // tests it against one, is ADDR32_REG, 0xE000: the register, 64 where the
 // flags are dead at it, 128 where it writes the whole register, and 256
-// times the bytes before the field. Its load form is a SiteForm. A return
-// written by hand proves nothing of the flags.
+// times the bytes before the field. Its load form is a SiteForm. The
+// assembler infers nothing of the flags.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57922)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57923)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57729)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58250)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58246)
+  .site_fact 17, 0x10000
   cmpl $g, %edx
+  .site_fact 17, 0x10000
   testl $g, %ebx
   movl $g, %ecx
   movq $g, %r10
   leal g, %esi
   retq
 
-// Its number says, with 64, that an instruction on its path overwrites
-// every flag before any reads one.
+// Its number says, with 64, that assembly states the flags dead at it.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (57793)
+  .site_fact 17, 0x10000
   movl $g, %ecx
   testl %eax, %eax
 
@@ -52,23 +56,28 @@
 // The displacement of a memory operand is ADDR32_INSN, 0x9800, whose number
 // is a REL32_INSN's: a read of four bytes at the address alone is 3, one at
 // an address that a register moves 15, and a store 0. Its form loads the
-// word into a register the instructions from it overwrite before they read
-// it, the instruction's own here, and adds that to the operand.
+// word into the first register that assembly states dead at it, the
+// instruction's own here, and adds that to the operand.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39299)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39183)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39296)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_INSN (39331)
+  .site_fact 17, 0x2
   movl g, %ecx
+  .site_fact 17, 0x2
   movl g(%rbx), %ecx
+  .site_fact 17, 0x8
   movl %ecx, g
+  .site_fact 17, 0x8
   cmpl $5, g
 
 // The mov of a 64-bit address to a register is ADDR64_REG, 0x8480: the
-// register, and 64 where the flags are dead at it, here by the test two
-// instructions on.
+// register, and 64 where the flags are dead at it.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR64_REG (33987)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR64_REG (33993)
+  .site_fact 17, 0x10000
   movabsq $g, %rbx
+  .site_fact 17, 0x10000
   movabsq $g, %r9
   testq %rax, %rax
 
@@ -80,15 +89,19 @@
 
 // The mov of al, ax, eax or rax from or to a 64-bit address is
 // ADDR64_MOFFS, 0xF180: 1 for a store, twice the width's log2, and 8 where
-// the flags are dead. Where no register is free, it has no form.
+// the flags are dead. Where no register is free, it has no form; the stack
+// pointer, which moves, is none.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (61836)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (61824)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR64_MOFFS (61831)
+  .site_fact 17, 0x10001
   movabsl g, %eax
   testl %eax, %eax
+  .site_fact 17, 0x4
   movabsb g, %al
   movl $0, %edx
   retq
+  .site_fact 17, 0x10
   movabsq %rax, g
   retq
 
@@ -96,7 +109,9 @@
 // and a lea of it of 16 bits, are ADDR32_REG too.
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58177)
 // CHECK:      Type: IMAGE_REL_LLVM_ADDR32_REG (58432)
+  .site_fact 17, 0x10000
   addq $g, %rcx
+  .site_fact 17, 0x10000
   leaw g, %ax
   testl %ecx, %ecx
 

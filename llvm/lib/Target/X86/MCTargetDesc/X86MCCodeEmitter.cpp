@@ -28,6 +28,7 @@
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCValue.h"
+#include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <cassert>
@@ -395,7 +396,6 @@ private:
                            const MCSubtargetInfo &STI,
                            SmallVectorImpl<char> &CB) const;
 
-
   void stateAbsoluteFields(const MCInst &MI, uint64_t StartByte,
                            SmallVectorImpl<char> &CB,
                            SmallVectorImpl<MCFixup> &Fixups,
@@ -626,9 +626,11 @@ static unsigned getRipRelSiteKind(const MCInst &MI, unsigned Op,
   if (MI.getOperand(Op + X86::AddrBaseReg).getReg() != X86::RIP ||
       !Disp.isExpr())
     return X86::reloc_riprel_4byte;
-  if (MI.getOperand(Op + X86::AddrSegmentReg).getReg())
-    return X86::getSiteFixupKind(COFF::IMAGE_REL_LLVM_REL32_INSN);
   bool HasOffset = !isa<MCSymbolRefExpr>(Disp.getExpr());
+  MCValue Target;
+  uint16_t Spec = Disp.getExpr()->evaluateAsRelocatable(Target, nullptr)
+                      ? Target.getSpecifier()
+                      : 0;
   unsigned Run =
       (MI.getFlags() & X86::IP_PREFIX_BYTES) >> X86::IP_PREFIX_BYTES_SHIFT;
   bool AfterUnknown = MI.getFlags() & X86::IP_AFTER_UNKNOWN;
@@ -644,7 +646,9 @@ static unsigned getRipRelSiteKind(const MCInst &MI, unsigned Op,
   unsigned Reg = MI.getOperand(0).isReg()
                      ? MRI.getEncodingValue(MI.getOperand(0).getReg())
                      : 0;
-  switch (Opcode) {
+  // A segment's base is no part of any other form.
+  uint16_t Type = COFF::IMAGE_REL_LLVM_REL32_INSN;
+  switch (MI.getOperand(Op + X86::AddrSegmentReg).getReg() ? 0 : Opcode) {
   // A lea of 16 or 32 bits states its width and the bytes of its prefix,
   // where it has the prefixes its register needs and no others. One that
   // writes the stack pointer states that instead.
@@ -654,36 +658,33 @@ static unsigned getRipRelSiteKind(const MCInst &MI, unsigned Op,
             2u + (Opcode == X86::LEA16r) + (Rex2 ? 2 : Reg >= 8) &&
         !Run && !AfterUnknown &&
         !MRI.isSuperOrSubRegisterEq(X86::RSP, MI.getOperand(0).getReg()))
-      return X86::getSiteFixupKind(COFF::makeSite(
-          COFF::IMAGE_REL_LLVM_LEA_NARROW,
-          {{SiteField::Prefix, Rex2 ? 2u : Reg >= 8},
-           {SiteField::Narrow16, Opcode == X86::LEA16r}}));
+      Type = COFF::makeSite(COFF::IMAGE_REL_LLVM_LEA_NARROW,
+                            {{SiteField::Prefix, Rex2 ? 2u : Reg >= 8},
+                             {SiteField::Narrow16, Opcode == X86::LEA16r}});
     break;
   case X86::LEA64r:
     if (Bare)
-      return X86::getSiteFixupKind(
-          COFF::makeSite(COFF::IMAGE_REL_LLVM_LEA, {{SiteField::Rex2, Rex2}}));
+      Type =
+          COFF::makeSite(COFF::IMAGE_REL_LLVM_LEA, {{SiteField::Rex2, Rex2}});
     break;
   // A load also states that its register is one a call through it
   // prefixes.
   case X86::MOV64rm:
     if (Bare)
-      return X86::getSiteFixupKind(COFF::makeSite(
+      Type = COFF::makeSite(
           HasOffset ? COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF
                     : COFF::IMAGE_REL_LLVM_MEM_LOAD,
-          {{SiteField::Rex2, Rex2}, {SiteField::High, Reg >= 8 && Reg < 16}}));
+          {{SiteField::Rex2, Rex2}, {SiteField::High, Reg >= 8 && Reg < 16}});
     break;
-  // The object writer states an add of anything but a thread-local's
-  // offset from the thread pointer as a REL32_INSN.
   case X86::ADD64rm:
     if (Bare && Kind == REX)
-      return X86::getSiteFixupKind(COFF::makeSite(
-          COFF::IMAGE_REL_LLVM_GOTTPOFF32, {{SiteField::Add, 1}}));
+      Type = COFF::makeSite(COFF::IMAGE_REL_LLVM_GOTTPOFF32,
+                            {{SiteField::Add, 1}});
     break;
   case X86::CALL64m:
   case X86::CALL64m_NT:
     if (!HasOffset)
-      return X86::getSiteFixupKind(COFF::IMAGE_REL_LLVM_MEM_CALL);
+      Type = COFF::IMAGE_REL_LLVM_MEM_CALL;
     break;
   case X86::JMP64m:
   case X86::JMP64m_REX:
@@ -696,22 +697,53 @@ static unsigned getRipRelSiteKind(const MCInst &MI, unsigned Op,
                 [](char Prefix) {
                   return is_contained(X86::KeptPrefixes, uint8_t(Prefix));
                 }))
-      return X86::getSiteFixupKind((MI.getFlags() & X86::IP_TAIL_JUMP
-                                        ? COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL
-                                        : COFF::IMAGE_REL_LLVM_MEM_JUMP) +
-                                   NumPrefixes);
+      Type = (MI.getFlags() & X86::IP_TAIL_JUMP
+                  ? COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL
+                  : COFF::IMAGE_REL_LLVM_MEM_JUMP) +
+             NumPrefixes;
     break;
   // The test of a pointer for zero that states itself as fused.
   case X86::CMP64mi8:
-    if (!HasOffset &&
-        cast<MCSymbolRefExpr>(Disp.getExpr())->getSpecifier() ==
-            X86::S_COFF_FUSED &&
+    if (!HasOffset && Spec == X86::S_COFF_FUSED &&
         MI.getOperand(Op + X86::AddrNumOperands).isImm() &&
         !MI.getOperand(Op + X86::AddrNumOperands).getImm())
-      return X86::getSiteFixupKind(COFF::IMAGE_REL_LLVM_FUSED_COMPARE);
+      Type = COFF::IMAGE_REL_LLVM_FUSED_COMPARE;
     break;
   }
-  return X86::getSiteFixupKind(COFF::IMAGE_REL_LLVM_REL32_INSN);
+  // A fused read is a load that MEM_LOAD states, and a fused test its compare
+  // with an 8-bit zero. A load for the call after it, and a mov or add of the
+  // word relative to rip that holds a thread-local's offset from the thread
+  // pointer, which the linker makes and may write as the immediate, are into
+  // one of the first sixteen registers. The offset itself is no field
+  // relative to rip. The object writer reports any other place of these.
+  uint16_t Family = COFF::getRelocFamily(Type);
+  bool IsLoad = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD;
+  bool NoRex2 = !COFF::getSiteField(Type, SiteField::Rex2);
+  switch (Spec) {
+  case X86::S_COFF_FUSED:
+    if (IsLoad)
+      return COFF::IMAGE_REL_LLVM_FUSED_READ + (Type - Family);
+    return Type == COFF::IMAGE_REL_LLVM_FUSED_COMPARE
+               ? Type
+               : unsigned(X86::reloc_riprel_4byte);
+  case X86::S_COFF_LOAD_CALL:
+    return IsLoad && NoRex2
+               ? COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL + (Type - Family)
+               : unsigned(X86::reloc_riprel_4byte);
+  case X86::S_GOTTPOFF:
+    if ((IsLoad || Family == COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF) && NoRex2)
+      return COFF::IMAGE_REL_LLVM_GOTTPOFF32;
+    return Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32
+               ? Type
+               : unsigned(X86::reloc_riprel_4byte);
+  case X86::S_TPOFF:
+    return X86::reloc_riprel_4byte;
+  }
+  // An add of anything but that word is an instruction of three bytes before
+  // its field that reads eight.
+  if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
+    return COFF::makeRel32Insn(3, 0, COFF::getRel32ReadCode(8), false);
+  return Type;
 }
 
 void X86MCCodeEmitter::emitMemModRMByte(
@@ -803,7 +835,7 @@ void X86MCCodeEmitter::emitMemModRMByte(
     // immediate's after it, with how the instruction reads the memory and
     // whether it uses the stack pointer; none where bytes that may be
     // prefixes are unknown, or where they do not fit.
-    if (FixupKind == X86::getSiteFixupKind(COFF::IMAGE_REL_LLVM_REL32_INSN)) {
+    if (FixupKind == COFF::IMAGE_REL_LLVM_REL32_INSN) {
       unsigned Before = CB.size() - StartByte +
                         ((MI.getFlags() & X86::IP_PREFIX_BYTES) >>
                          X86::IP_PREFIX_BYTES_SHIFT);
@@ -815,8 +847,7 @@ void X86MCCodeEmitter::emitMemModRMByte(
                             : 0;
       FixupKind = MI.getFlags() & X86::IP_AFTER_UNKNOWN || Before > 15
                       ? unsigned(X86::reloc_riprel_4byte)
-                      : X86::getSiteFixupKind(
-                            COFF::makeRel32Insn(Before, ImmSize, Read, Stack));
+                      : COFF::makeRel32Insn(Before, ImmSize, Read, Stack);
     }
     // COFF states the immediate's size in the relocation type instead.
     if (ImmSize && FixupKind == X86::reloc_riprel_4byte &&
@@ -1745,14 +1776,14 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
     // the branch is a call, a jmp or a jcc and of which condition.
     unsigned BranchKind = X86::reloc_branch_4byte_pcrel;
     if (MI.getFlags() & X86::IP_TAIL_JUMP)
-      BranchKind = X86::getSiteFixupKind(COFF::IMAGE_REL_LLVM_BRANCH_TAIL);
+      BranchKind = COFF::IMAGE_REL_LLVM_BRANCH_TAIL;
     else if (STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-      BranchKind = X86::getSiteFixupKind(
+      BranchKind =
           COFF::IMAGE_REL_LLVM_BRANCH32 +
           (Opcode == X86::CALL64pcrel32 ? unsigned(COFF::BranchOpCall)
            : Opcode == X86::JCC_4
                ? COFF::BranchOpJcc + MI.getOperand(CurOp).getImm()
-               : unsigned(COFF::BranchOpJmp)));
+               : unsigned(COFF::BranchOpJmp));
     emitImmediate(Op, MI.getLoc(), BranchKind, true, StartByte, CB, Fixups);
     break;
   }
@@ -2166,9 +2197,28 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
   if (!Fixups.empty() && STI.hasFeature(X86::Is64Bit) &&
       STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
     stateAbsoluteFields(MI, StartByte, CB, Fixups, STI);
+    // Where assembly states the flags dead at the instruction, its site says
+    // so: in its type, or in the field of a load, which holds no addend.
+    MCFixup &Site = Fixups.front();
+    uint16_t Type = getCOFFSiteType(Site.getKind());
+    uint16_t Family = COFF::getRelocFamily(Type);
+    if (Type && (MI.getFlags() & X86::IP_FLAGS_DEAD))
+      Site = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD ||
+                     Family == COFF::IMAGE_REL_LLVM_FUSED_READ
+                 ? MCFixup::create(
+                       Site.getOffset(),
+                       MCBinaryExpr::createAdd(
+                           Site.getValue(),
+                           MCConstantExpr::create(COFF::LoadFlagsDead, Ctx),
+                           Ctx),
+                       Type, Site.isPCRel())
+                 : MCFixup::create(
+                       Site.getOffset(), Site.getValue(),
+                       COFF::withSiteField(Type, COFF::SiteField::FlagsDead, 1),
+                       Site.isPCRel());
     if (Opcode == X86::JMP_1 || Opcode == X86::JCC_1 ||
         COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_AMD64,
-                           X86::getSiteType(Fixups.back().getKind()),
+                           getCOFFSiteType(Fixups.back().getKind()),
                            COFF::RelocFlag::Resizes))
       Fixups.back().setLinkerRelaxable();
   }
@@ -2230,13 +2280,11 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
         continue;
       Fixup = MCFixup::create(
           Fixup.getOffset(), Fixup.getValue(),
-          X86::getSiteFixupKind(
-              Moffs ? COFF::makeSite(
-                          COFF::IMAGE_REL_LLVM_ADDR64_MOFFS,
-                          {{COFF::SiteField::Width, Log2},
-                           {COFF::SiteField::Store, Desc.mayStore()}})
-                    : COFF::makeSite(COFF::IMAGE_REL_LLVM_ADDR64_REG,
-                                     {{COFF::SiteField::Rex2, Rex2}})));
+          Moffs ? COFF::makeSite(COFF::IMAGE_REL_LLVM_ADDR64_MOFFS,
+                                 {{COFF::SiteField::Width, Log2},
+                                  {COFF::SiteField::Store, Desc.mayStore()}})
+                : COFF::makeSite(COFF::IMAGE_REL_LLVM_ADDR64_REG,
+                                 {{COFF::SiteField::Rex2, Rex2}}));
       if (!Moffs)
         Fixup.setLinkerRelaxable();
       continue;
@@ -2259,18 +2307,17 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
                  !MI.getOperand(Mem + X86::AddrSegmentReg).getReg();
     unsigned Kind;
     if (IsImm) {
-      Kind = X86::getSiteFixupKind(
-          COFF::makeSite(COFF::IMAGE_REL_LLVM_ADDR32_IMM,
-                         {{COFF::SiteField::Before, Own + Run},
-                          {COFF::SiteField::Stack, Stack}}));
+      Kind = COFF::makeSite(COFF::IMAGE_REL_LLVM_ADDR32_IMM,
+                            {{COFF::SiteField::Before, Own + Run},
+                             {COFF::SiteField::Stack, Stack}});
     } else if (Mem >= 0 && After != 3 && After <= 4) {
       bool Reads = Desc.mayLoad() && !Desc.isBranch() && !Desc.isCall();
       unsigned Read = !Reads   ? 0
                       : !Alone ? unsigned(COFF::Rel32ReadsUnstated)
                                : COFF::getRel32ReadCode(
                                      X86_MC::getMemOperandBytes(Opcode, Mem));
-      Kind = X86::getSiteFixupKind(COFF::makeRel32Insn(
-          Own + Run, After, Read, Stack, COFF::IMAGE_REL_LLVM_ADDR32_INSN));
+      Kind = COFF::makeRel32Insn(Own + Run, After, Read, Stack,
+                                 COFF::IMAGE_REL_LLVM_ADDR32_INSN);
     } else {
       continue;
     }
@@ -2283,17 +2330,16 @@ void X86MCCodeEmitter::stateAbsoluteFields(const MCInst &MI,
     if (Op && (Op->Lea ? Alone && !After : IsImm) && !Run && (!Stack || Push) &&
         Fixup.getValue()->evaluateAsRelocatable(Target, nullptr) &&
         !Target.getSpecifier())
-      Kind = X86::getSiteFixupKind(
-          Push ? unsigned(COFF::IMAGE_REL_LLVM_ADDR32_PUSH)
-               : COFF::makeSite(
-                     COFF::IMAGE_REL_LLVM_ADDR32_REG,
-                     {{COFF::SiteField::Reg,
-                       MRI.getEncodingValue(MI.getOperand(0).isReg()
-                                                ? MI.getOperand(0).getReg()
-                                                : MCRegister(X86::EAX))},
-                      {COFF::SiteField::Rex2, Rex2},
-                      {COFF::SiteField::RegFree, Op->RegFree},
-                      {COFF::SiteField::Before, Own}}));
+      Kind = Push ? unsigned(COFF::IMAGE_REL_LLVM_ADDR32_PUSH)
+                  : COFF::makeSite(
+                        COFF::IMAGE_REL_LLVM_ADDR32_REG,
+                        {{COFF::SiteField::Reg,
+                          MRI.getEncodingValue(MI.getOperand(0).isReg()
+                                                   ? MI.getOperand(0).getReg()
+                                                   : MCRegister(X86::EAX))},
+                         {COFF::SiteField::Rex2, Rex2},
+                         {COFF::SiteField::RegFree, Op->RegFree},
+                         {COFF::SiteField::Before, Own}});
     Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(), Kind);
   }
 }

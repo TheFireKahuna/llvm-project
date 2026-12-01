@@ -167,6 +167,10 @@ private:
   DenseMap<const MCSymbol *, std::pair<const MachineBasicBlock *, bool>>
       AsyncEHRanges;
 
+  // What is dead at each instruction of the current function that names a
+  // symbol and is no call, as COFF::SiteFactDead states it.
+  DenseMap<const MachineInstr *, uint32_t> DeadAt;
+
   // Emits a label to mark the next instruction as being relevant to Import Call
   // Optimization.
   void emitLabelAndRecordForImportCallOptimization(ImportCallKind Kind);

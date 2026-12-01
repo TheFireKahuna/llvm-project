@@ -91,23 +91,22 @@
 // CHECK-NEXT:     }
 
 // A loop the call before the push would put out of reach is the linker's.
-// Its target writes every flag before reading one, and so does the
-// instruction after it: its wide form may be dec and jnz (op 42).
+// Where assembly states the flags dead at it, with .site_fact 17, its wide
+// form may be dec and jnz (op 42).
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$loop (
 // CHECK-NEXT:       Target: .text$loop (0)
 // CHECK-NEXT:       0x7D JUMP32 42
 // CHECK-NEXT:     }
 
-// One whose target reads ZF keeps its live form (op 36).
+// One whose flags it does not state keeps its live form (op 36).
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$zf (
 // CHECK-NEXT:       Target: .text$zf (0)
 // CHECK-NEXT:       0x7D JUMP32 36
 // CHECK-NEXT:     }
 
-// A jecxz whose flags the instructions after it and at its forward target
-// write first may be test and jz (op 44).
+// A jecxz whose flags assembly states dead may be test and jz (op 44).
 // CHECK-NEXT:     Spans {
 // CHECK-NEXT:       Field: .text$ecx (
 // CHECK-NEXT:       Target: .text$ecx (0)
@@ -168,6 +167,7 @@
   addl $1, %eax
   pushq ext(%rip)
   .fill 115, 1, 0x90
+  .site_fact 17, 0x10000
   loop .Lback
   addl $1, %ecx
   retq
@@ -182,6 +182,7 @@
   retq
 
   .section .text$ecx,"xr"
+  .site_fact 17, 0x10000
   jecxz .Lfwd
   addl $1, %ecx
   pushq ext(%rip)

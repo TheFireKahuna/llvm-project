@@ -49,8 +49,8 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   bool PCRel = Fixup.isPCRel();
   // An absolute field of an instruction is one of 32 or 64 bits, whose kind
   // states the instruction where the field is to hold an address.
-  uint16_t Type = X86::getSiteType(FixupKind);
-  uint16_t Family = X86::getSiteFamily(FixupKind);
+  uint16_t Type = getCOFFSiteType(FixupKind);
+  uint16_t Family = COFF::getRelocFamily(Type);
   unsigned AbsType = 0;
   if (Type && COFF::isAbsoluteSite(Type)) {
     AbsType = Type;
@@ -98,31 +98,18 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     // form of the instruction, or that a data field's target is only called.
     bool HasSiteTypes =
         Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment();
-    // A 64-bit mov, lea or add states whether its prefix is REX2 in the
-    // number of its type, which only a register past the first sixteen
-    // needs.
-    bool IsLoad = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD;
-    bool IsLoadOff = Family == COFF::IMAGE_REL_LLVM_MEM_LOAD_OFF;
-    unsigned Member = Type - Family;
-    // A fused read is a load that MEM_LOAD would state, and a fused test its
-    // compare with an 8-bit zero. A load for the call after it, and a mov or
-    // add of the word relative to rip that holds a thread-local's offset from
-    // the thread pointer, which the linker makes and may write as the
-    // immediate, are into one of the first sixteen registers. The offset
-    // itself is a displacement or an immediate.
+    // The code emitter states an instruction in the type of its field, and
+    // there the specifiers that the type names; an absolute field's type
+    // gives way to @TPOFF's, and any other place of these is misplaced.
+    if (Type && !AbsType)
+      return Type;
     const char *Misplaced = nullptr;
     switch (Spec) {
     case X86::S_COFF_FUSED:
-      if (IsLoad)
-        return COFF::IMAGE_REL_LLVM_FUSED_READ + Member;
-      if (Type == COFF::IMAGE_REL_LLVM_FUSED_COMPARE)
-        return Type;
       Misplaced = "@FUSED is on neither a 64-bit mov of a pointer nor its "
                   "64-bit compare with zero";
       break;
     case X86::S_COFF_LOAD_CALL:
-      if (IsLoad && !COFF::getSiteField(Type, COFF::SiteField::Rex2))
-        return COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL + Member;
       Misplaced = "@LOAD_CALL is not on a 64-bit mov of a pointer into one of "
                   "the first sixteen registers";
       break;
@@ -134,11 +121,6 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       Misplaced = "@TPOFF is not a 32-bit absolute field";
       break;
     case X86::S_GOTTPOFF:
-      if ((IsLoad || IsLoadOff) &&
-          !COFF::getSiteField(Type, COFF::SiteField::Rex2))
-        return COFF::IMAGE_REL_LLVM_GOTTPOFF32;
-      if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
-        return Type;
       Misplaced = "@GOTTPOFF is on neither a 64-bit mov nor a 64-bit add of a "
                   "field relative to rip into one of the first sixteen "
                   "registers";
@@ -148,12 +130,6 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       Ctx.reportError(Fixup.getLoc(), Misplaced);
       return COFF::IMAGE_REL_AMD64_ABSOLUTE;
     }
-    // An add of anything but that word is an instruction of three bytes
-    // before its field that reads eight. Every other kind is its type.
-    if (Family == COFF::IMAGE_REL_LLVM_GOTTPOFF32)
-      return COFF::makeRel32Insn(3, 0, COFF::getRel32ReadCode(8), false);
-    if (Type && !AbsType)
-      return Type;
     switch (FixupKind) {
     case X86::reloc_riprel_4byte_imm1:
       return COFF::IMAGE_REL_AMD64_REL32_1;

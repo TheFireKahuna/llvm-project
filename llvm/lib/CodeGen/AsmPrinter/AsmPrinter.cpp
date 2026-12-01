@@ -5530,19 +5530,15 @@ unsigned int AsmPrinter::getUnitLengthFieldByteSize() const {
       OutStreamer->getContext().getDwarfFormat());
 }
 
-/// Whether the object states the fused sites of \p MF: on Windows Itanium and
-/// NT-POSIX, in a function whose register liveness is known.
-static bool mayFuseSites(const MachineFunction &MF) {
+bool AsmPrinter::mayFuseSites() const {
   // The caller of an outlined function reads the registers it wrote, and a
   // call to one names the registers it reads only where liveness is tracked.
-  return MF.getTarget()
-             .getTargetTriple()
-             .isWindowsItaniumOrNTPOSIXEnvironment() &&
-         !MF.isOutlined() && MF.getProperties().hasTracksLiveness();
+  return TM.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
+         !MF->isOutlined() && MF->getProperties().hasTracksLiveness();
 }
 
 bool AsmPrinter::optimizesFusedSites() const {
-  return mayFuseSites(*MF) && TM.getOptLevel() != CodeGenOptLevel::None &&
+  return mayFuseSites() && TM.getOptLevel() != CodeGenOptLevel::None &&
          !MF->getFunction().hasOptNone();
 }
 
@@ -5644,7 +5640,7 @@ void AsmPrinter::findFusedSites(
   // leave a block at any of its calls.
   FusedSites.clear();
   DerivedReads.clear();
-  if (!mayFuseSites(*MF))
+  if (!mayFuseSites())
     return;
   const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
   SmallVector<MachineInstr *, 8> Loads;

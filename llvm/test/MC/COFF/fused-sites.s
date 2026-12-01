@@ -106,13 +106,11 @@
   movl (%rax), %ecx
 
 // Bit 5 of the field of a 64-bit load of a symbol alone says the flags are
-// dead at it: an instruction on its path writes them all and reads none
-// before any reads one (inc keeps the carry, adc reads it); padding is none,
-// and bytes that no instruction states end the path. The load of a pointer
-// that the linker binds says so, and so does that of any other symbol, in
-// any section; the field of a load of a symbol plus an offset holds the
-// offset, and its type's number says it. A load that the assembler resolves
-// holds its distance.
+// dead at it, where assembly states them so with .site_fact 17. The load of
+// a pointer that the linker binds says so, and so does that of any other
+// symbol, in any section; the field of a load of a symbol plus an offset
+// holds the offset, and its type's number says it. A load that the
+// assembler resolves holds its distance.
 // FLAGS:      48 8b 05 20 00 00 00   movq
 // FLAGS-NEXT:                        testq
 // FLAGS-NEXT: 48 8b 05 27 00 00 00   movq
@@ -133,22 +131,27 @@
 // FLAGS-NEXT: 48 8b 05 03 00 00 00   movq
 // FLAGS-NEXT:                        subl
   .section .text$f,"xr"
+  .site_fact 17, 0x10000
   movq __imp_v(%rip), %rax
   testq %rax, %rax
+  .site_fact 17, 0x10000
   movq __imp_v@FUSED(%rip), %rax
   cmpl $1, %ecx
   movq __imp_v(%rip), %rax
   incl %ecx
   movq __imp_v(%rip), %rax
   adcl $1, %ecx
+  .site_fact 17, 0x10000
   movq __imp_v(%rip), %rax
   .p2align 4
   testq %rax, %rax
   movq __imp_v(%rip), %rax
   .byte 0x90
   testq %rax, %rax
+  .site_fact 17, 0x10000
   movq v(%rip), %rax
   testq %rax, %rax
+  .site_fact 17, 0x10000
   movq v+8(%rip), %rax
   testq %rax, %rax
   movq __imp_l(%rip), %rax
@@ -162,6 +165,7 @@ __imp_l:
 // PADDED-NEXT:                        nop
   .section .text$b,"xr"
   .skip 22, 0x90
+  .site_fact 17, 0x10000
   movq __imp_v(%rip), %rax
   testq %rax, %rax
   je 3f
@@ -219,27 +223,12 @@ __imp_l:
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   callq *(%rax)
 
-// The register holds the marker's pointer, and only an access reads a copy.
-  movq __imp_w(%rip), %rax
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused access reads RAX, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
-  movl (%rax), %ecx
-  movq %rax, %rdx
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused access reads RDX, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
-  movl (%rdx), %ecx
-
 // X64-ERR-COUNT-2: error: fused test does not name a pointer at a test of a 64-bit register against itself
   movq __imp_v(%rip), %rax
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rax, %rcx
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testl %eax, %eax
-  movq %rax, %rdx
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test reads RDX, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
-  testq %rdx, %rdx
-  je 1b
 // Either form of a fused test is followed directly by its je or jne.
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   testq %rax, %rax
@@ -301,15 +290,6 @@ __imp_l:
   add w0, w8, #8
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
   sub x0, x8, #8
-  ldr x8, [x8, :fused_lo12:__imp_w]
-// A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused add reads X8, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
-  add x0, x8, #8
-  ldr x8, [x8, :fused_lo12:__imp_v]
-  mov x9, x8
-// A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused add reads X9, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_ADD, __imp_v
-  add x0, x9, #8
 // A64-ERR-COUNT-4: error: fused access does not name a pointer at a load or store with an offset that is a number
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
   ldr w0, [x8, x1]
@@ -324,8 +304,5 @@ __imp_l:
   cbz w8, .
   .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
   tbz x8, #0, .
-// A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused test reads X9, which no load of '__imp_v' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_TEST, __imp_v
-  cbz x9, .
 .endif
 .endif

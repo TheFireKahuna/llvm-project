@@ -9,7 +9,6 @@
 #ifndef LLVM_LIB_TARGET_X86_MCTARGETDESC_X86FIXUPKINDS_H
 #define LLVM_LIB_TARGET_X86_MCTARGETDESC_X86FIXUPKINDS_H
 
-#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCFixup.h"
 
 namespace llvm {
@@ -40,32 +39,10 @@ enum Fixups {
   reloc_riprel_4byte_imm1,                   // 32-bit rip-relative followed
   reloc_riprel_4byte_imm2,                   // by a 1, 2 or 4-byte immediate,
   reloc_riprel_4byte_imm4,                   // on COFF
-  // On Windows Itanium and NT-POSIX, whose relocation types state the form of
-  // the instruction:
   // Marker
   LastTargetFixupKind,
-  NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind,
-
-  // On Windows Itanium and NT-POSIX, the field of an instruction whose COFF
-  // relocation type, from 0x8000 up, states the instruction: this kind plus
-  // the type less 0x8000.
-  reloc_site = LastTargetFixupKind,
-  LastSiteFixupKind = reloc_site + 0x8000
+  NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind
 };
-constexpr MCFixupKind getSiteFixupKind(unsigned Type) {
-  return reloc_site + (Type - 0x8000);
-}
-inline bool isSiteFixupKind(MCFixupKind Kind) {
-  return Kind >= reloc_site && Kind < LastSiteFixupKind;
-}
-/// Returns the relocation type that \p Kind states and the type's family, or
-/// 0 for a kind that states none.
-inline uint16_t getSiteType(MCFixupKind Kind) {
-  return isSiteFixupKind(Kind) ? 0x8000 + (Kind - reloc_site) : 0;
-}
-inline uint16_t getSiteFamily(MCFixupKind Kind) {
-  return isSiteFixupKind(Kind) ? COFF::getRelocFamily(getSiteType(Kind)) : 0;
-}
 }
 }
 

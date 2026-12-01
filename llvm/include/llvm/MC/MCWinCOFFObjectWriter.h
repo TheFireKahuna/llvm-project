@@ -48,6 +48,13 @@ constexpr unsigned getCOFFRelocType(MCFixupKind Kind) {
   return Slot < 0x80 ? 0x8000 | Slot : COFF::RelocFamilies[Slot - 0x80].Base;
 }
 
+/// The COFF relocation type, from 0x8000 up, that states the instruction at
+/// a field whose fixup kind is that type, as a code emitter gives one for
+/// Windows Itanium and NT-POSIX; 0 for any other kind.
+constexpr uint16_t getCOFFSiteType(MCFixupKind Kind) {
+  return Kind >> 15 ? Kind : 0;
+}
+
 /// The fixup kind of the LLVM type that .reloc names as \p Name on
 /// \p Machine: a marker or a thread-local base, which the assembler checks.
 /// The instruction states every other LLVM type.
@@ -112,9 +119,6 @@ public:
   /// The labels of the fused markers in order, by which markers at one offset
   /// are told apart.
   std::vector<const MCSymbol *> FusedMarkers;
-  /// The ARM64 fields, by fragment and offset, whose relocation has the
-  /// type that states the instruction at it, in place of the native one.
-  DenseMap<std::pair<const MCFragment *, uint32_t>, uint16_t> StatedTypes;
   /// The SiteForms group's entries as they are written, and their index.
   SmallString<0> SiteForms;
   StringMap<unsigned> SiteFormIndex;

@@ -521,7 +521,8 @@ void WinCOFFWriter::defineSymbol(const MCSymbolCOFF &MCSym) {
   // states what a definition does. An alias at an offset into an external
   // definition, as X$so<K> and X$ap<K> are, names an address inside it.
   uint16_t Visibility = MCSym.getVisibility();
-  if (Sec && Sym == Local && MCSym.isVariable() && Base->isExternal() &&
+  if (Sec && Sym == Local && MCSym.isVariable() &&
+      static_cast<const MCSymbolCOFF *>(Base)->isExternal() &&
       getSymbolValue(MCSym, *Asm) !=
           getSymbolValue(static_cast<const MCSymbolCOFF &>(*Base), *Asm) &&
       getContext().getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
@@ -1127,6 +1128,8 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     case COFF::IMAGE_REL_ARM64_SECREL_HIGH12A:
     case COFF::IMAGE_REL_ARM64_SECREL_LOW12A:
     case COFF::IMAGE_REL_ARM64_SECREL_LOW12L:
+    case COFF::IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD:
+    case COFF::IMAGE_REL_LLVM_SECREL_LOW12A_FOLD:
       IsArm64SecRel12 = true;
       break;
     }
@@ -1244,9 +1247,6 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   if (ByOffset && !IsAbsolute)
     OWriter.addSpan(F, Fixup, A.getSection(), COFF::SpanAddend32,
                     FixedValue - Asm->getSymbolOffset(A));
-
-  if (uint16_t Stated = OWriter.StatedTypes.lookup({&F, Fixup.getOffset()}))
-    Reloc.Data.Type = Stated;
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
     Sec->Relocations.push_back(Reloc);
@@ -1770,7 +1770,6 @@ void WinCOFFObjectWriter::reset() {
   LinkFacts.clear();
   SiteFacts.clear();
   FusedMarkers.clear();
-  StatedTypes.clear();
   SiteForms.clear();
   SiteFormIndex.clear();
   FixedSizeSections.clear();

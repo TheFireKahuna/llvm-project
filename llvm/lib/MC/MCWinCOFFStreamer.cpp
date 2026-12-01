@@ -11,7 +11,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/MC/MCWinCOFFStreamer.h"
-#include "llvm/ADT/SaveAndRestore.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
@@ -38,6 +37,7 @@
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SMLoc.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 #include <algorithm>
@@ -174,7 +174,7 @@ void MCWinCOFFStreamer::emitCVLocDirective(unsigned FunctionId,
                                            unsigned Column, bool PrologueEnd,
                                            bool IsStmt, StringRef FileName,
                                            SMLoc Loc) {
-  SaveAndRestore Line(LineLabel, true);
+  SaveAndRestore InLine(LineLabel, true);
   MCObjectStreamer::emitCVLocDirective(FunctionId, FileNo, Line, Column,
                                        PrologueEnd, IsStmt, FileName, Loc);
 }
@@ -333,9 +333,14 @@ void MCWinCOFFStreamer::emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
 }
 
 void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
-  // Two facts the assembler states, once checked, in a relocation's type.
+  // Three facts the assembler states in what it writes of the next
+  // instruction.
   if (Fact == COFF::SiteFactOnlyNextReads) {
     OnlyNextReads = true;
+    return;
+  }
+  if (Fact == COFF::SiteFactDead) {
+    Dead = Value;
     return;
   }
   if (Fact == COFF::SiteFactIndexedRead) {
@@ -702,42 +707,22 @@ static bool readsFusedRegisterOnce(const MCInst &Inst, const MCInstrDesc &Desc,
   return true;
 }
 
-// The linker rewrites a fused site as its type says, so each is checked
-// against the instructions the run shows; what wrote a register before the
-// run began rests on whoever states the type.
+// The linker rewrites a fused site as its type says, which the instruction at
+// its marker completes; that the instruction reads what the marker's load
+// wrote is the statement of whoever writes the marker.
 MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
                                         const MCSubtargetInfo &STI,
                                         COFF::FusedUse Use, unsigned RegOp,
-                                        const MCSymbol *Load, bool IsRead,
-                                        bool Tail) {
+                                        bool IsRead, bool Tail) {
   const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
   MCSymbol *Marker = nullptr;
-  const MCSymbol *WordOf = nullptr;
-  if (RunSection != getCurrentSection())
-    RunWrites.clear();
-  RunSection = getCurrentSection();
   const MCInstrDesc &Desc = MCII->get(Inst.getOpcode());
-  Reads.clear();
-  Writes.clear();
-  for (unsigned I = 0, E = Inst.getNumOperands(); I != E; ++I)
-    if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
-      (I < Desc.getNumDefs() ? Writes : Reads)
-          .push_back(Inst.getOperand(I).getReg());
-  Reads.append(Desc.implicit_uses().begin(), Desc.implicit_uses().end());
-  Writes.append(Desc.implicit_defs().begin(), Desc.implicit_defs().end());
   // Where a marker is, which must be a label at the instruction.
   MCValue At;
-  // A reader of a value a record chain derived reads it in its first register
-  // source where the code says ViaFirst, and otherwise in its second or only
-  // one; it holds what the chain derived from the marker's pointer, or for
-  // the place, the form and the key a word that an index or an access through
-  // that pointer loaded. What it writes the chain derived as well.
   if (Behind.Offset) {
     reportMisplacedFusedSite();
     Behind.Offset = nullptr;
   }
-  const MCSymbol *DerivedFrom = nullptr, *OffsetOf = nullptr;
-  SmallVector<MCRegister, 2> Marked;
   uint16_t Machine = getMachine(getContext());
   // The markers of the instruction, in their order, each with the type its
   // instruction gives it and what the instruction states of its facts.
@@ -746,12 +731,14 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     FusedSiteForm Form;
   };
   SmallVector<Stated, 3> Sites;
+  // A reader of a value a record chain derived reads it in its first register
+  // source where the code says ViaFirst, and otherwise in its second or only
+  // one.
   for (const PendingMarker &Site : DerivedSites) {
     SmallVector<unsigned, 3> Sources;
     for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E; ++I)
       if (Inst.getOperand(I).isReg() && Inst.getOperand(I).getReg())
         Sources.push_back(I);
-    uint64_t Code = Site.Index & ~COFF::SiteFactViaFirst;
     bool First = Site.Index & COFF::SiteFactViaFirst;
     if (!isLabelAt(*Site.Offset, getCurrentFragment(), getCurFragSize(),
                    At) ||
@@ -763,40 +750,17 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
       continue;
     }
     unsigned Source = Sources[First || Sources.size() == 1 ? 0 : 1];
-    MCRegister Reg = Inst.getOperand(Source).getReg();
     Sites.push_back({Site, getFusedSiteForm(Inst, STI, Site, Source)});
-    if (any_of(MRI.regunits(Reg), [&](MCRegUnit Unit) {
-          auto Write = RunWrites.find(static_cast<unsigned>(Unit));
-          return Write != RunWrites.end() && !MRI.isArtificialRegUnit(Unit) &&
-                 (Write->second.getPointer() != Site.Pointer ||
-                  (Write->second.getInt() != Derived &&
-                   (Code == COFF::SiteFactIndexBase ||
-                    Code == COFF::SiteFactIndexWide ||
-                    Write->second.getInt() != Word)));
-        }))
-      getContext().reportError(Site.Loc,
-                               Twine("fused index reads ") + MRI.getName(Reg) +
-                                   ", which no record chain of '" +
-                                   Site.Pointer->getName() + "' derived");
-    Marked.push_back(Reg);
     // The linker may resize the instruction, or delete it with its chain.
     SiteInsts = 1;
-    if (!DerivedFrom || Code != COFF::SiteFactIndexKey)
-      DerivedFrom = Site.Pointer;
     getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
   }
   DerivedSites.clear();
-  // A fused site begins at its marker, reads its register as the marker's
-  // type says, in one operand only, but a test against itself, and reads
-  // there what a load of the marker's pointer last wrote, which only an
-  // access may read through a copy, and an index a word through one.
+  // A fused site begins at its marker, and reads its register as the marker's
+  // type says, in one operand only, but a test against itself.
   if (FusedSite.Offset) {
-    MCRegister Reg = Use != COFF::FusedUse::None
-                         ? Inst.getOperand(RegOp).getReg()
-                         : MCRegister();
     bool IsSite = Use == FusedSite.Use &&
                   readsFusedRegisterOnce(Inst, Desc, MRI, Use, RegOp);
-    const char *Kind = FusedKinds[size_t(FusedSite.Use)];
     bool Here =
         (FusedSite.Pointer ||
          COFF::relocationNamesNoSymbol(Machine, FusedSite.Type)) &&
@@ -816,50 +780,12 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
       Sites.push_back({FusedSite, Form});
     if (!Here || !IsSite)
       reportMisplacedFusedSite();
-    else if (FusedSite.Pointer &&
-             any_of(MRI.regunits(Reg), [&](MCRegUnit Unit) {
-               // A write of a register's low half writes all of it.
-               auto Write = RunWrites.find(static_cast<unsigned>(Unit));
-               if (Write == RunWrites.end() || MRI.isArtificialRegUnit(Unit))
-                 return false;
-               const MCSymbol *Pointer = Write->second.getPointer();
-               switch (Write->second.getInt()) {
-               case Loaded:
-                 return Use == COFF::FusedUse::Index ||
-                        Pointer != FusedSite.Pointer;
-               case Copied:
-                 return Use != COFF::FusedUse::Access ||
-                        (Pointer && Pointer != FusedSite.Pointer);
-               case Word:
-                 return Use != COFF::FusedUse::Index ||
-                        Pointer != FusedSite.Pointer;
-               case Derived:
-                 return true;
-               }
-               llvm_unreachable("a register holds a pointer in four ways");
-             }))
-      getContext().reportError(
-          FusedSite.Loc, Twine("fused ") + Kind + " reads " + MRI.getName(Reg) +
-                             ", which no load of '" +
-                             FusedSite.Pointer->getName() + "' last wrote");
-    if (Here && IsSite) {
-      // An access, and an index of the place word's address, load a word of
-      // what the pointer names (the place, on ARM64 the form beside it, or
-      // the loader's TLS index); an index of an offset may read the base.
-      int SiteWord = FusedSite.Index & ~int(COFF::SiteFactViaFirst);
-      if (Use == COFF::FusedUse::Access ||
-          (Use == COFF::FusedUse::Index && SiteWord == 0))
-        WordOf = FusedSite.Pointer;
-      if (Use == COFF::FusedUse::Index &&
-          COFF::getTlsRecordWordSize(SiteWord) == 4)
-        OffsetOf = FusedSite.Pointer;
-      // The linker may resize a site of one instruction with it.
-      if (Use != COFF::FusedUse::Jump &&
-          COFF::relocationMayResizeCode(
-              Machine, Form.Type,
-              FusedSite.Pointer ? FusedSite.Pointer->getName() : ""))
-        SiteInsts = 1;
-    }
+    // The linker may resize a site of one instruction with it.
+    else if (Use != COFF::FusedUse::Jump &&
+             COFF::relocationMayResizeCode(
+                 Machine, Form.Type,
+                 FusedSite.Pointer ? FusedSite.Pointer->getName() : ""))
+      SiteInsts = 1;
     FusedSite.Offset = nullptr;
     getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
   }
@@ -914,58 +840,6 @@ MCSymbol *MCWinCOFFStreamer::checkFused(const MCInst &Inst,
   }
   if (IsRead)
     getWriter().LinkRecordsFlags |= COFF::LinkRecordsFusedChecked;
-  // Every reader of a value a record chain derived says so: one marker for
-  // each value, but the base that an index of an offset reads. A write of a
-  // register's low half writes all of it.
-  for (MCRegister Reg : Reads) {
-    if (is_contained(Marked, Reg))
-      continue;
-    for (MCRegUnit Unit : MRI.regunits(Reg)) {
-      auto Write = RunWrites.find(static_cast<unsigned>(Unit));
-      if (Write == RunWrites.end() || MRI.isArtificialRegUnit(Unit) ||
-          Write->second.getInt() != Derived ||
-          Write->second.getPointer() == OffsetOf)
-        continue;
-      getContext().reportError(Inst.getLoc(),
-                               Twine("instruction reads ") + MRI.getName(Reg) +
-                                   ", which a record chain of '" +
-                                   Write->second.getPointer()->getName() +
-                                   "' derived, with no fused index of it");
-      break;
-    }
-  }
-  // A copy holds what every unit of its source does, and a marked access
-  // writes a word of what its pointer names.
-  Held Holds(Load, Loaded);
-  if (WordOf)
-    Holds = {WordOf, Word};
-  if (DerivedFrom)
-    Holds = {DerivedFrom, Derived};
-  if (Use == COFF::FusedUse::Copy && !DerivedFrom) {
-    bool First = true;
-    for (MCRegUnit Unit : MRI.regunits(Inst.getOperand(RegOp).getReg())) {
-      if (MRI.isArtificialRegUnit(Unit))
-        continue;
-      auto Write = RunWrites.find(static_cast<unsigned>(Unit));
-      Held From = Write == RunWrites.end()      ? Held(nullptr, Copied)
-                  : !Write->second.getPointer() ? Held(nullptr, Loaded)
-                  : Write->second.getInt() == Word
-                      ? Write->second
-                      : Held(Write->second.getPointer(), Copied);
-      Holds = First || From == Holds ? From : Held(nullptr, Loaded);
-      First = false;
-    }
-  }
-  // A write of a constant register, a compare's on ARM64, holds nothing, nor
-  // does an implicit one.
-  if (Desc.isCall() || Desc.isBarrier() || Desc.isTrap())
-    RunWrites.clear();
-  else
-    for (MCRegister Reg : Writes)
-      if (!MRI.isConstant(Reg))
-        for (MCRegUnit Unit : MRI.regunits(Reg))
-          RunWrites[static_cast<unsigned>(Unit)] =
-              Desc.hasImplicitDefOfPhysReg(Reg) ? Held() : Holds;
   return Marker;
 }
 

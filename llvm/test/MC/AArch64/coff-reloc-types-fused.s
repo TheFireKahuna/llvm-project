@@ -59,7 +59,7 @@
 
 .ifdef ERR
 // A fused read is a 64-bit load of the pointer itself, a fused call a blr and
-// a fused jump a br, and a write of the register's lower half ends the read.
+// a fused jump a br.
 // ERR-COUNT-3: error: fused read is not a 64-bit ldr of a pointer
   ldr w8, [x8, :fused_lo12:__imp_f]
   str x8, [x9, :fused_lo12:__imp_f]
@@ -69,14 +69,5 @@
   br x8
 // ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused jump does not name a pointer at a br
   .reloc ., IMAGE_REL_LLVM_FUSED_JUMP, __imp_f
-  blr x8
-  ldr x8, [x8, :fused_lo12:__imp_f]
-  mov w8, w9
-// ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused call reads X8, which no load of '__imp_f' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_CALL, __imp_f
-  blr x8
-  ldr x8, [x8, :lo12:__imp_g]
-// ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused call reads X8, which no load of '__imp_f' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_CALL, __imp_f
   blr x8
 .endif

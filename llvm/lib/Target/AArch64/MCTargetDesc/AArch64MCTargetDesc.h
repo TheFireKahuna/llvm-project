@@ -81,8 +81,9 @@ enum OperandType {
   OPERAND_IMM_UINT8,
 };
 
-// MCInst flag: a b that no Windows unwind frame covers.
-enum : unsigned { TailBranchFlag = 1 };
+// MCInst flags: a b that no Windows unwind frame covers, and an instruction
+// of a site whose own relocation states it whole.
+enum : unsigned { TailBranchFlag = 1, InSiteFlag = 2 };
 } // namespace AArch64
 
 } // namespace llvm

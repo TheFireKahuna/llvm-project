@@ -52,9 +52,8 @@
 // The field of a fused read holds twice the length of the instruction after
 // it, with its prefixes, plus one where that transfers control or may fuse
 // with a branch that does, or zero where no instruction is seen to follow,
-// under the bit that says the flags are dead at the read: a xor writes them
-// all, a return written by hand proves nothing, and nor does a fused test,
-// which the linker may delete.
+// under the bit that says the flags are dead at the read, as assembly states
+// them with .site_fact 17.
 // DIS:      48 8b 35 24 00 00 00   movq
 // DIS-NEXT: 31 c0                  xorl %eax, %eax
 // DIS-NEXT: d5 48 8b 05 03 00 00 00 movq
@@ -75,6 +74,7 @@
   .text
 called:
 // The instruction after a read writes another register.
+  .site_fact 17, 0x10000
   movq __imp_f@FUSED(%rip), %rsi
   xorl %eax, %eax
 
@@ -82,6 +82,7 @@ called:
   movq __imp_f@FUSED(%rip), %r16
   retq
 
+  .site_fact 17, 0x10000
   movq __imp_f@FUSED(%rip), %rax
   testq %rax, %rax
   retq

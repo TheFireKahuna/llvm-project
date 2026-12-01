@@ -15,6 +15,7 @@
 #include "MCTargetDesc/AArch64MCAsmInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
@@ -23,6 +24,7 @@
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/EndianStream.h"
 #include <cassert>
@@ -38,10 +40,12 @@ STATISTIC(MCNumFixups, "Number of MC fixups created.");
 namespace {
 
 class AArch64MCCodeEmitter : public MCCodeEmitter {
+  const MCInstrInfo &MCII;
   MCContext &Ctx;
 
 public:
-  AArch64MCCodeEmitter(const MCInstrInfo &, MCContext &ctx) : Ctx(ctx) {}
+  AArch64MCCodeEmitter(const MCInstrInfo &MCII, MCContext &ctx)
+      : MCII(MCII), Ctx(ctx) {}
   AArch64MCCodeEmitter(const AArch64MCCodeEmitter &) = delete;
   void operator=(const AArch64MCCodeEmitter &) = delete;
   ~AArch64MCCodeEmitter() override = default;
@@ -788,20 +792,44 @@ void AArch64MCCodeEmitter::encodeInstruction(const MCInst &MI,
   support::endian::write<uint32_t>(CB, Binary, llvm::endianness::little);
   ++MCNumEmitted; // Keep track of the # of mi's emitted.
 
-  // On Windows Itanium and NT-POSIX the linker may delete a fused read, where
-  // it binds it with its adrp to one instruction or to none, and a b that no
-  // unwind frame covers, and may make a branch of a short reach the opposite
-  // branch over a b. Each has one fixup. The streamer states the adrp pairs
-  // that the linker may fold.
+  // On Windows Itanium and NT-POSIX the type of a page offset states the
+  // instruction it is at where a linker may change that instruction: the low
+  // half of an address or of a pointer's load, a 64-bit add or load with no
+  // addend, into the other; and where the instruction reads nothing of what
+  // it reaches. A site's own instructions are its own type's.
+  //
+  // The linker may delete a fused read, where it binds it with its adrp to
+  // one instruction or to none, and a b that no unwind frame covers, and may
+  // make a branch of a short reach the opposite branch over a b. Each has one
+  // fixup. The streamer states the adrp pairs that the linker may fold.
   if (!Fixups.empty() &&
       STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
-    auto *SE = dyn_cast<MCSpecifierExpr>(Fixups.back().getValue());
-    MCFixupKind Kind = Fixups.back().getKind();
+    MCFixup &Fixup = Fixups.back();
+    auto *SE = dyn_cast<MCSpecifierExpr>(Fixup.getValue());
+    unsigned Opc = MI.getOpcode();
+    const MCInstrDesc &Desc = MCII.get(Opc);
+    MCValue Low;
+    if (SE && SE->getSpecifier() == AArch64::S_LO12 &&
+        !(MI.getFlags() & AArch64::InSiteFlag) &&
+        SE->getSubExpr()->evaluateAsRelocatable(Low, nullptr) &&
+        Low.getAddSym() && !Low.getSubSym()) {
+      bool Plain = !Low.getConstant();
+      uint16_t Type =
+          Plain && Opc == AArch64::ADDXri && !MI.getOperand(3).getImm()
+              ? COFF::IMAGE_REL_LLVM_LEA
+          : Plain && Opc == AArch64::LDRXui ? COFF::IMAGE_REL_LLVM_MEM_LOAD
+          : Desc.mayStore() && !Desc.mayLoad()
+              ? COFF::IMAGE_REL_LLVM_PAGEOFFSET_12L_STORE
+              : 0;
+      if (Type)
+        Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(), Type);
+    }
+    MCFixupKind Kind = Fixup.getKind();
     if (Kind == AArch64::fixup_aarch64_pcrel_tail26 ||
         Kind == AArch64::fixup_aarch64_pcrel_branch19 ||
         Kind == AArch64::fixup_aarch64_pcrel_branch14 ||
         (SE && SE->getSpecifier() == AArch64::S_FUSED_LO12))
-      Fixups.back().setLinkerRelaxable();
+      Fixup.setLinkerRelaxable();
   }
 }
 

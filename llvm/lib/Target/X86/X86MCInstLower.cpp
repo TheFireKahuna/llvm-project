@@ -2921,6 +2921,8 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
       emitFusedSite(Site, Site.Use == COFF::FusedUse::Add ? nullptr : Pointer);
     }
   }
+  if (uint32_t Dead = DeadAt.lookup(MI))
+    OutStreamer->emitCOFFSiteFact(COFF::SiteFactDead, Dead);
 
   if (MI->isCall()) {
     emitCallInstruction(TmpInst);

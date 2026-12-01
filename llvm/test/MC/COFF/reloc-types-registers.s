@@ -77,10 +77,10 @@
 // CHECK:      }
 
 // The number of a lea, narrow or not, or of a load of a symbol plus an
-// offset says, with 64, that the instruction after it overwrites every flag:
-// 0x8200 + 64 + 3, 0x8380 + 64 + 6 and 0x8500 + 64 + 2, with a label between
-// the two or without. In a section the linker may resize, such an
-// instruction ends its fragment, so that the linker may put code before it.
+// offset says, with 64, that the flags are dead at it, as assembly states
+// with .site_fact 17: 0x8200 + 64 + 3, 0x8380 + 64 + 6 and 0x8500 + 64 + 2.
+// In a section the linker may resize, such an instruction ends its fragment,
+// so that the linker may put code before it.
 // CHECK:      Section ({{[0-9]+}}) .text$m {
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
 // CHECK:      Type: IMAGE_REL_LLVM_MEM_LOAD_OFF (33734)
@@ -89,12 +89,16 @@
 // CHECK:      Type: IMAGE_REL_LLVM_FUSED_READ (61696)
 // CHECK:      }
   .section .text$m,"xr"
+  .site_fact 17, 0x10000
   leaq g+16(%rip), %rbx
   testq %rax, %rax
+  .site_fact 17, 0x10000
   movq g+8(%rip), %rsi
   cmpl $1, %ecx
+  .site_fact 17, 0x10000
   leal g(%rip), %edx
   testq %rax, %rax
+  .site_fact 17, 0x10000
   leaq g+16(%rip), %rbx
 .Lbetween:
   testq %rax, %rax
@@ -102,16 +106,17 @@
   retq
 
 // In any other section the instruction keeps its size and its number says
-// the same; an instruction that leaves a flag as it was does not make them
-// dead.
+// the same; an unstated fact is no fact.
 // CHECK:      Section ({{[0-9]+}}) .text$s {
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33347)
 // CHECK:      Type: IMAGE_REL_LLVM_LEA (33283)
 // CHECK:      }
   .section .text$s,"xr"
+  .site_fact 17, 0x10000
   leaq g+16(%rip), %rbx
   testq %rax, %rax
+  .site_fact 17, 0x10000
   leaq g+16(%rip), %rbx
 .Lbetween2:
   testq %rax, %rax

@@ -77,6 +77,15 @@ public:
 
     if (Kind < FirstTargetFixupKind)
       return MCAsmBackend::getFixupKindInfo(Kind);
+    // A field whose type states its instruction is an adrp's or a page
+    // offset's.
+    if (uint16_t Type = getCOFFSiteType(Kind))
+      return COFF::getRelocFamily(Type) ==
+                     COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD
+                 ? Infos[AArch64::fixup_aarch64_pcrel_adrp_imm21 -
+                         FirstTargetFixupKind]
+                 : Infos[AArch64::fixup_aarch64_add_imm12 -
+                         FirstTargetFixupKind];
 
     assert(unsigned(Kind - FirstTargetFixupKind) <
                AArch64::NumTargetFixupKinds &&
@@ -474,8 +483,10 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                    uint64_t Value, bool IsResolved) {
   MCFixupKind Kind = Fixup.getKind();
   // On Windows Itanium and NT-POSIX a literal load states its literal, whose
-  // word the linker may not bind in code.
-  if (shouldForceRelocation(Fixup) ||
+  // word the linker may not bind in code, and a field whose type states its
+  // instruction is the linker's.
+  uint16_t Site = getCOFFSiteType(Kind);
+  if (shouldForceRelocation(Fixup) || Site ||
       (Kind == AArch64::fixup_aarch64_ldr_pcrel_imm19 &&
        TheTriple.isWindowsItaniumOrNTPOSIXEnvironment()))
     IsResolved = false;
@@ -510,7 +521,8 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   }
   // A distance in instructions: a compressed jump table's entry, or the low
   // 18 bits of an unwind record's word, which is written as assembled where
-  // the assembler folded it.
+  // the assembler folded it. It and a field whose type states its
+  // instruction are written as their rows say.
   bool IsWordSpan =
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN8_W) ||
       Kind == getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_USPAN16_W) ||
@@ -538,13 +550,14 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   } else if (!Target.isAbsolute() || !IsWordSpan) {
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   }
-  if (IsWordSpan) {
-    COFF::RelocField F = COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64,
-                                           getCOFFRelocType(Kind))
-                             ->Field;
+  if (IsWordSpan || Site) {
+    COFF::RelocField F =
+        COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64,
+                          Site ? Site : getCOFFRelocType(Kind))
+            ->Field;
     MutableArrayRef<uint8_t> Field(Data, COFF::getRelocFieldSize(F));
     bool Aligned;
-    if (Target.getAddSym() && !Target.getSubSym())
+    if (IsWordSpan && Target.getAddSym() && !Target.getSubSym())
       getContext().reportError(Fixup.getLoc(),
                                "expected relocatable expression");
     else if (!COFF::relocFieldFits(F, Value, Field, Aligned) || !Aligned)

@@ -719,7 +719,7 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 
   if (Kind < FirstTargetFixupKind)
     return MCAsmBackend::getFixupKindInfo(Kind);
-  if (X86::getSiteFamily(Kind))
+  if (getCOFFSiteType(Kind))
     return {"reloc_site", 0, uint8_t(8 * getFixupKindSize(Kind)), 0};
 
   assert(unsigned(Kind - FirstTargetFixupKind) < X86::NumTargetFixupKinds &&
@@ -730,7 +730,7 @@ MCFixupKindInfo X86AsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 
 static unsigned getFixupKindSize(unsigned Kind) {
   // 32 bits but for a 64-bit address.
-  if (uint16_t Family = X86::getSiteFamily(Kind))
+  if (uint16_t Family = COFF::getRelocFamily(getCOFFSiteType(Kind)))
     return Family == COFF::IMAGE_REL_LLVM_ADDR64_REG ||
                    Family == COFF::IMAGE_REL_LLVM_ADDR64_MOFFS
                ? 8
@@ -780,13 +780,12 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &F,
   if (Fixup.isPCRel()) {
     // A long jmp or jcc in a fragment the linker resizes is one whose width
     // it may narrow.
-    if (uint16_t Type = X86::getSiteType(Fixup.getKind());
+    if (uint16_t Type = getCOFFSiteType(Fixup.getKind());
         F.isLinkerRelaxable() && F.getKind() == MCFragment::FT_Relaxable &&
         COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_BRANCH32)
       Fixup = MCFixup::create(
           Fixup.getOffset(), Fixup.getValue(),
-          X86::getSiteFixupKind(Type - COFF::IMAGE_REL_LLVM_BRANCH32 +
-                                COFF::IMAGE_REL_LLVM_JUMP32),
+          Type - COFF::IMAGE_REL_LLVM_BRANCH32 + COFF::IMAGE_REL_LLVM_JUMP32,
           true);
     switch (Fixup.getKind()) {
     case FK_Data_1:
@@ -839,7 +838,7 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     IsResolved = false;
   // A pointer load's field holds no offset: what was added to it states the
   // load, which the linker reads only from the relocation.
-  uint16_t Family = X86::getSiteFamily(Fixup.getKind());
+  uint16_t Family = COFF::getRelocFamily(getCOFFSiteType(Fixup.getKind()));
   if (int64_t States = Target.getConstant() + 4;
       IsResolved && States &&
       (Fixup.getKind() == X86::reloc_riprel_4byte_movq_load ||
@@ -870,7 +869,7 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
           : Fixup.getKind() == X86::reloc_riprel_4byte_imm2 ? 2
           : Fixup.getKind() == X86::reloc_riprel_4byte_imm4 ? 4
           : Family == COFF::IMAGE_REL_LLVM_REL32_INSN
-              ? COFF::getSiteField(X86::getSiteType(Fixup.getKind()),
+              ? COFF::getSiteField(getCOFFSiteType(Fixup.getKind()),
                                    COFF::SiteField::After)
               : 0;
       if (Op >= 0 && Size == 1)

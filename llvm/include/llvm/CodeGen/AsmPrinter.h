@@ -985,6 +985,10 @@ public:
   /// Recursively emit Dwarf DIE tree.
   void emitDwarfDIE(const DIE &Die) const;
 
+  /// Whether the object states the current function's fused sites and the
+  /// other facts that rest on its liveness: on Windows Itanium and NT-POSIX,
+  /// in a function whose register liveness is known.
+  bool mayFuseSites() const;
   /// Whether the current function is one whose fused sites are stated and
   /// that is optimized, so that its instructions may change for them.
   bool optimizesFusedSites() const;

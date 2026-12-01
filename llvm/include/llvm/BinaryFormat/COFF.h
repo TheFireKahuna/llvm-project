@@ -795,8 +795,9 @@ unsigned getFusedIndexOperand(const InstT &I, unsigned Op) {
   return Op;
 }
 
-/// The facts the SiteFacts group states of one relocation's site. 9 and 15
-/// are spelled in assembly only, which states them in a relocation type.
+/// The facts the SiteFacts group states of one relocation's site. 9, 15 and
+/// 17 are spelled in assembly only, which states them in what it writes of
+/// the site.
 enum SiteFact : uint64_t {
   /// At the loads, adrp and fused markers of an import pointer of a constant
   /// every image defines alike: the linker may bind them to the image's own.
@@ -825,6 +826,11 @@ enum SiteFact : uint64_t {
   /// LDR_LITERAL, whose target is what its literal holds), or a fused
   /// marker's form past the number's 510th.
   SiteFactForm = 16,
+  /// Before an AMD64 instruction: what no path from it reads before writing,
+  /// the general registers of encodings 0-15 by bit and the flags by bit 16.
+  /// It states the flags dead in a site's type, a form through a free
+  /// register (SiteFactForm), and the wide form of a loop or jrcxz.
+  SiteFactDead = 17,
 };
 enum : uint64_t { SiteFactViaFirst = 16 };
 /// SiteFactIndex's word in an owned-model chain: what the chain derived.

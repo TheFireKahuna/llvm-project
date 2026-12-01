@@ -49,6 +49,9 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
     bool IsCrossSection, const MCAsmBackend &MAB) const {
   unsigned FixupKind = Fixup.getKind();
   bool PCRel = Fixup.isPCRel();
+  // A field whose type states its instruction has that type.
+  if (uint16_t Type = getCOFFSiteType(FixupKind))
+    return Type;
   if (IsCrossSection) {
     // IMAGE_REL_ARM64_REL64 does not exist. We treat FK_Data_8 as FK_PCRel_4 so
     // that .xword a-b can lower to IMAGE_REL_ARM64_REL32. This allows generic

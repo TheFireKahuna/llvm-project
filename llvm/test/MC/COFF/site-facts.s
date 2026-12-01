@@ -105,7 +105,7 @@
 
 // An index states its word, and its instruction reads that word as the fact
 // says: the address in an access, and an offset in the register that the
-// fact selects, which a marked access of the pointer last wrote.
+// fact selects.
 .ifndef A64
   movq __imp_x$tls@FUSED(%rip), %rax
   movq %gs:88, %rcx
@@ -118,10 +118,6 @@
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
   .site_fact 8, 8
   movl (%rax), %edx
-// X64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused index reads RCX, which no load of '__imp_x$tls' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-  .site_fact 8, 24
-  movl (%rcx,%rax), %edx
 // A copy of the word holds it.
   movq %rax, %rsi
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
@@ -140,10 +136,6 @@
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
   .site_fact 8, 8
   ldr w0, [x8]
-// A64-ERR: [[#@LINE+1]]:{{[0-9]+}}: error: fused index reads X9, which no load of '__imp_x$tls' last wrote
-  .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-  .site_fact 8, 24
-  ldr w0, [x9, x8]
   mov x10, x8
   .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
   .site_fact 8, 8

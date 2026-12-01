@@ -7,10 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "AArch64WinCOFFStreamer.h"
+#include "AArch64FixupKinds.h"
 #include "AArch64MCAsmInfo.h"
 #include "AArch64MCTargetDesc.h"
 #include "TargetInfo/AArch64TargetInfo.h"
-#include "llvm/ADT/SaveAndRestore.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
@@ -30,6 +30,7 @@
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/MC/MCWinCOFFStreamer.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 using namespace llvm;
 
@@ -41,15 +42,14 @@ class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
   unsigned Labels = 0;
   const MCSymbol *LastLabel = nullptr;
   // The last instruction where it is an adrp, or the add of a part of an
-  // offset, which the linker may fold with the next or delete: where its
-  // field is and where the next begins, what the add names, whether
-  // assembly states that the next alone reads what the add writes, and the
-  // labels before it.
+  // offset, which the linker may fold with the next or delete: its fixup and
+  // where the next begins, what the add names, whether assembly states that
+  // the next alone reads what the add writes, and the labels before it.
   struct {
     MCFragment *Frag = nullptr;
     uint32_t Word = 0;
     uint16_t Type = 0;
-    uint32_t Field = 0;
+    size_t Fixup = 0;
     const MCFragment *NextFrag = nullptr;
     size_t NextOffset = 0;
     const MCExpr *Part = nullptr;
@@ -264,6 +264,13 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
                            : COFF::Arm64IndexKind(
                                  unsigned(COFF::Arm64IndexKind::Mem1) +
                                  COFF::detail::getLdrScale(Word));
+    // Register 31 is zero where an instruction reads two registers and the
+    // stack pointer beside an immediate, so no constant takes the place of
+    // the other register there.
+    if (Kind <= COFF::Arm64IndexKind::Mem16 &&
+        ((Word >> 16 & 31) == 31 ||
+         (Kind == COFF::Arm64IndexKind::Add && (Word >> 5 & 31) == 31)))
+      Kind = COFF::Arm64IndexKind::Register;
     Form.Type = COFF::IMAGE_REL_LLVM_FUSED_INDEX + unsigned(Kind);
     break;
   }
@@ -349,31 +356,12 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
                       !B.getSubSym() && A.getConstant() == B.getConstant());
       Stated = COFF::getFoldType(First.Type);
     }
-    if (Fold)
-      getWriter().StatedTypes[{First.Frag, First.Field}] = Stated;
-    // The type of a page offset states the instruction it is at where a
-    // linker may change that instruction: the low half of an address or of
-    // a pointer's load, a 64-bit add or load with no addend, into the other;
-    // and where the instruction reads nothing of what it reaches.
-    MCValue Low;
-    unsigned Opc = Inst.getOpcode();
-    const MCInstrDesc &Desc = MCII->get(Opc);
-    if (!InSite && Part && Part->getSpecifier() == AArch64::S_LO12 &&
-        !F->getFixups().empty() &&
-        F->getFixups().back().getOffset() + 4 == Code.size() &&
-        Part->getSubExpr()->evaluateAsRelocatable(Low, nullptr) &&
-        Low.getAddSym() && !Low.getSubSym()) {
-      bool Plain = !Low.getConstant();
-      uint16_t At =
-          Plain && Opc == AArch64::ADDXri && !Inst.getOperand(3).getImm()
-              ? COFF::IMAGE_REL_LLVM_LEA
-          : Plain && Opc == AArch64::LDRXui ? COFF::IMAGE_REL_LLVM_MEM_LOAD
-          : Desc.mayStore() && !Desc.mayLoad()
-              ? COFF::IMAGE_REL_LLVM_PAGEOFFSET_12L_STORE
-              : 0;
-      if (At)
-        getWriter().StatedTypes[{F, F->getFixups().back().getOffset()}] = At;
+    if (Fold) {
+      MCFixup &Field = First.Frag->getFixups()[First.Fixup];
+      Field = MCFixup::create(Field.getOffset(), Field.getValue(), Stated,
+                              Field.isPCRel());
     }
+    unsigned Opc = Inst.getOpcode();
     // A b that such a branch may jump over ends its fragment, as the
     // branch did.
     finishInstruction(Tail || Fold || (OverTo && getCurrentFragment() == Was),
@@ -409,7 +397,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
       First = {F,
                Word,
                Type,
-               F->getFixups().back().getOffset(),
+               F->getFixups().size() - 1,
                getCurrentFragment(),
                getCurFragSize(),
                Part ? Part->getSubExpr() : nullptr,
@@ -493,18 +481,24 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     selectFusedIndex(Inst, Use, RegOp);
     Tail = FusedSite.Offset && FusedSite.Use == COFF::FusedUse::Jump &&
            Use == FusedSite.Use && !getCurrentWinFrameInfo();
-    checkFused(Inst, STI, Use, RegOp, Load, Read, Tail);
+    checkFused(Inst, STI, Use, RegOp, Read, Tail);
     if (Read)
       ReadOf = Load;
   }
 
   // On Windows Itanium and NT-POSIX the relocation type of a b states whether
-  // the linker may delete it, which it may where no unwind frame covers it.
-  if (Inst.getOpcode() == AArch64::B && !getCurrentWinFrameInfo() &&
-      STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
-    MCInst Tail(Inst);
-    Tail.setFlags(AArch64::TailBranchFlag);
-    return MCWinCOFFStreamer::emitInstruction(Tail, STI);
+  // the linker may delete it, which it may where no unwind frame covers it,
+  // and an instruction of a thread-local base's site is the site's.
+  unsigned Flags =
+      (Inst.getOpcode() == AArch64::B && !getCurrentWinFrameInfo() &&
+               STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()
+           ? AArch64::TailBranchFlag
+           : 0) |
+      (SiteInsts > 1 ? AArch64::InSiteFlag : 0);
+  if (Flags) {
+    MCInst Flagged(Inst);
+    Flagged.setFlags(Flags);
+    return MCWinCOFFStreamer::emitInstruction(Flagged, STI);
   }
   MCWinCOFFStreamer::emitInstruction(Inst, STI);
 }
@@ -593,7 +587,7 @@ void AArch64WinCOFFStreamer::finishImpl() {
         Last = Fixup.getKind();
         if ((SE && SE->getSpecifier() == AArch64::S_FUSED_LO12) ||
             COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_ARM64,
-                               W.StatedTypes.lookup({&F, Fixup.getOffset()}),
+                               getCOFFSiteType(Fixup.getKind()),
                                COFF::RelocFlag::Resizes) ||
             (Last == AArch64::fixup_aarch64_pcrel_tail26 &&
              !(Fixup.getValue()->evaluateAsRelocatable(To, nullptr) &&

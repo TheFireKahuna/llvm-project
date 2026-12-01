@@ -13,10 +13,10 @@
 // any form, carries a FUSED_INDEX with its code, in its first register source
 // where ViaFirst is set and in its second, or only, one otherwise, and may
 // carry another marker, before or after; each marker states its own facts.
-// The register holds what a reader of a derived value wrote, or for the place,
-// the form and the key a word that an index or an access through the marker's
-// pointer loaded; every reader of a value a reader wrote carries its marker,
-// but an index of the variable's offset or its guard's, which reads the base.
+// That the register holds what a reader of a derived value wrote, or for the
+// place, the form and the key a word that an index or an access through the
+// marker's pointer loaded, and that every reader of a value a reader wrote
+// carries its marker, is the statement of whoever writes the markers.
 // The assembler adds the step of the chain to each fact, in bits 5 and 6 of
 // its value: 1 for the second of the two steps that read one value (the wide
 // word's load and not the base's forming, the decoding and not the rotation),
@@ -53,33 +53,9 @@
 // A64-NEXT: Value: 35
 
 .ifdef ERR
-// ERR: error: fused index reads RDX, which no record chain of '__imp_v$tls' derived
-  movq $1, %rdx
-.Le0: .reloc .Le0, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
-  .site_fact 8, 1
-  leaq (%r14,%rdx), %rsi
 // ERR: error: fused index of a derived value is not at an instruction that reads it
 .Le1: .reloc .Le1, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
   .site_fact 8, 2
-  retq
-// Every reader of a derived value carries its marker, but an index of an
-// offset that reads the base.
-  movq __imp_v$tls@FUSED(%rip), %rax
-.Le2: .reloc .Le2, IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v$tls
-  movq (%rax), %rcx
-.Le3: .reloc .Le3, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
-  .site_fact 8, 0
-  movq (%rcx), %rdx
-.Le4: .reloc .Le4, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
-  .site_fact 8, 1
-  leaq (%r14,%rdx), %rsi
-// ERR: error: instruction reads RSI, which a record chain of '__imp_v$tls' derived, with no fused index of it
-  movq %rsi, %rbx
-.Le5: .reloc .Le5, IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v$tls
-  movl 8(%rax), %eax
-.Le6: .reloc .Le6, IMAGE_REL_LLVM_FUSED_INDEX, __imp_v$tls
-  .site_fact 8, 8
-  movl (%rsi,%rax), %eax
   retq
 .else
 .ifdef A64
