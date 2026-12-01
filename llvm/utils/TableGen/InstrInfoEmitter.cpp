@@ -482,8 +482,6 @@ void InstrInfoEmitter::emitOperandTypeMappings(
   {
     IfDefEmitter IfDef(OS, "GET_INSTRINFO_OPERAND_TYPE");
     NamespaceEmitter NS(OS, ("llvm::" + Namespace).str());
-    OS << "LLVM_READONLY\n";
-    OS << "static int getOperandType(uint32_t Opcode, uint16_t OpIdx) {\n";
     auto getInstrName = [&](int I) -> StringRef {
       return NumberedInstructions[I]->getName();
     };
@@ -508,26 +506,17 @@ void InstrInfoEmitter::emitOperandTypeMappings(
       }
     }
 
-    // Emit the table of offsets (indexes) into the operand type table.
-    // Size the unsigned integer offset to save space.
-    assert(OperandRecords.size() <= UINT32_MAX &&
-           "Too many operands for offset table");
-    OS << "  static constexpr "
-       << getMinimalTypeForRange(OperandRecords.size());
-    OS << " Offsets[] = {\n";
-    for (const auto &[Idx, Offset] : enumerate(OperandOffsets))
-      OS << "    " << Offset << ", // " << getInstrName(Idx) << '\n';
-    OS << "  };\n";
-
     // Add an entry for the end so that we don't need to special case it below.
     OperandOffsets.push_back(OperandRecords.size());
 
-    // Emit the actual operand types in a flat table.
+    // Emit the actual operand types in a flat table, in the namespace of
+    // their enum: in the target's namespace a name may also be that of a
+    // register pressure set, which is named after a register class.
     // Size the signed integer operand type to save space.
     assert(EnumVal <= INT16_MAX &&
            "Too many operand types for operand types table");
-    OS << "\n  using namespace OpTypes;\n";
-    OS << "  static";
+    OS << "namespace OpTypes {\n";
+    OS << "static";
     OS << (EnumVal <= INT8_MAX ? " constexpr int8_t" : " constexpr int16_t");
     OS << " OpcodeOperandTypes[] = {";
     size_t CurOffset = 0;
@@ -547,9 +536,22 @@ void InstrInfoEmitter::emitOperandTypeMappings(
         OS << -1;
       OS << ", ";
     }
-    OS << "\n  };\n";
+    OS << "\n};\n";
+    OS << "} // namespace OpTypes\n\n";
 
-    OS << "  return OpcodeOperandTypes[Offsets[Opcode] + OpIdx];\n";
+    // Emit the table of offsets (indexes) into the operand type table.
+    // Size the unsigned integer offset to save space.
+    assert(OperandRecords.size() <= UINT32_MAX &&
+           "Too many operands for offset table");
+    OS << "LLVM_READONLY\n";
+    OS << "static int getOperandType(uint32_t Opcode, uint16_t OpIdx) {\n";
+    OS << "  static constexpr "
+       << getMinimalTypeForRange(OperandRecords.size());
+    OS << " Offsets[] = {\n";
+    for (const auto &[Idx, Offset] : enumerate(drop_end(OperandOffsets)))
+      OS << "    " << Offset << ", // " << getInstrName(Idx) << '\n';
+    OS << "  };\n";
+    OS << "  return OpTypes::OpcodeOperandTypes[Offsets[Opcode] + OpIdx];\n";
     OS << "}\n";
   }
 
