@@ -137,7 +137,6 @@ MACHINE_FUNCTION_PASS("print<machine-regions>",
                       MachineRegionInfoPrinterPass(errs()))
 MACHINE_FUNCTION_PASS("print<machine-uniformity>",
                       MachineUniformityPrinterPass(errs()))
-MACHINE_FUNCTION_PASS("print<reaching-def>", ReachingDefPrinterPass(errs()))
 MACHINE_FUNCTION_PASS("print<slot-indexes>", SlotIndexesPrinterPass(errs()))
 MACHINE_FUNCTION_PASS("print<virtregmap>", VirtRegMapPrinterPass(errs()))
 MACHINE_FUNCTION_PASS("process-implicit-defs", ProcessImplicitDefsPass())
@@ -211,6 +210,17 @@ MACHINE_FUNCTION_PASS_WITH_PARAMS(
       return MachineSinkingPass(EnableSinkAndFold);
     },
     parseMachineSinkingPassOptions, "enable-sink-fold")
+
+MACHINE_FUNCTION_PASS_WITH_PARAMS(
+    "print<reaching-def>", "ReachingDefPrinterPass",
+    [](bool CallsDefine) {
+      return ReachingDefPrinterPass(errs(), CallsDefine);
+    },
+    [](StringRef Params) {
+      return parseSinglePassOption(Params, "calls-define",
+                                   "ReachingDefPrinterPass");
+    },
+    "calls-define")
 
 MACHINE_FUNCTION_PASS_WITH_PARAMS(
     "regallocfast", "RegAllocFastPass",

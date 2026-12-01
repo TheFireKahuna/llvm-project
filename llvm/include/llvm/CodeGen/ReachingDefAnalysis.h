@@ -155,11 +155,17 @@ private:
   /// Special values for function live-ins.
   static constexpr int FunctionLiveInMarker = -1;
 
+  /// Whether calls are definitions: a call defines each register its mask
+  /// clobbers, and an exception enters a landing pad with what reaches the
+  /// call or inline assembly in its predecessor that it leaves from.
+  bool CallsDefine = false;
+
   using InstSet = SmallPtrSetImpl<MachineInstr*>;
   using BlockSet = SmallPtrSetImpl<MachineBasicBlock*>;
 
 public:
   LLVM_ABI ReachingDefInfo();
+  LLVM_ABI explicit ReachingDefInfo(bool CallsDefine);
   LLVM_ABI ReachingDefInfo(ReachingDefInfo &&);
   LLVM_ABI ~ReachingDefInfo();
   /// Handle invalidation explicitly.
@@ -250,9 +256,11 @@ public:
                               InstSet &Uses) const;
 
   /// Collect all possible definitions of the value stored in Reg, which is
-  /// used by MI.
+  /// used by MI. With \p FromEntry, also set it where the value Reg holds on
+  /// entry to the function reaches MI on some path.
   LLVM_ABI void getGlobalReachingDefs(MachineInstr *MI, Register Reg,
-                                      InstSet &Defs) const;
+                                      InstSet &Defs,
+                                      bool *FromEntry = nullptr) const;
 
   /// Return whether From can be moved forwards to just before To.
   LLVM_ABI bool isSafeToMoveForwards(MachineInstr *From,
@@ -321,6 +329,21 @@ private:
   /// Reg that reaches MI, relative to the begining of MI's basic block.
   /// Note that Reg may represent a stack slot.
   MachineInstr *getReachingLocalMIDef(MachineInstr *MI, Register Reg) const;
+
+  /// Search the predecessors of MBB for the definitions of Reg that reach
+  /// its entry, setting FromEntry, where given, if the function's own value
+  /// reaches it.
+  void getIncoming(MachineBasicBlock *MBB, Register Reg, InstSet &Defs,
+                   BlockSet &VisitedBBs, bool *FromEntry) const;
+  void getLiveOuts(MachineBasicBlock *MBB, Register Reg, InstSet &Defs,
+                   BlockSet &VisitedBBs, bool *FromEntry) const;
+
+  /// Add to ToVisit the successors of MBB that the value of Reg reaches: the
+  /// value Def gave it, or with no Def the value it holds on entry to MBB,
+  /// LiveOut saying whether that value is live out of MBB.
+  void addSuccessors(MachineBasicBlock *MBB, MachineInstr *Def, Register Reg,
+                     bool LiveOut,
+                     SmallVectorImpl<MachineBasicBlock *> &ToVisit) const;
 };
 
 class ReachingDefAnalysis : public AnalysisInfoMixin<ReachingDefAnalysis> {
@@ -338,9 +361,11 @@ public:
 class ReachingDefPrinterPass
     : public RequiredPassInfoMixin<ReachingDefPrinterPass> {
   raw_ostream &OS;
+  bool CallsDefine;
 
 public:
-  explicit ReachingDefPrinterPass(raw_ostream &OS) : OS(OS) {}
+  explicit ReachingDefPrinterPass(raw_ostream &OS, bool CallsDefine = false)
+      : OS(OS), CallsDefine(CallsDefine) {}
 
   LLVM_ABI PreservedAnalyses run(MachineFunction &MF,
                                  MachineFunctionAnalysisManager &MFAM);

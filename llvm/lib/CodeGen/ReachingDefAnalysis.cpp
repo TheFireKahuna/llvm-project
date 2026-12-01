@@ -35,10 +35,15 @@ ReachingDefPrinterPass::run(MachineFunction &MF,
                             MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
 
-  auto &RDI = MFAM.getResult<ReachingDefAnalysis>(MF);
   OS << "Reaching definitions for for machine function: " << MF.getName()
      << '\n';
-  RDI.print(OS);
+  if (CallsDefine) {
+    ReachingDefInfo RDI(/*CallsDefine=*/true);
+    RDI.run(MF);
+    RDI.print(OS);
+  } else {
+    MFAM.getResult<ReachingDefAnalysis>(MF).print(OS);
+  }
   return PreservedAnalyses::all();
 }
 
@@ -51,6 +56,7 @@ ReachingDefInfoWrapperPass::ReachingDefInfoWrapperPass()
     : MachineFunctionPass(ID) {}
 
 ReachingDefInfo::ReachingDefInfo() = default;
+ReachingDefInfo::ReachingDefInfo(bool CallsDefine) : CallsDefine(CallsDefine) {}
 ReachingDefInfo::ReachingDefInfo(ReachingDefInfo &&) = default;
 ReachingDefInfo::~ReachingDefInfo() = default;
 
@@ -204,6 +210,19 @@ void ReachingDefInfo::processDefs(MachineInstr *MI) {
         continue;
       MBBFrameObjsReachingDefs[{MBBNumber, FrameIndex}].push_back(CurInstr);
     }
+    // A call defines each reg unit its mask clobbers.
+    if (CallsDefine && MO.isRegMask()) {
+      for (MCRegUnit Unit : TRI->regunits())
+        for (MCRegUnitRootIterator Root(Unit, TRI); Root.isValid(); ++Root)
+          if (MO.clobbersPhysReg(*Root)) {
+            if (LiveRegs[static_cast<unsigned>(Unit)] != CurInstr) {
+              LiveRegs[static_cast<unsigned>(Unit)] = CurInstr;
+              MBBReachingDefs.append(MBBNumber, Unit, CurInstr);
+            }
+            break;
+          }
+      continue;
+    }
     if (!isValidRegDef(MO))
       continue;
     for (MCRegUnit Unit : TRI->regunits(MO.getReg().asMCReg())) {
@@ -321,7 +340,10 @@ void ReachingDefInfo::print(raw_ostream &OS) {
           int FrameIndex = MO.getIndex();
           Reg = Register::index2StackSlot(FrameIndex);
         } else if (MO.isReg()) {
-          if (MO.isDef())
+          // Where calls are definitions, the uses of each definition are
+          // named too, and the function's entry where its value reaches a
+          // use.
+          if (MO.isDef() && !CallsDefine)
             continue;
           Reg = MO.getReg();
           if (!Reg.isValid())
@@ -329,7 +351,14 @@ void ReachingDefInfo::print(raw_ostream &OS) {
         } else
           continue;
         Defs.clear();
-        getGlobalReachingDefs(&MI, Reg, Defs);
+        bool FromEntry = false;
+        if (MO.isReg() && MO.isDef()) {
+          OS << "uses of ";
+          getGlobalUses(&MI, Reg, Defs);
+        } else {
+          getGlobalReachingDefs(&MI, Reg, Defs,
+                                CallsDefine ? &FromEntry : nullptr);
+        }
         MO.print(OS, TRI);
         SmallVector<int, 0> Nums;
         for (MachineInstr *Def : Defs)
@@ -338,6 +367,8 @@ void ReachingDefInfo::print(raw_ostream &OS) {
         OS << ":{ ";
         for (int Num : Nums)
           OS << Num << " ";
+        if (FromEntry)
+          OS << "entry ";
         OS << "}\n";
       }
       OS << InstToNumMap[&MI] << ": " << MI << "\n";
@@ -528,32 +559,84 @@ void ReachingDefInfo::getGlobalUses(MachineInstr *MI, Register Reg,
   getReachingLocalUses(MI, Reg, Uses);
 
   // Handle live-out values.
-  if (auto *LiveOut = getLocalLiveOutMIDef(MI->getParent(), Reg)) {
-    if (LiveOut != MI)
-      return;
+  SmallVector<MachineBasicBlock *, 4> ToVisit;
+  addSuccessors(MBB, MI, Reg, getLocalLiveOutMIDef(MBB, Reg) == MI, ToVisit);
+  SmallPtrSet<MachineBasicBlock*, 4>Visited;
+  while (!ToVisit.empty()) {
+    MachineBasicBlock *MBB = ToVisit.pop_back_val();
+    if (Visited.count(MBB) || !MBB->isLiveIn(Reg))
+      continue;
+    addSuccessors(MBB, nullptr, Reg, getLiveInUses(MBB, Reg, Uses), ToVisit);
+    Visited.insert(MBB);
+  }
+}
 
-    SmallVector<MachineBasicBlock *, 4> ToVisit(MBB->successors());
-    SmallPtrSet<MachineBasicBlock*, 4>Visited;
-    while (!ToVisit.empty()) {
-      MachineBasicBlock *MBB = ToVisit.pop_back_val();
-      if (Visited.count(MBB) || !MBB->isLiveIn(Reg))
-        continue;
-      if (getLiveInUses(MBB, Reg, Uses))
-        llvm::append_range(ToVisit, MBB->successors());
-      Visited.insert(MBB);
+void ReachingDefInfo::addSuccessors(
+    MachineBasicBlock *MBB, MachineInstr *Def, Register Reg, bool LiveOut,
+    SmallVectorImpl<MachineBasicBlock *> &ToVisit) const {
+  std::optional<bool> AtCall;
+  for (MachineBasicBlock *Succ : MBB->successors()) {
+    if (!CallsDefine || !Succ->isEHPad()) {
+      if (LiveOut)
+        ToVisit.push_back(Succ);
+      continue;
     }
+    // An exception takes the value to a landing pad where it reaches a call
+    // or inline assembly that does not itself define the register.
+    if (!AtCall)
+      AtCall = any_of(
+          instructionsWithoutDebug(MBB->instr_begin(), MBB->instr_end()),
+          [&](MachineInstr &MI) {
+            return (MI.isCall() || MI.isInlineAsm()) &&
+                   !MI.modifiesRegister(Reg, TRI) &&
+                   (Def ? getReachingLocalMIDef(&MI, Reg) == Def
+                        : getReachingDef(&MI, Reg) < 0);
+          });
+    if (*AtCall)
+      ToVisit.push_back(Succ);
   }
 }
 
 void ReachingDefInfo::getGlobalReachingDefs(MachineInstr *MI, Register Reg,
-                                            InstSet &Defs) const {
-  if (auto *Def = getUniqueReachingMIDef(MI, Reg)) {
-    Defs.insert(Def);
+                                            InstSet &Defs,
+                                            bool *FromEntry) const {
+  MachineInstr *LocalDef = getReachingLocalMIDef(MI, Reg);
+  if (LocalDef && InstIds.lookup(LocalDef) < InstIds.lookup(MI)) {
+    Defs.insert(LocalDef);
     return;
   }
 
-  for (auto *MBB : MI->getParent()->predecessors())
-    getLiveOuts(MBB, Reg, Defs);
+  SmallPtrSet<MachineBasicBlock *, 2> VisitedBBs;
+  getIncoming(MI->getParent(), Reg, Defs, VisitedBBs, FromEntry);
+}
+
+void ReachingDefInfo::getIncoming(MachineBasicBlock *MBB, Register Reg,
+                                  InstSet &Defs, BlockSet &VisitedBBs,
+                                  bool *FromEntry) const {
+  if (FromEntry && MBB->pred_empty())
+    *FromEntry = true;
+  for (MachineBasicBlock *Pred : MBB->predecessors()) {
+    if (!CallsDefine || !MBB->isEHPad()) {
+      getLiveOuts(Pred, Reg, Defs, VisitedBBs, FromEntry);
+      continue;
+    }
+    // An exception leaves Pred at any of its calls and inline assembly, with
+    // what reaches it there, the call's own clobbers included.
+    bool Through = false;
+    for (MachineInstr &MI :
+         instructionsWithoutDebug(Pred->instr_begin(), Pred->instr_end())) {
+      if (!MI.isCall() && !MI.isInlineAsm())
+        continue;
+      if (MI.modifiesRegister(Reg, TRI))
+        Defs.insert(&MI);
+      else if (MachineInstr *Def = getReachingLocalMIDef(&MI, Reg))
+        Defs.insert(Def);
+      else
+        Through = true;
+    }
+    if (Through)
+      getIncoming(Pred, Reg, Defs, VisitedBBs, FromEntry);
+  }
 }
 
 void ReachingDefInfo::getLiveOuts(MachineBasicBlock *MBB, Register Reg,
@@ -564,6 +647,12 @@ void ReachingDefInfo::getLiveOuts(MachineBasicBlock *MBB, Register Reg,
 
 void ReachingDefInfo::getLiveOuts(MachineBasicBlock *MBB, Register Reg,
                                   InstSet &Defs, BlockSet &VisitedBBs) const {
+  getLiveOuts(MBB, Reg, Defs, VisitedBBs, nullptr);
+}
+
+void ReachingDefInfo::getLiveOuts(MachineBasicBlock *MBB, Register Reg,
+                                  InstSet &Defs, BlockSet &VisitedBBs,
+                                  bool *FromEntry) const {
   if (VisitedBBs.count(MBB))
     return;
 
@@ -576,8 +665,7 @@ void ReachingDefInfo::getLiveOuts(MachineBasicBlock *MBB, Register Reg,
   if (auto *Def = getLocalLiveOutMIDef(MBB, Reg))
     Defs.insert(Def);
   else
-    for (auto *Pred : MBB->predecessors())
-      getLiveOuts(Pred, Reg, Defs, VisitedBBs);
+    getIncoming(MBB, Reg, Defs, VisitedBBs, FromEntry);
 }
 
 MachineInstr *ReachingDefInfo::getUniqueReachingMIDef(MachineInstr *MI,
@@ -588,9 +676,9 @@ MachineInstr *ReachingDefInfo::getUniqueReachingMIDef(MachineInstr *MI,
     return LocalDef;
 
   SmallPtrSet<MachineInstr*, 2> Incoming;
+  SmallPtrSet<MachineBasicBlock *, 2> VisitedBBs;
   MachineBasicBlock *Parent = MI->getParent();
-  for (auto *Pred : Parent->predecessors())
-    getLiveOuts(Pred, Reg, Incoming);
+  getIncoming(Parent, Reg, Incoming, VisitedBBs, nullptr);
 
   // Check that we have a single incoming value and that it does not
   // come from the same block as MI - since it would mean that the def
