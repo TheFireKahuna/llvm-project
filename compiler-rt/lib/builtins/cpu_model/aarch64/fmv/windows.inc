@@ -1,9 +1,6 @@
-#ifndef __NTPOSIX__
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <processthreadsapi.h>
-#endif
-#include <stddef.h>
 #include <stdint.h>
 
 #ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
@@ -71,11 +68,7 @@
 #endif
 
 void __init_cpu_features_resolver(unsigned long hwcap,
-                                  const __ifunc_arg_t *arg) {
-  // A resolver can run before the constructor below, from a constructor of a
-  // lower priority or a TLS callback, so it fills the features itself.
-  __init_cpu_features();
-}
+                                  const __ifunc_arg_t *arg) {}
 
 void CONSTRUCTOR_ATTRIBUTE __init_cpu_features(void) {
   if (__atomic_load_n(&__aarch64_cpu_features.features, __ATOMIC_RELAXED))
@@ -142,6 +135,5 @@ void CONSTRUCTOR_ATTRIBUTE __init_cpu_features(void) {
   if (features & (1ULL << FEAT_SVE_SM4))
     setCPUFeature(FEAT_SM4);
 
-  __atomic_store_n(&__aarch64_cpu_features.features, features,
-                   __ATOMIC_RELAXED);
+  __atomic_store(&__aarch64_cpu_features.features, &features, __ATOMIC_RELAXED);
 }

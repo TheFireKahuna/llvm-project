@@ -822,6 +822,9 @@ set(aarch64_SOURCES
   cpu_model/aarch64.c
   aarch64/fp_mode.c
 )
+if(WINDOWS_FILL)
+  list(APPEND aarch64_SOURCES cpu_model/aarch64/hwcap_windows.c)
+endif()
 
 # Append sources specific to AArch64 targets that aren't supported by cl.exe
 if(CLANG_CL OR NOT MSVC)

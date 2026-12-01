@@ -195,16 +195,15 @@ LLVM_ABI void resolveThreadLocalGuards(Module &M);
 
 /// Whether Windows can select the body of the multiversioned function \p GI,
 /// and if so its versions in \p FO: those its resolver returns, ranked as
-/// GlobalOpt ranks them. Otherwise writes the reason to \p Why if given.
-/// \p GetCapabilities adds the numbers that test a version's features beyond
-/// those every processor the target supports has, and returns a feature that
-/// has none, or an empty string.
+/// GlobalOpt ranks them. \p GetCapabilities adds the numbers that test a
+/// version's features beyond those every processor the target supports has,
+/// and says whether every one has a number.
 LLVM_ABI bool collectFunctionOverride(
     const GlobalIFunc &GI,
     function_ref<TargetTransformInfo &(Function &)> GetTTI,
-    function_ref<StringRef(const Function &, SmallVectorImpl<uint32_t> &)>
+    function_ref<bool(const Function &, SmallVectorImpl<uint32_t> &)>
         GetCapabilities,
-    FunctionOverride &FO, raw_ostream *Why = nullptr);
+    FunctionOverride &FO);
 
 /// Whether \p CB's callee reads the thread pointer, so that a caller holding
 /// it saves a derivation by passing it: a definition not inferred

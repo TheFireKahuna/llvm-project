@@ -42,6 +42,13 @@
 
 extern char __ImageBase[];
 
+#if defined(__aarch64__)
+// An AArch64 resolver is called with the processor's features as glibc calls
+// one, in the words of ELF's auxiliary vector.
+#include "cpu_model/aarch64/hwcap.inc"
+uint64_t __llvm_getauxval(uint64_t Type);
+#endif
+
 // Exported by ntdll; no SDK header declares it.
 __declspec(dllimport) void *NTAPI LdrResolveDelayLoadedAPI(
     void *ParentModuleBase, const void *DelayloadDescriptor,
@@ -162,17 +169,31 @@ struct FillList {
 // high half, or for the name word of a type_info object that the image keeps,
 // the RVA of the name that it holds; or for a thread-local variable's offset
 // from the thread pointer, the place that the record that the entry points at
-// names, plus the record's word at Addend.
+// names, plus the record's word at Addend; or what the resolver that the
+// entry holds returns, called as ELF calls one, on AArch64 with the
+// processor's features, which may be zero, with Addend set where it may read
+// another word of the list; or another image's cell, through the entry of
+// its import by name.
 struct FillWord {
   uint32_t Word, Source;
   int64_t Addend;
 };
-enum { WordAddress, WordValue, WordInit, WordImport, WordCell, WordTlsOffset };
+enum {
+  WordAddress,
+  WordValue,
+  WordInit,
+  WordImport,
+  WordCell,
+  WordTlsOffset,
+  WordResolver,
+  WordCopy
+};
 // Where the table names a cell's slot, a call cell takes what a call of the
 // default reaches, an address cell the default's address in every image, and
 // a default's check cell what its check transfers to.
 enum { CellCall, CellAddress, CellCheck };
-// An offer table's entry for a function, one that names a word holding the
+// An offer table's entry for a function, an executable's that replaces a
+// default by name, one that names a word holding the
 // instance's address, and one of an instance that its DLL added since a
 // release that an older image may have been linked against; the bits of the
 // word at 16 of an entry that two copies of one entity agree on: the size,
@@ -180,6 +201,7 @@ enum { CellCall, CellAddress, CellCheck };
 // alignment; and the table's flag that it has an entry of a type_info object.
 enum {
   OfferFunction = 0x40,
+  OfferOverride = 0x100,
   OfferIndirect = 0x400,
   OfferAddition = 0x1000,
   OfferTableDescriptors = 1
@@ -198,7 +220,8 @@ enum { PageReadOnly = 2, PageReadWrite = 4, MaxChanges = 256 };
 // values yet, as many as Rva and Value have room for; the checking one
 // computes every word again and fails where a read-only word differs. Inits
 // says that a walk calls the functions that words are computed with, which
-// the first round leaves to the next. Loaded says whether a DLL searches, and
+// the first round leaves to the next, but for the resolvers that read no
+// other word. Loaded says whether a DLL searches, and
 // is negative until a walk needs to know; the search's images, at Scope, are
 // found once, Count of them and from MaxScope up to Tail the others that an
 // entity's search reads, each of which is negative until then. Collided says
@@ -691,13 +714,16 @@ static __attribute__((noinline)) void grant(struct Pass *P, const char *Base,
     P->Status = STATUS_INVALID_IMAGE_HASH;
 }
 
-// Whether the initialization of the module at Base has begun, which the
-// loader's entry for it says as markedImage reads it.
-static __attribute__((noinline)) int begun(const char *Base) {
+// Whether the initialization of the module that Address lies in has begun,
+// which the loader's entry for it says as markedImage reads it. The loader
+// begins it just before it calls the module's entry, whose first act is the
+// fill, and calls one entry at a time.
+static __attribute__((noinline)) int begun(const char *Address) {
   const char *Head = *(const char *const *)(peb() + 0x18) + 0x10;
   for (const char *M = *(const char *const *)Head; M != Head;
        M = *(const char *const *)M)
-    if (*(const char *const *)(M + 0x30) == Base)
+    if ((uintptr_t)Address - *(const uintptr_t *)(M + 0x30) <
+        *(const uint32_t *)(M + 0x40))
       return *(const uintptr_t *)(M + 0x20) > 1;
   return 0;
 }
@@ -889,6 +915,14 @@ static __attribute__((noinline)) int32_t readTable(struct Table *T, int Check) {
       *(const uint64_t *)Anchor != *(const uint64_t *)Header ||
       *(const uint32_t *)(Anchor + 12) != *(const uint32_t *)(Base + 0x38))
     return STATUS_INVALID_IMAGE_HASH;
+  // The anchor counts the entries of the offer table that replace a default
+  // by name, so that a table which lost or gained one is no table.
+  uint32_t ByName = 0;
+  for (uint32_t I = 0; I != T->Offers.Count; ++I)
+    ByName += !!(*(const uint16_t *)(T->Offers.Entries + 24 * I + 20) &
+                 OfferOverride);
+  if (ByName != *(const uint32_t *)(Anchor + 16))
+    return STATUS_INVALID_IMAGE_HASH;
   uint32_t Replaced = *(const uint32_t *)(Anchor + 8);
   uint32_t Offers = *(const uint32_t *)(Anchor + 20), Tagged = 0;
   for (uint32_t K = 0; K != Count; ++K) {
@@ -1045,19 +1079,39 @@ static inline __attribute__((always_inline)) void walkWords(struct Pass *P,
       case WordValue:
         Value = *(const uint64_t *)Value;
         break;
+      case WordCopy:
+        // Another image's cell, where it has one and its fill has run; this
+        // word holds a way to the cell until then.
+        if (!Value || !begun((const char *)Value) ||
+            !*(const Unaligned *)Value)
+          continue;
+        Value = *(const Unaligned *)Value;
+        break;
       case WordInit:
+      case WordResolver:
         // A function runs once every other word holds its value: the first
-        // round leaves it to the next.
-        if (!P->Inits) {
+        // round leaves it to the next. A resolver that reads none of them
+        // runs in the first, so that its word commits with theirs.
+        if (!P->Inits && ((W[I].Source & 7) == WordInit || W[I].Addend)) {
           P->Full = 1;
           continue;
         }
-        Value = ((uint64_t (*)(void *))Value)(__ImageBase);
-        if (!Value) {
+#if defined(__aarch64__)
+        if ((W[I].Source & 7) == WordResolver) {
+          uint64_t Arg[3] = {sizeof(Arg), __llvm_getauxval(AT_HWCAP),
+                             __llvm_getauxval(AT_HWCAP2)};
+          Value = ((uint64_t (*)(uint64_t, const uint64_t *))Value)(
+              Arg[1] | _IFUNC_ARG_HWCAP, Arg);
+        } else
+#endif
+          Value = ((uint64_t (*)(void *))Value)(
+              (W[I].Source & 7) == WordInit ? __ImageBase : 0);
+        if (!Value && (W[I].Source & 7) == WordInit) {
           P->Status = STATUS_DLL_INIT_FAILED;
           return;
         }
-        break;
+        put(P, W[I].Word, Value);
+        continue;
       case WordTlsOffset: {
         // The record's image's place, which this pass may have computed where
         // the image is this one, plus the record's word at Addend. An image

@@ -537,8 +537,7 @@ def TargetELFOrMachO : TargetSpec {
   let ObjectFormats = ["ELF", "MachO"];
 }
 def TargetIFuncSupport : TargetSpec {
-  let CustomCode = [{ Target.supportsIFunc() &&
-                      !Target.getTriple().isWindowsItaniumOrNTPOSIXEnvironment() }];
+  let CustomCode = [{ Target.supportsIFunc() }];
 }
 def TargetWindowsArm64EC : TargetSpec {
   let CustomCode = [{ Target.getTriple().isWindowsArm64EC() }];

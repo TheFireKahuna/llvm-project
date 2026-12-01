@@ -448,8 +448,7 @@ AArch64Subtarget::ClassifyGlobalReference(const GlobalValue *GV,
 
 bool AArch64Subtarget::getFunctionOverride(const GlobalIFunc &GI,
                                            const TargetMachine &TM,
-                                           FunctionOverride *FO,
-                                           raw_ostream *Why) const {
+                                           FunctionOverride *FO) const {
   if (!getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
     return false;
   std::optional<TargetTransformInfo> TTI;
@@ -472,12 +471,12 @@ bool AArch64Subtarget::getFunctionOverride(const GlobalIFunc &GI,
     for (const AArch64::FMVInfo &Info : AArch64::getFMVInfo())
       if (Info.FeatureBit && Tested[*Info.FeatureBit] &&
           !AArch64::getFunctionOverrideCapabilities(Info.Name, Capabilities))
-        return Info.Name;
-    return StringRef();
+        return false;
+    return true;
   };
   FunctionOverride Versions;
   return collectFunctionOverride(GI, GetTTI, GetCapabilities,
-                                 FO ? *FO : Versions, Why);
+                                 FO ? *FO : Versions);
 }
 
 unsigned AArch64Subtarget::classifyGlobalFunctionReference(
@@ -504,10 +503,13 @@ unsigned AArch64Subtarget::classifyGlobalFunctionReference(
     }
 
     // A call of a function whose body Windows selects is a site Windows
-    // rewrites, so it stays direct.
+    // rewrites, so it stays direct; one of a function whose resolver chooses
+    // reads the function's cell.
     if (auto *GI = dyn_cast<GlobalIFunc>(GV);
-        GI && getFunctionOverride(*GI, TM))
-      return AArch64II::MO_NO_FLAG;
+        GI && getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      return getFunctionOverride(*GI, TM)
+                 ? AArch64II::MO_NO_FLAG
+                 : AArch64II::MO_GOT | AArch64II::MO_DLLIMPORT;
 
     // On Windows Itanium and NT-POSIX a call binds through the linker's thunk,
     // as through a PLT entry on ELF, unless the function is known to be

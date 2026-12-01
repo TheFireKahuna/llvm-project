@@ -1168,16 +1168,22 @@ void AsmPrinter::emitFunctionHeader() {
     }
   }
 
-  // An overridable default begins with the check of its word, ahead of its
-  // unwind range, as code ahead of a shrink-wrapped prologue is.
-  if (const MDNode *MD = F.getMetadata("overridable");
-      MD && MD->getNumOperands()) {
+  // An overridable default, one with a slot or one replaced by name, begins
+  // with the check of its word, ahead of its unwind range, as code ahead of a
+  // shrink-wrapped prologue is. Its body past the check has a name, hidden,
+  // which a link binds the calls of an image to where nothing replaces it.
+  const MDNode *MD = F.getMetadata("overridable");
+  if (MD ? MD->getNumOperands() != 0
+         : isOverridableByNameCOFF(&F, TM.getTargetTriple())) {
     OverridableWord =
         OutContext.getOrCreateSymbol("__imp_" + CurrentFnSym->getName());
-    OverridableBody = createTempSymbol("ovr_body");
+    OverridableBody = OutContext.getOrCreateSymbol(
+        Twine(COFF::LinkOverrideBodyPrefix) + CurrentFnSym->getName());
     OverridableTail = createTempSymbol("ovr_tail");
     emitOverridableCompare();
     emitOverridableBranch(/*Equal=*/false, OverridableTail);
+    emitLinkage(&F, OverridableBody);
+    emitVisibility(OverridableBody, GlobalValue::HiddenVisibility);
     OutStreamer->emitLabel(OverridableBody);
   }
 
@@ -2853,7 +2859,7 @@ bool AsmPrinter::isFunctionOverrideResolver(const Function &F) const {
   return !F.use_empty() && all_of(F.users(), [&](const User *U) {
     auto *GI = dyn_cast<GlobalIFunc>(U);
     return GI && GI->getResolverFunction() == &F &&
-           getFunctionOverride(*GI, FO, nulls());
+           getFunctionOverride(*GI, FO);
   });
 }
 
@@ -2888,17 +2894,13 @@ void AsmPrinter::emitGlobalIFunc(Module &M, const GlobalIFunc &GI) {
   // multiversioned function's body as it maps the image, the branch is to
   // the version every processor runs, and sections in Microsoft's
   // function-override convention, keyed on that version X, hold the diagram
-  // and the versions it selects among.
+  // and the versions it selects among. Elsewhere the branch is through the
+  // function's cell, which the image's fill writes with what the resolver
+  // returns, and which holds the version that ends the resolver until then.
   if (M.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
     FunctionOverride FO;
-    std::string Why;
-    raw_string_ostream OS(Why);
-    if (!getFunctionOverride(GI, FO, OS))
-      reportFatalUsageError(Twine("ifunc '") + GI.getName() +
-                            "' needs a resolver cell, which is not supported "
-                            "on this platform: " + Why);
+    bool Selected = getFunctionOverride(GI, FO);
     MCSymbol *Stub = getSymbol(&GI);
-    MCSymbol *X = getSymbol(FO.Default);
     // An inline or weak function's stub is a COMDAT, so that it has one
     // address.
     OutStreamer->switchSection(
@@ -2923,6 +2925,22 @@ void AsmPrinter::emitGlobalIFunc(Module &M, const GlobalIFunc &GI) {
     emitAlignment(Align(16));
     emitKCFITypeId(GI);
     OutStreamer->emitLabel(Stub);
+    if (!Selected) {
+      emitCOFFIFuncBranch(
+          OutContext.getOrCreateSymbol("__imp_" + Stub->getName()),
+          /*Call=*/false, /*Through=*/true);
+      SmallVector<const MCExpr *, 2> Operands = {
+          lowerConstant(GI.getResolver())};
+      const Function *Resolver = GI.getResolverFunction();
+      if (const MDNode *Fallback =
+              Resolver ? Resolver->getMetadata("resolver_fallback") : nullptr)
+        Operands.push_back(MCSymbolRefExpr::create(
+            getSymbol(mdconst::extract<Function>(Fallback->getOperand(0))),
+            OutContext));
+      OutStreamer->emitCOFFLinkFact(Stub, COFF::LinkFactIFunc, Operands);
+      return;
+    }
+    MCSymbol *X = getSymbol(FO.Default);
     emitCOFFIFuncBranch(X, /*Call=*/false);
     if (FO.Candidates.empty())
       return;

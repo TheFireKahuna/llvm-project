@@ -654,6 +654,11 @@ enum : uint8_t {
   /// The unwind information of each guard that has its own, and a function
   /// table entry: with its information apart, or packed in it.
   InfoValue, InfoInsn, InfoWait, Entry, EntryPacked,
+  /// What stands for an overridable default in an executable's table where
+  /// it forwards to one of another type: the jump to the replacement, and
+  /// before it, where a middle argument is dropped, the move of the one after
+  /// it into its place, by the Microsoft convention or the System V one.
+  Override, OverrideMove, OverrideMoveSysV,
   None = 63
 };
 // clang-format on
@@ -1353,12 +1358,17 @@ enum LinkFactTag : uint64_t {
   /// A thread-local another image may reach through a record the linker
   /// writes; the operand is its initialized byte. Critical.
   LinkFactTlsRecord = 7,
-  /// An overridable default (its slot; the slot of the default it calls; 1 or
-  /// 2 where that one takes the arguments without the second, the last or
-  /// not) or a replacement (no operand). Critical.
+  /// An overridable default (its slot; one more than the slot of the default
+  /// it calls, or 0; 1 or 2 where that one takes the arguments without the
+  /// second, the last or not, or 0; and, where it has a type prefix, the type
+  /// ID that the prefix holds) or a replacement (no operand). Critical.
   LinkFactOverridable = 9,
   /// A weak definition without a slot, replaced by name. Critical.
   LinkFactOverridableByName = 11,
+  /// A function whose calls reach what its resolver returns, through a cell
+  /// that the image's fill writes: the resolver, and the body the cell holds
+  /// until then, where it has one. Critical.
+  LinkFactIFunc = 13,
 };
 enum : uint64_t { LinkFactMaxOverrideSlot = 31 };
 
@@ -1415,6 +1425,9 @@ enum SpanKind : unsigned {
   /// adr at 3 and a literal load at 5, and at 2 a PAuth_LR instruction's
   /// count of the instructions from A on to it.
   SpanRel32 = 1,
+  /// On ARM64, the length of a packed unwind word, USPAN_PACKED's field; the
+  /// operand is B's offset.
+  SpanPacked = 1,
   SpanBack = 2,
   /// A jump's field: on AMD64 one of 32 bits ending its instruction at B, on
   /// ARM64 that of the instruction at B. The operand is its JUMP number.
@@ -1425,9 +1438,6 @@ enum SpanKind : unsigned {
   /// The last kind has a meaning in each sort of list. A code section's own
   /// list states its layout, of which no field relocated against it is part,
   /// and another section's list states fields elsewhere, of which no padding
-  /// On ARM64, the length of a packed unwind word, USPAN_PACKED's field; the
-  /// operand is B's offset.
-  SpanPacked = 1,
   /// is part.
   ///
   /// SpanAddend32, in another section's list: a field relocated against the
@@ -1445,6 +1455,13 @@ enum SpanKind : unsigned {
   SpanPad = 15,
 };
 /// Whether a span of \p Kind on \p Machine has an operand.
+/// Whether a span of \p Kind on \p Machine is of a field of data, which holds
+/// the distance from the point its operand states, rather than of an
+/// instruction's.
+constexpr bool isDataSpan(uint16_t Machine, unsigned Kind) {
+  return Kind >= SpanData ||
+         (Kind == SpanPacked && Machine != IMAGE_FILE_MACHINE_AMD64);
+}
 constexpr bool hasSpanOperand(uint16_t Machine, unsigned Kind) {
   return isDataSpan(Machine, Kind) || Kind == SpanJump32 ||
          (Kind == SpanJump8 && Machine == IMAGE_FILE_MACHINE_AMD64);
@@ -1455,13 +1472,6 @@ constexpr bool hasSpanOperand(uint16_t Machine, unsigned Kind) {
 /// pieces, each a SiteFormPiece and its operand. A field's value is relative
 /// to the end of the form, or absolute for SiteFormAbs32.
 enum SiteFormPiece : uint64_t {
-/// Whether a span of \p Kind on \p Machine is of a field of data, which holds
-/// the distance from the point its operand states, rather than of an
-/// instruction's.
-constexpr bool isDataSpan(uint16_t Machine, unsigned Kind) {
-  return Kind >= SpanData ||
-         (Kind == SpanPacked && Machine != IMAGE_FILE_MACHINE_AMD64);
-}
   SiteFormBytes = 0,       ///< A count and the bytes.
   SiteFormPCRel32 = 1,     ///< SLEB128 d: the site's target plus d.
   SiteFormWordPCRel32 = 2, ///< SLEB128 d: the linker's word of target + d.
@@ -1537,6 +1547,9 @@ static const char LinkOverrideOfferPrefix[] = "__ovr_offer$";
 static const char LinkOverrideOwnPrefix[] = "__ovr_own$";
 /// A DLL's second import of an address-taken default, for its calls.
 static const char LinkOverrideCallPrefix[] = "__ovr_call$";
+/// An overridable default's body past its check, hidden: what the calls of
+/// an image in which nothing replaces the default run.
+static const char LinkOverrideBodyPrefix[] = "__ovr_body$";
 
 /// An Overrides group: the defining images' type prefix key, then the
 /// defaults with slots in slot order (name, slot, one more than the called

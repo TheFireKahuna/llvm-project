@@ -801,9 +801,8 @@ public:
   /// On Windows Itanium and NT-POSIX, whether Windows selects the body of the
   /// multiversioned function \p GI as it maps the image, and if so its
   /// versions in \p FO; otherwise the reason it cannot, written to \p Why.
-  virtual bool getFunctionOverride(const GlobalIFunc &GI, FunctionOverride &FO,
-                                   raw_ostream &Why) const {
-    Why << "the target has no function overrides";
+  virtual bool getFunctionOverride(const GlobalIFunc &GI,
+                                   FunctionOverride &FO) const {
     return false;
   }
 
@@ -813,8 +812,10 @@ public:
   bool isFunctionOverrideResolver(const Function &F) const;
 
   /// Emit a jump to \p Target, the body of an ifunc's stub on Windows Itanium
-  /// and NT-POSIX, or a call of it.
-  virtual void emitCOFFIFuncBranch(const MCSymbol *Target, bool Call) {
+  /// and NT-POSIX, or a call of it; or, \p Through, a jump to the address
+  /// that the pointer \p Target holds.
+  virtual void emitCOFFIFuncBranch(MCSymbol *Target, bool Call,
+                                   bool Through = false) {
     llvm_unreachable("COFF IFunc lowering is not supported on this target");
   }
 

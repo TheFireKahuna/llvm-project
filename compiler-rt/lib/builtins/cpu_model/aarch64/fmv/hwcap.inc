@@ -3,11 +3,11 @@
 #define HAVE_SYS_AUXV_H
 #endif
 
-static void __init_cpu_features_constructor(unsigned long hwcap,
+static void __init_cpu_features_constructor(uint64_t hwcap,
                                             const __ifunc_arg_t *arg) {
   unsigned long long feat = 0;
 #define setCPUFeature(F) feat |= 1ULL << F
-  unsigned long hwcap2 = 0;
+  uint64_t hwcap2 = 0;
   if (hwcap & _IFUNC_ARG_HWCAP)
     hwcap2 = arg->_hwcap2;
   if (hwcap & HWCAP_CRC32)

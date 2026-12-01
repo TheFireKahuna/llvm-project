@@ -151,9 +151,10 @@ private:
   void PrintIntelMemReference(const MachineInstr *MI, unsigned OpNo,
                               raw_ostream &O, StringRef Modifier = {});
   const MCSubtargetInfo *getIFuncMCSubtargetInfo() const override;
-  bool getFunctionOverride(const GlobalIFunc &GI, FunctionOverride &FO,
-                           raw_ostream &Why) const override;
-  void emitCOFFIFuncBranch(const MCSymbol *Target, bool Call) override;
+  bool getFunctionOverride(const GlobalIFunc &GI,
+                           FunctionOverride &FO) const override;
+  void emitCOFFIFuncBranch(MCSymbol *Target, bool Call,
+                           bool Through) override;
   void emitMachOIFuncStubBody(Module &M, const GlobalIFunc &GI,
                               MCSymbol *LazyPointer) override;
   void emitMachOIFuncStubHelperBody(Module &M, const GlobalIFunc &GI,

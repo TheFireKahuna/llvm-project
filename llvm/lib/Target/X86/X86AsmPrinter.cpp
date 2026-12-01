@@ -1096,12 +1096,23 @@ const MCSubtargetInfo *X86AsmPrinter::getIFuncMCSubtargetInfo() const {
 }
 
 bool X86AsmPrinter::getFunctionOverride(const GlobalIFunc &GI,
-                                        FunctionOverride &FO,
-                                        raw_ostream &Why) const {
-  return Subtarget && Subtarget->getFunctionOverride(GI, &FO, &Why);
+                                        FunctionOverride &FO) const {
+  return Subtarget && Subtarget->getFunctionOverride(GI, &FO);
 }
 
-void X86AsmPrinter::emitCOFFIFuncBranch(const MCSymbol *Target, bool Call) {
+void X86AsmPrinter::emitCOFFIFuncBranch(MCSymbol *Target, bool Call,
+                                        bool Through) {
+  if (Through) {
+    OutStreamer->emitInstruction(
+        MCInstBuilder(X86::JMP64m)
+            .addReg(X86::RIP)
+            .addImm(1)
+            .addReg(0)
+            .addExpr(MCSymbolRefExpr::create(Target, OutContext))
+            .addReg(0),
+        *Subtarget);
+    return;
+  }
   OutStreamer->emitInstruction(
       MCInstBuilder(Call ? X86::CALL64pcrel32 : X86::JMP_4)
           .addExpr(MCSymbolRefExpr::create(Target, OutContext)),

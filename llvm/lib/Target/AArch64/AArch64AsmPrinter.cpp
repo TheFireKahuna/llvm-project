@@ -634,13 +634,32 @@ private:
     assert(STI);
     return STI;
   }
-  bool getFunctionOverride(const GlobalIFunc &GI, FunctionOverride &FO,
-                           raw_ostream &Why) const override {
-    return STI && STI->getFunctionOverride(GI, TM, &FO, &Why);
+  bool getFunctionOverride(const GlobalIFunc &GI,
+                           FunctionOverride &FO) const override {
+    return STI && STI->getFunctionOverride(GI, TM, &FO);
   }
-  void emitCOFFIFuncBranch(const MCSymbol *Target, bool Call) override {
-    EmitToStreamer(MCInstBuilder(Call ? AArch64::BL : AArch64::B)
-                       .addExpr(MCSymbolRefExpr::create(Target, OutContext)));
+  void emitCOFFIFuncBranch(MCSymbol *Target, bool Call,
+                           bool Through) override {
+    if (!Through) {
+      EmitToStreamer(MCInstBuilder(Call ? AArch64::BL : AArch64::B)
+                         .addExpr(MCSymbolRefExpr::create(Target, OutContext)));
+      return;
+    }
+    // The load of the pointer is a fused read, which only the branch reads,
+    // so that the linker reads the pointer the branch needs.
+    MCOperand Page;
+    MCInstLowering.lowerOperand(
+        MachineOperand::CreateMCSymbol(Target, AArch64II::MO_PAGE), Page);
+    EmitToStreamer(
+        MCInstBuilder(AArch64::ADRP).addReg(AArch64::X16).addOperand(Page));
+    EmitToStreamer(MCInstBuilder(AArch64::LDRXui)
+                       .addReg(AArch64::X16)
+                       .addReg(AArch64::X16)
+                       .addExpr(MCSpecifierExpr::create(
+                           MCSymbolRefExpr::create(Target, OutContext),
+                           AArch64::S_FUSED_LO12, OutContext)));
+    AsmPrinter::emitFusedSite({nullptr, COFF::FusedUse::Jump}, Target);
+    EmitToStreamer(MCInstBuilder(AArch64::BR).addReg(AArch64::X16));
   }
   void emitMachOIFuncStubBody(Module &M, const GlobalIFunc &GI,
                               MCSymbol *LazyPointer) override;

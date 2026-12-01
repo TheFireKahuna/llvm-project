@@ -174,14 +174,14 @@
 #define HWCAP2_SVE_EBF16 (1ULL << 33)
 #endif
 #ifndef HWCAP2_CSSC
-#define HWCAP2_CSSC (1UL << 34)
+#define HWCAP2_CSSC (1ULL << 34)
 #endif
 #ifndef HWCAP2_SME2
-#define HWCAP2_SME2 (1UL << 37)
+#define HWCAP2_SME2 (1ULL << 37)
 #endif
 #ifndef HWCAP2_MOPS
 #define HWCAP2_MOPS (1ULL << 43)
 #endif
 #ifndef HWCAP2_LRCPC3
-#define HWCAP2_LRCPC3 (1UL << 46)
+#define HWCAP2_LRCPC3 (1ULL << 46)
 #endif

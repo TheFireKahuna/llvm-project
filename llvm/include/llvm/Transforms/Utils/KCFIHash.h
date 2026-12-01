@@ -48,7 +48,8 @@ LLVM_ABI uint32_t getTypePrefixMarker(bool NormalizeIntegers,
 /// Returns the type ID that a function type prefix stores for the type that
 /// hashes to \p Hash: its low 31 bits, since the prefix of a function with an
 /// entry that is passed the thread pointer sets the 32nd, and one more where
-/// that is the sealed type or the tagged type would spell ENDBR64 or ENDBR32.
+/// that is the sealed type or the type, tagged or not, is one that x86 masks:
+/// so the ID is the one every prefix of the type stores.
 LLVM_ABI uint32_t getTypePrefixTypeId(uint32_t Hash);
 
 /// Returns the 8 bytes that precede the type ID in a function type prefix, as

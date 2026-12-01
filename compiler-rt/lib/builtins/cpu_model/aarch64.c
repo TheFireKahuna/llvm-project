@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "aarch64.h"
+#include <stdint.h>
 
 #if !defined(__aarch64__) && !defined(__arm64__) && !defined(_M_ARM64) &&      \
     !defined(__arm64ec__) && !defined(_M_ARM64EC)
@@ -23,24 +24,17 @@
 #include <sys/ifunc.h>
 #else
 typedef struct __ifunc_arg_t {
-  unsigned long _size;
-  unsigned long _hwcap;
-  unsigned long _hwcap2;
+  uint64_t _size;
+  uint64_t _hwcap;
+  uint64_t _hwcap2;
 } __ifunc_arg_t;
 #endif // __has_include(<sys/ifunc.h>)
 
-#if defined(__NTPOSIX__)
-// NT-POSIX has no Windows headers. Below 64, an AArch64 feature is the byte of
-// KUSER_SHARED_DATA.ProcessorFeatures, mapped at 0x7ffe0274 in every process,
-// that ntdll's predicate reads; above, only ntdll's predicate knows it, through
-// the import library of ntdll the fill names in every image.
-#define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
-#define PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE 31
-#define PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE 34
-__declspec(dllimport) unsigned char RtlIsProcessorFeaturePresent(unsigned F);
-#define IsProcessorFeaturePresent(F)                                           \
-  ((F) < 64 ? ((const unsigned char *)0x7ffe0274)[F]                           \
-            : RtlIsProcessorFeaturePresent(F))
+#if defined(_WIN32_ITANIUM) || defined(__NTPOSIX__)
+// Windows Itanium and NT-POSIX state a processor's features in the words of
+// ELF's auxiliary vector, from which the rest is as on Linux.
+#define getauxval __llvm_getauxval
+uint64_t getauxval(uint64_t Type);
 #endif
 
 // LSE support detection for out-of-line atomics
@@ -65,7 +59,10 @@ _Bool __aarch64_have_lse_atomics
 #include <sys/auxv.h>
 #include "aarch64/hwcap.inc"
 #include "aarch64/lse_atomics/getauxval.inc"
-#elif defined(_WIN32) || defined(__NTPOSIX__)
+#elif defined(_WIN32_ITANIUM) || defined(__NTPOSIX__)
+#include "aarch64/hwcap.inc"
+#include "aarch64/lse_atomics/getauxval.inc"
+#elif defined(_WIN32)
 #include "aarch64/lse_atomics/windows.inc"
 #else
 // When unimplemented, we leave __aarch64_have_lse_atomics initialized to false.
@@ -95,10 +92,10 @@ struct {
 #elif defined(__ANDROID__)
 #include "aarch64/fmv/hwcap.inc"
 #include "aarch64/fmv/android.inc"
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(_WIN32_ITANIUM) || defined(__NTPOSIX__)
 #include "aarch64/fmv/hwcap.inc"
 #include "aarch64/fmv/getauxval.inc"
-#elif defined(_WIN32) || defined(__NTPOSIX__)
+#elif defined(_WIN32)
 #include "aarch64/fmv/windows.inc"
 #else
 #include "aarch64/fmv/unimplemented.inc"

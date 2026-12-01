@@ -187,8 +187,7 @@ unsigned char X86Subtarget::classifyGlobalReference(const GlobalValue *GV,
 }
 
 bool X86Subtarget::getFunctionOverride(const GlobalIFunc &GI,
-                                       FunctionOverride *FO,
-                                       raw_ostream *Why) const {
+                                       FunctionOverride *FO) const {
   if (!is64Bit() || !TargetTriple.isWindowsItaniumOrNTPOSIXEnvironment())
     return false;
   std::optional<TargetTransformInfo> TTI;
@@ -207,14 +206,14 @@ bool X86Subtarget::getFunctionOverride(const GlobalIFunc &GI,
       std::optional<uint32_t> Capability =
           X86::getFunctionOverrideCapability(Feature);
       if (!Capability)
-        return Feature;
+        return false;
       Capabilities.push_back(*Capability);
     }
-    return StringRef();
+    return true;
   };
   FunctionOverride Versions;
   return collectFunctionOverride(GI, GetTTI, GetCapabilities,
-                                 FO ? *FO : Versions, Why);
+                                 FO ? *FO : Versions);
 }
 
 unsigned char
@@ -225,6 +224,12 @@ X86Subtarget::classifyGlobalFunctionReference(const GlobalValue *GV) const {
 unsigned char
 X86Subtarget::classifyGlobalFunctionReference(const GlobalValue *GV,
                                               const Module &M) const {
+  // A call of a function whose body Windows selects is a site Windows
+  // rewrites, so it stays direct; one of a function whose resolver chooses
+  // reads the function's cell.
+  if (auto *GI = dyn_cast_or_null<GlobalIFunc>(GV);
+      GI && TargetTriple.isWindowsItaniumOrNTPOSIXEnvironment())
+    return getFunctionOverride(*GI) ? X86II::MO_NO_FLAG : X86II::MO_DLLIMPORT;
   if (TM.shouldAssumeDSOLocal(GV))
     return X86II::MO_NO_FLAG;
 
@@ -238,11 +243,6 @@ X86Subtarget::classifyGlobalFunctionReference(const GlobalValue *GV,
     // PLT is to be avoided. An extern_weak function has no thunk to bind to,
     // and a library call takes the pointer under -fplt too.
     if (TargetTriple.isWindowsItaniumOrNTPOSIXEnvironment()) {
-      // A call of a function whose body Windows selects is a site Windows
-      // rewrites, so it stays direct.
-      if (auto *GI = dyn_cast_or_null<GlobalIFunc>(GV);
-          GI && getFunctionOverride(*GI))
-        return X86II::MO_NO_FLAG;
       const auto *F = dyn_cast_or_null<Function>(GV);
       if (!GV || GV->hasDLLImportStorageClass() ||
           GV->hasExternalWeakLinkage() ||

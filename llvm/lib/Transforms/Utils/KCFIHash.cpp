@@ -159,7 +159,7 @@ uint32_t llvm::getX86KCFIType(uint32_t Type) {
 
 uint32_t llvm::getTypePrefixTypeId(uint32_t Hash) {
   uint32_t Type = Hash & ~COFF::ThreadPointerTypeTag;
-  if (Type == COFF::SealedTypeId ||
+  if (Type == COFF::SealedTypeId || getX86KCFIType(Type) != Type ||
       getX86KCFIType(Type | COFF::ThreadPointerTypeTag) !=
           (Type | COFF::ThreadPointerTypeTag))
     ++Type;

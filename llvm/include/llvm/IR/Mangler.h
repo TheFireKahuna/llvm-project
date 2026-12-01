@@ -97,6 +97,12 @@ struct LinkFactOperand {
   LinkFactOperand(const GlobalValue *Symbol) : Symbol(Symbol) {}
 };
 
+/// Whether \p GV, in an object for \p TT, is a default that a definition
+/// elsewhere in the program replaces by name: a weak function definition of
+/// default visibility that states no slot, as ELF keeps a weak definition
+/// preemptible in its own shared object.
+LLVM_ABI bool isOverridableByNameCOFF(const GlobalValue *GV, const Triple &TT);
+
 /// Calls \p Fact with the tag, a COFF::LinkFactTag, and the operands of each
 /// fact about \p GV that an object for \p TT states in its link records and
 /// bitcode in its symbol table.

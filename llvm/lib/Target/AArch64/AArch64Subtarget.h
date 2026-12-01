@@ -414,8 +414,7 @@ public:
   /// it maps the image, and if so its versions in \p FO. Otherwise its stub
   /// jumps through a cell, for the reason written to \p Why.
   bool getFunctionOverride(const GlobalIFunc &GI, const TargetMachine &TM,
-                           FunctionOverride *FO = nullptr,
-                           raw_ostream *Why = nullptr) const;
+                           FunctionOverride *FO = nullptr) const;
 
   unsigned classifyGlobalFunctionReference(const GlobalValue *GV,
                                            const TargetMachine &TM) const;

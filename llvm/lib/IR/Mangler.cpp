@@ -388,6 +388,13 @@ uint16_t llvm::getSymbolFlagsForGlobalCOFF(const GlobalValue *GV,
   return Flags;
 }
 
+bool llvm::isOverridableByNameCOFF(const GlobalValue *GV, const Triple &TT) {
+  auto *F = dyn_cast<Function>(GV);
+  return TT.isWindowsItaniumOrNTPOSIXEnvironment() && F &&
+         !F->isDeclarationForLinker() && F->hasWeakAnyLinkage() &&
+         F->hasDefaultVisibility() && !F->hasMetadata("overridable");
+}
+
 void llvm::emitLinkFactsForGlobalCOFF(
     const GlobalValue *GV, const Triple &TT,
     function_ref<void(uint64_t Tag, ArrayRef<LinkFactOperand> Operands)> Fact) {
@@ -403,18 +410,29 @@ void llvm::emitLinkFactsForGlobalCOFF(
 
   // A function that a program replaces for every image says so under each of
   // its names, as does a definition that replaces one. A default's own name
-  // states its slot. Any other weak definition that another image may see is
-  // replaced by its name.
+  // states its slot, one more than the slot of the default it calls or 0, what
+  // that one drops, and the type ID its type prefix holds, which a thunk that
+  // stands for it in another image's table carries. Any other weak definition
+  // that another image may see is replaced by its name.
   auto *Fn = dyn_cast_or_null<Function>(GV->getAliaseeObject());
   if (const MDNode *Slots = Fn ? Fn->getMetadata("overridable") : nullptr) {
-    SmallVector<LinkFactOperand, 3> Operands;
-    if (Fn == GV)
-      for (const MDOperand &Slot : Slots->operands())
+    SmallVector<LinkFactOperand, 4> Operands;
+    if (Fn == GV) {
+      uint64_t Ops[3] = {};
+      for (unsigned I = 0; I != Slots->getNumOperands(); ++I)
+        Ops[I] = mdconst::extract<ConstantInt>(Slots->getOperand(I))
+                     ->getZExtValue() +
+                 (I == 1);
+      for (uint64_t Op : Ops)
+        Operands.push_back(Op);
+      if (getFunctionTypePrefixMarker(*Fn))
         Operands.push_back(
-            mdconst::extract<ConstantInt>(Slot)->getZExtValue());
+            mdconst::extract<ConstantInt>(
+                Fn->getMetadata(LLVMContext::MD_kcfi_type)->getOperand(0))
+                ->getZExtValue());
+    }
     Fact(COFF::LinkFactOverridable, Operands);
-  } else if (Fn == GV && Fn->hasWeakAnyLinkage() &&
-             GV->hasDefaultVisibility()) {
+  } else if (isOverridableByNameCOFF(GV, TT)) {
     Fact(COFF::LinkFactOverridableByName, {});
   }
 

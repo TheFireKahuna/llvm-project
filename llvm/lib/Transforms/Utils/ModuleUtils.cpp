@@ -570,23 +570,17 @@ void llvm::resolveThreadLocalGuards(Module &M) {
 bool llvm::collectFunctionOverride(
     const GlobalIFunc &GI,
     function_ref<TargetTransformInfo &(Function &)> GetTTI,
-    function_ref<StringRef(const Function &, SmallVectorImpl<uint32_t> &)>
+    function_ref<bool(const Function &, SmallVectorImpl<uint32_t> &)>
         GetCapabilities,
-    FunctionOverride &FO, raw_ostream *Why) {
-  auto Fail = [&](const Twine &Reason) {
-    if (Why)
-      *Why << Reason;
-    return false;
-  };
+    FunctionOverride &FO) {
+  // An ifunc that may be replaced at link time, or whose resolver is not
+  // this module's for good or returns other than versions, has none.
   auto *Resolver = const_cast<Function *>(GI.getResolverFunction());
   SmallVector<Function *> Versions;
-  if (GI.isInterposable())
-    return Fail("it may be replaced at link time");
-  if (!Resolver || Resolver->isDeclaration() || Resolver->isInterposable())
-    return Fail("its resolver is not defined in this module for good");
-  if (!collectFunctionVersions(*Resolver, Versions, GetTTI))
-    return Fail("its resolver returns other than versions of a "
-                "multiversioned function");
+  if (GI.isInterposable() || !Resolver || Resolver->isDeclaration() ||
+      Resolver->isInterposable() ||
+      !collectFunctionVersions(*Resolver, Versions, GetTTI))
+    return false;
   SmallVector<std::pair<APInt, Function *>> Ranked;
   for (Function *V : Versions)
     Ranked.emplace_back(GetTTI(*V).getPriorityMask(*V), V);
@@ -597,26 +591,22 @@ bool llvm::collectFunctionOverride(
   Ranked.erase(unique(Ranked), Ranked.end());
 
   // The resolver is read as a chain: the first version in priority order
-  // whose features the processor has, ending at the one that needs none.
+  // whose features the processor has, ending at the one that needs none. A
+  // version below that one, two of one priority, or one that needs a feature
+  // with no number, leave none.
   FO = FunctionOverride();
   for (size_t I = 0, E = Ranked.size(); I != E; ++I) {
     Function *V = Ranked[I].second;
-    if (FO.Default)
-      return Fail("version '" + V->getName() + "' ranks below '" +
-                  FO.Default->getName() + "', which needs no feature");
-    if (I && Ranked[I - 1].first == Ranked[I].first)
-      return Fail("versions '" + Ranked[I - 1].second->getName() + "' and '" +
-                  V->getName() + "' have one priority");
     SmallVector<uint32_t, 2> Capabilities;
-    if (StringRef Feature = GetCapabilities(*V, Capabilities); !Feature.empty())
-      return Fail("version '" + V->getName() + "' needs '" + Feature +
-                  "', which Windows selects no body by");
+    if (FO.Default || (I && Ranked[I - 1].first == Ranked[I].first) ||
+        !GetCapabilities(*V, Capabilities))
+      return false;
     if (Capabilities.empty())
       FO.Default = V;
     else
       FO.Candidates.emplace_back(V, std::move(Capabilities));
   }
-  return FO.Default || Fail("no version runs on every processor");
+  return FO.Default;
 }
 
 bool llvm::callsThreadPointerReader(const CallBase &CB) {
