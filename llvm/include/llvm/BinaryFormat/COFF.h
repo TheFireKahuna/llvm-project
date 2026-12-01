@@ -538,7 +538,8 @@ enum class RelocSite : uint8_t {
 /// a word's low 18 bits; Epilog: a version-2 epilogue offset, low byte first
 /// and top nibble in the second byte's high nibble; ULEB and SLEB of their
 /// assembled length. ARM64: Imm12 at bit 10 of an add, Imm12Ldr that scaled
-/// by the access size, Adr21 an adr(p) immediate, Br26/19/14 branch words,
+/// by the access size, Adr21 an adr(p) immediate, Br26/19/14/9 branch words,
+/// Back16 a PAuth_LR instruction's unsigned count of instructions back,
 /// Movw16 a movz/movk immediate, LogImm a bitmask immediate, Pair7 an ldp or
 /// stp offset at bit 15 scaled by its registers. Thumb-2 branch halfwords,
 /// a movw/movt pair, a MIPS jump's words, and a value's high 16 bits.
@@ -564,6 +565,8 @@ enum class RelocField : uint8_t {
   Br26,
   Br19,
   Br14,
+  Br9,
+  Back16,
   Movw16,
   LogImm,
   ThumbBr20,
@@ -611,6 +614,7 @@ enum : uint16_t {
   Based = 2048,       ///< The loader rebases the field.
   Pseudo = 4096,      ///< MinGW's pseudo relocation may adjust the field.
   Unsupported = 8192, ///< The linker does not apply it.
+  Waits = 16384,      ///< A guard's call that waits may go before it.
   Branch = 32768,     ///< A direct call or jump, its field holding no addend.
 };
 } // namespace RelocFlag
@@ -624,20 +628,18 @@ enum : uint8_t {
   Field, Word, Address, Load, Read, Call, Jump, Branch, CallField, Test, Use,
   Page, Opaque,
   /// A site whose code its object states; the base of the image's
-  /// thread-locals; a place before an instruction; a load and the call
-  /// through its register; a LEB128 that is not signed, and one that is; and
-  /// the load of a word of a thread-local's record.
-  Stated = 14, Tls, Insert, LoadCall, Uleb, Sleb, Record,
-  /// An AMD64 jump: a jmp; a jcc; a jcc over a jmp, direct or through a
-  /// pointer; an instruction with a distance of one byte only; and that
-  /// where the flags are dead after it, by how it counts.
-  Jmp, Jcc, Over, JumpOver, Loop, Dec64, Test64, Test32, Dec32,
+  /// thread-locals; a load and the call through its register; a LEB128 that
+  /// is not signed, and one that is; and the load of a word of a
+  /// thread-local's record.
+  Stated = 14, Tls, LoadCall, Uleb, Sleb, Record,
+  /// A direct jump, every form of which its JUMP number states.
+  Jmp,
   /// An ARM64 page with the instruction after it, by that instruction; a
-  /// site that reads a load's register, by its use; a branch of a short
-  /// reach, by its field; and a site that reads a value of a thread-local
-  /// record's chain: an add of two registers, an access of 1 to 16 bytes at
-  /// the sum of two, a load through one, and one that only reads registers.
-  PairAdd, PairW, PairX, PairSW, UseCall, UseJump, UseOffset, Span19, Span14,
+  /// site that reads a load's register, by its use; and a site that reads a
+  /// value of a thread-local record's chain: an add of two registers, an
+  /// access of 1 to 16 bytes at the sum of two, a load through one, and one
+  /// that only reads registers.
+  PairAdd, PairW, PairX, PairSW, UseCall, UseJump, UseOffset,
   IndexAdd, Index1, Index2, Index4, Index8, Index16, IndexLoad, IndexReg,
   /// A gate's test: where the flags are dead or the register is the site's
   /// own; out of a branch's reach; where the flags are live; and the call
@@ -799,9 +801,9 @@ unsigned getFusedIndexOperand(const InstT &I, unsigned Op) {
   return Op;
 }
 
-/// The facts the SiteFacts group states of one relocation's site. 9, 15 and
-/// 17 are spelled in assembly only, which states them in what it writes of
-/// the site.
+/// The facts the SiteFacts group states of one relocation's site. 9, 15, 17
+/// and 18 are spelled in assembly only, which states them in what it writes
+/// of the site.
 enum SiteFact : uint64_t {
   /// At the loads, adrp and fused markers of an import pointer of a constant
   /// every image defines alike: the linker may bind them to the image's own.
@@ -835,6 +837,10 @@ enum SiteFact : uint64_t {
   /// It states the flags dead in a site's type, a form through a free
   /// register (SiteFactForm), and the wide form of a loop or jrcxz.
   SiteFactDead = 17,
+  /// Before a jmp or b, or an AMD64 jmp through a pointer: the conditional
+  /// jump directly before it jumps over it to what follows it, so that the
+  /// two are one jump of the opposite condition (JumpOver).
+  SiteFactJumpOver = 18,
 };
 enum : uint64_t { SiteFactViaFirst = 16 };
 /// SiteFactIndex's word in an owned-model chain: what the chain derived.
@@ -1393,27 +1399,51 @@ enum LinkFactPrefixWord : uint64_t {
 
 /// A Spans group's lists: the symbols of the fields' section and of the code
 /// section, a count, and spans in field order, each SpanKind plus sixteen
-/// times the distance from the previous field, then its operand. The field
-/// holds A - B, two points of the code section, which moves only by deleted
-/// bytes, redone ALIGN padding and narrowed SpanJump32s; the linker writes
-/// the final distance. A code section that a list of its own fields names
-/// states every such value.
+/// times the distance from the previous field, then its operand where the
+/// kind has one (hasSpanOperand). The field holds A - B, two points of the
+/// code section, which the linker's resizing moves; the linker writes the
+/// final distance. A code section that a list of its own fields names states
+/// every such value and all its padding.
 enum SpanKind : unsigned {
-  /// An 8-bit field ending its instruction at B.
-  SpanRel8 = 0,
-  /// A 32-bit field of an instruction ending at B, with it or, for the next
-  /// three kinds, 1, 2 or 4 bytes after.
+  /// On AMD64 a jump's 8-bit field ending its instruction at B, the operand
+  /// its JUMP number; on ARM64 a bl's field, at B.
+  SpanJump8 = 0,
+  /// On AMD64 a 32-bit field of an instruction ending at B, with it or, for
+  /// kinds 2, 3 and 5, 1, 2 or 4 bytes after. On ARM64, a field at B of an
+  /// adr at 3 and a literal load at 5, and at 2 a PAuth_LR instruction's
+  /// count of the instructions from A on to it.
   SpanRel32 = 1,
-  /// A long jmp or jcc ending at B that some link narrows; the operand is a
-  /// BranchOpJmp or BranchOpJcc plus the condition.
+  SpanBack = 2,
+  /// A jump's field: on AMD64 one of 32 bits ending its instruction at B, on
+  /// ARM64 that of the instruction at B. The operand is its JUMP number.
   SpanJump32 = 4,
   /// From here on, a field of the type its machine has for the kind; the
   /// operand is B's offset.
   SpanData = 6,
-  /// A field elsewhere relocated against the code section holds A's offset
-  /// plus the SLEB128 operand; the linker adds A's movement.
+  /// The last kind has a meaning in each sort of list. A code section's own
+  /// list states its layout, of which no field relocated against it is part,
+  /// and another section's list states fields elsewhere, of which no padding
+  /// is part.
+  ///
+  /// SpanAddend32, in another section's list: a field relocated against the
+  /// code section that holds none of its target's offset, an ARM64
+  /// instruction's, which the SLEB128 operand is; the linker writes that
+  /// point as it moves. Any other field relocated against the code section
+  /// holds its target's offset, which the linker maps.
   SpanAddend32 = 15,
+  /// SpanPad, in the code section's own list: padding that the linker redoes,
+  /// at the offset where it begins. The operand is the log2 of its
+  /// alignment, the longest no-operation it is made of, 0 for zeros, at bit
+  /// 5, and from bit 9 its mode: the most bytes to skip, 0 for any; or, for a
+  /// loop that a cache line keeps, bit 18 of the mode and the loop's size
+  /// less one from its bit 13.
+  SpanPad = 15,
 };
+/// Whether a span of \p Kind on \p Machine has an operand.
+constexpr bool hasSpanOperand(uint16_t Machine, unsigned Kind) {
+  return Kind >= SpanData || Kind == SpanJump32 ||
+         (Kind == SpanJump8 && Machine == IMAGE_FILE_MACHINE_AMD64);
+}
 
 /// A SiteForms group: counted entries, each the code the linker writes in
 /// place of a site's instructions, as the assembler encodes it: a count of

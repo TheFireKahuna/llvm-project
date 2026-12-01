@@ -1620,7 +1620,7 @@ public:
   }
 
 private:
-  bool hasMore() const { return Failure.empty() && C && !Data.eof(C); }
+  bool hasMore() { return Failure.empty() && C && !Data.eof(C); }
 
   DataExtractor Data;
   DataExtractor::Cursor C{0};

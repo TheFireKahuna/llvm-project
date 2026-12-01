@@ -42,42 +42,26 @@ class AArch64WinCOFFStreamer : public MCWinCOFFStreamer {
   unsigned Labels = 0;
   const MCSymbol *LastLabel = nullptr;
   // The last instruction where it is an adrp, or the add of a part of an
-  // offset, which the linker may fold with the next or delete: its fixup and
-  // where the next begins, what the add names, whether assembly states that
-  // the next alone reads what the add writes, and the labels before it.
+  // offset, which the linker may fold with the next or delete: its fixup,
+  // whether assembly states that the next alone reads what the add writes,
+  // and the labels before it.
   struct {
     MCFragment *Frag = nullptr;
     uint32_t Word = 0;
     uint16_t Type = 0;
     size_t Fixup = 0;
-    const MCFragment *NextFrag = nullptr;
-    size_t NextOffset = 0;
-    const MCExpr *Part = nullptr;
     bool OnlyNextReads = false;
     unsigned Labels = 0;
   } First;
-  // The last instruction where it is a fused read: where the next begins,
-  // the pointer it loads, the register it writes, whether it and the adrp
-  // directly before it, with no label between them, may be one instruction,
-  // and the labels before it.
+  // The last instruction where it is a fused read: the pointer it loads, the
+  // register it writes, whether it and the adrp directly before it, with no
+  // label between them, may be one instruction, and the labels before it.
   struct {
-    const MCFragment *Frag = nullptr;
-    size_t Offset = 0;
     const MCSymbol *Pointer = nullptr;
     MCRegister Reg;
     bool Paired = false;
     unsigned Labels = 0;
   } LastRead;
-  // The last instruction where it is a branch of a short reach to a symbol:
-  // the symbol, the op that a span states the branch by, and where the next
-  // instruction begins. Then, once a b follows at once, that b's fragment,
-  // and where the instruction after it begins: a label there that is the
-  // symbol makes the two one branch, the other way round.
-  struct {
-    const MCSymbol *To = nullptr;
-    unsigned Op = 0;
-    const MCFragment *Jump = nullptr, *Next = nullptr;
-  } Over;
 
   FusedSiteForm getFusedSiteForm(const MCInst &Inst, const MCSubtargetInfo &STI,
                                  const PendingMarker &Site,
@@ -111,7 +95,6 @@ public:
     LastLabel = nullptr;
     First = {};
     LastRead = {};
-    Over = {};
     MCWinCOFFStreamer::reset();
   }
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
@@ -187,14 +170,11 @@ AArch64WinCOFFStreamer::getFusedSiteForm(const MCInst &Inst,
   // its adrp, and the one label among the three is the site's marker's:
   // only the adrp before the site gives the site its register.
   auto *Marker = dyn_cast_or_null<MCSymbolRefExpr>(Site.Offset);
-  bool Own = Site.Pointer && LastRead.Pointer == Site.Pointer &&
-             LastRead.Frag == getCurrentFragment() &&
-             LastRead.Offset == getCurFragSize() &&
-             LastRead.Reg == Inst.getOperand(RegOp).getReg() &&
-             LastRead.Paired &&
-             (Labels == LastRead.Labels ||
-              (Labels == LastRead.Labels + 1 && Marker &&
-               &Marker->getSymbol() == LastLabel));
+  bool Own =
+      Site.Pointer && LastRead.Pointer == Site.Pointer && Follows &&
+      LastRead.Reg == Inst.getOperand(RegOp).getReg() && LastRead.Paired &&
+      (Labels == LastRead.Labels || (Labels == LastRead.Labels + 1 && Marker &&
+                                     &Marker->getSymbol() == LastLabel));
   switch (Site.Use) {
   case COFF::FusedUse::Test:
     Form.Type = Opcode == AArch64::CBNZX ? COFF::IMAGE_REL_LLVM_FUSED_TEST_NZ
@@ -291,14 +271,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   bool Tail = false;
   bool OnlyNext = std::exchange(OnlyNextReads, false);
   const MCSymbol *ReadOf = nullptr;
-  // A b directly after a branch of a short reach, with no label between,
-  // may be what that branch jumps over.
-  const MCFragment *Was = getCurrentFragment();
-  bool Jumped = Over.To && !Over.Jump && Was == Over.Next &&
-                !getCurFragSize() && Inst.getOpcode() == AArch64::B;
-  const MCSymbol *OverTo = Jumped ? Over.To : nullptr;
-  unsigned OverOp = Over.Op;
-  Over = {};
+  beginInstruction();
   scope_exit Emitted([&] {
     if (!MCII)
       return;
@@ -313,79 +286,73 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
         Part = dyn_cast<MCSpecifierExpr>(MO.getExpr());
     // The instruction directly after an adrp or such an add, with nothing
     // between them.
-    bool After = First.Frag && First.NextFrag == F && Code.size() >= 4 &&
-                 First.NextOffset == Code.size() - 4;
+    bool After = First.Frag && Follows && F == BeginFrag;
     bool Fold = false;
     // The instructions of a thread-local base site, all but its last still
     // to come, are the site's, which its own type states whole.
     bool InSite = SiteInsts > 1;
     uint16_t Stated = 0;
+    // The instruction's own field, at its start, where it holds a part of
+    // the address whose other part the one before held.
+    MCFixup *Low = !F->getFixups().empty() &&
+                           F->getFixups().back().getOffset() + 4 == Code.size()
+                       ? &F->getFixups().back()
+                       : nullptr;
+    MCValue A, B;
+    bool Same =
+        After && Low &&
+        First.Frag->getFixups()[First.Fixup].getValue()->evaluateAsRelocatable(
+            A, nullptr) &&
+        Low->getValue()->evaluateAsRelocatable(B, nullptr) && A.getAddSym() &&
+        A.getAddSym() == B.getAddSym() && !A.getSubSym() && !B.getSubSym() &&
+        A.getConstant() == B.getConstant();
     if (After && First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21) {
-      // add Xd, Xd, #lo12, or ldr Wd, ldrsw Xd or ldr Xd, [Xd, #lo12], of
-      // the low 12 bits of the offset that the adrp of Xd holds: the two
-      // may be one adr or literal load, which the adrp's type then states.
+      // add Xd, Xd, #lo12, or ldr Wd, ldrsw Xd or ldr Xd, [Xd, #lo12], of the
+      // address whose page the adrp of Xd holds: the two are one site, which
+      // may be one adr or literal load and which the adrp's type states
+      // whole, a load of a pointer that its type states a fused read as one.
       // A label between them is a way to the second alone, whose place in
       // its fragment the first's going would change.
       uint32_t Reg = First.Word & 31;
       uint32_t Op = (Word & ~0x3ffc00u) ^ (Reg << 5 | Reg);
-      bool Load = Op == 0xb9400000 || Op == 0xb9800000 || Op == 0xf9400000;
-      Fold = !InSite && First.Labels == Labels &&
-             (First.Word & 0x9f000000) == 0x90000000 && Reg != 31 &&
-             (Word >> 10 & 0xfff) << (Load ? Word >> 30 : 0) ==
-                 ((First.Word >> 29 & 3) | (First.Word >> 3 & 0xffc)) &&
-             (Op == 0x91000000 || Load);
-      Stated = COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
-               unsigned(Op == 0x91000000   ? COFF::FoldKind::Add
-                        : Op == 0xf9400000 ? COFF::FoldKind::LoadX
-                        : Op == 0xb9400000 ? COFF::FoldKind::LoadW
-                                           : COFF::FoldKind::LoadSW);
+      Fold = !InSite && First.Labels == Labels && Same && Reg != 31 &&
+             (Op == 0x91000000 || Op == 0xb9400000 || Op == 0xb9800000 ||
+              Op == 0xf9400000);
+      Stated =
+          COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD +
+          unsigned(Op == 0x91000000   ? COFF::FoldKind::Add
+                   : Op == 0xb9400000 ? COFF::FoldKind::LoadW
+                   : Op == 0xb9800000 ? COFF::FoldKind::LoadSW
+                   : COFF::getRelocFamily(getCOFFSiteType(Low->getKind())) ==
+                           COFF::IMAGE_REL_LLVM_FUSED_READ
+                       ? COFF::FoldKind::Read
+                       : COFF::FoldKind::LoadX);
     } else if (After && readsPartAlone(First.Type, First.Word, Word,
                                        First.OnlyNextReads)) {
       // After a high part the instruction holds the low part of the same
       // offset.
-      unsigned Low = First.Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A
-                         ? unsigned(AArch64::S_SECREL_LO12)
-                     : First.Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A
-                         ? unsigned(AArch64::S_TPREL_LO12_NC)
-                         : 0;
-      MCValue A, B;
-      Fold = !Low || (Part && Part->getSpecifier() == Low &&
-                      First.Part->evaluateAsRelocatable(A, nullptr) &&
-                      Part->getSubExpr()->evaluateAsRelocatable(B, nullptr) &&
-                      A.getAddSym() == B.getAddSym() && !A.getSubSym() &&
-                      !B.getSubSym() && A.getConstant() == B.getConstant());
+      unsigned LowPart = First.Type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A
+                             ? unsigned(AArch64::S_SECREL_LO12)
+                         : First.Type == COFF::IMAGE_REL_LLVM_TPOFF_HIGH12A
+                             ? unsigned(AArch64::S_TPREL_LO12_NC)
+                             : 0;
+      Fold = !LowPart || (Part && Part->getSpecifier() == LowPart && Same);
       Stated = COFF::getFoldType(First.Type);
     }
     if (Fold) {
       MCFixup &Field = First.Frag->getFixups()[First.Fixup];
       Field = MCFixup::create(Field.getOffset(), Field.getValue(), Stated,
                               Field.isPCRel());
+      if (First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21)
+        *Low = MCFixup::create(
+            Low->getOffset(), MCConstantExpr::create(0, getContext()), FK_NONE);
     }
-    unsigned Opc = Inst.getOpcode();
-    // A b that such a branch may jump over ends its fragment, as the
-    // branch did.
-    finishInstruction(Tail || Fold || (OverTo && getCurrentFragment() == Was),
-                      Fold ? First.Frag : nullptr);
-    int Op = Opc == AArch64::Bcc ? int(Inst.getOperand(0).getImm())
-             : Opc == AArch64::CBZW || Opc == AArch64::CBZX     ? 16
-             : Opc == AArch64::CBNZW || Opc == AArch64::CBNZX   ? 17
-             : Opc == AArch64::TBZW || Opc == AArch64::TBZX     ? 18
-             : Opc == AArch64::TBNZW || Opc == AArch64::TBNZX   ? 19
-                                                                : -1;
-    const MCOperand *To =
-        Op >= 0 ? &Inst.getOperand(Inst.getNumOperands() - 1) : nullptr;
-    auto *Ref = To && To->isExpr() ? dyn_cast<MCSymbolRefExpr>(To->getExpr())
-                                   : nullptr;
-    if (Ref)
-      Over = {&Ref->getSymbol(), unsigned(Op), nullptr, getCurrentFragment()};
-    else if (OverTo)
-      Over = {OverTo, OverOp, Was, getCurrentFragment()};
+    finishInstruction(Tail || Fold, Fold ? First.Frag : nullptr);
     bool Paired = Fold && First.Type == COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
     First = {};
     LastRead = {};
     if (ReadOf)
-      LastRead = {getCurrentFragment(),        getCurFragSize(), ReadOf,
-                  Inst.getOperand(0).getReg(), Paired,           Labels};
+      LastRead = {ReadOf, Inst.getOperand(0).getReg(), Paired, Labels};
     uint16_t Type = 0;
     if (Inst.getOpcode() == AArch64::ADRP)
       Type = COFF::IMAGE_REL_ARM64_PAGEBASE_REL21;
@@ -394,15 +361,7 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
         if (Part->getSpecifier() == Spec)
           Type = PartType;
     if (Type && !F->getFixups().empty())
-      First = {F,
-               Word,
-               Type,
-               F->getFixups().size() - 1,
-               getCurrentFragment(),
-               getCurFragSize(),
-               Part ? Part->getSubExpr() : nullptr,
-               OnlyNext,
-               Labels};
+      First = {F, Word, Type, F->getFixups().size() - 1, OnlyNext, Labels};
     // An adr, a 64-bit literal ldr and an adrp with an offset that the low
     // parts after it hold reach an import's address through the linker's
     // word of it: the word's adrp and ldr into their register, then an adr's
@@ -489,12 +448,16 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // On Windows Itanium and NT-POSIX the relocation type of a b states whether
   // the linker may delete it, which it may where no unwind frame covers it,
   // and an instruction of a thread-local base's site is the site's.
+  // A b that assembly states the branch before it jumps over is one branch
+  // with it.
+  unsigned Over = MCII ? takeJumpOver() : 0;
   unsigned Flags =
       (Inst.getOpcode() == AArch64::B && !getCurrentWinFrameInfo() &&
                STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()
            ? AArch64::TailBranchFlag
            : 0) |
-      (SiteInsts > 1 ? AArch64::InSiteFlag : 0);
+      (SiteInsts > 1 ? AArch64::InSiteFlag : 0) |
+      (Inst.getOpcode() == AArch64::B ? Over << AArch64::JumpOverShift : 0);
   if (Flags) {
     MCInst Flagged(Inst);
     Flagged.setFlags(Flags);
@@ -503,17 +466,9 @@ void AArch64WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   MCWinCOFFStreamer::emitInstruction(Inst, STI);
 }
 
-// A branch of a short reach over the b directly after it, to the label
-// directly after that, is one branch with it, of the opposite condition. A
-// label between the two is another way to the b. The label of a line is no
-// way to anything.
+// A label of a line is no way to anything.
 void AArch64WinCOFFStreamer::emitLabel(MCSymbol *Symbol, SMLoc Loc) {
   if (!LineLabel) {
-    if (!Over.Jump)
-      Over = {};
-    else if (Symbol == Over.To && getCurrentFragment() == Over.Next &&
-             !getCurFragSize())
-      getWriter().SpanJumpOps[Over.Jump] = COFF::SpanOpPair + Over.Op;
     ++Labels;
     LastLabel = Symbol;
   }
@@ -563,55 +518,8 @@ void AArch64WinCOFFStreamer::emitWindowsUnwindTables() {
 }
 
 void AArch64WinCOFFStreamer::finishImpl() {
-  // A fragment the linker may resize holds the most bytes it may take from
-  // it: the instruction of a fused read, of an adrp or an add that the next
-  // instruction makes needless, and of a b to another section that no
-  // unwind frame covers. A branch of a short reach, and a b that such a
-  // branch may jump over, is the linker's until its section's layout
-  // decides, and a b that neither is the assembler's again. A section whose
-  // only such fragments are those branches is no resizable one.
-  addMarkerSizes();
-  WinCOFFObjectWriter &W = getWriter();
-  for (MCSection &Sec : getAssembler()) {
-    if (!MCII || !Sec.isLinkerRelaxable() || !Sec.isText())
-      continue;
-    unsigned First = -1u;
-    bool Sites = false;
-    for (MCFragment &F : Sec) {
-      if (!F.isLinkerRelaxable())
-        continue;
-      unsigned Goes = F.getLinkerGoes(), Last = 0;
-      for (const MCFixup &Fixup : F.getFixups()) {
-        auto *SE = dyn_cast<MCSpecifierExpr>(Fixup.getValue());
-        MCValue To;
-        Last = Fixup.getKind();
-        if ((SE && SE->getSpecifier() == AArch64::S_FUSED_LO12) ||
-            COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_ARM64,
-                               getCOFFSiteType(Fixup.getKind()),
-                               COFF::RelocFlag::Resizes) ||
-            (Last == AArch64::fixup_aarch64_pcrel_tail26 &&
-             !(Fixup.getValue()->evaluateAsRelocatable(To, nullptr) &&
-               To.getAddSym() && To.getAddSym()->isInSection() &&
-               &To.getAddSym()->getSection() == &Sec)))
-          Goes += 4;
-      }
-      F.setLinkerSizes(Goes, F.getLinkerGrows());
-      bool Branch = Last == AArch64::fixup_aarch64_pcrel_branch19 ||
-                    Last == AArch64::fixup_aarch64_pcrel_branch14;
-      bool Jump = Last == AArch64::fixup_aarch64_pcrel_branch26 ||
-                  Last == AArch64::fixup_aarch64_pcrel_tail26;
-      if (Jump && !Goes && !W.SpanJumpOps.contains(&F)) {
-        F.setLinkerRelaxable(false);
-        continue;
-      }
-      Sites |= Goes || !(Branch || Jump);
-      First = std::min(First, F.getLayoutOrder());
-    }
-    if (!Sites)
-      for (MCFragment &F : Sec)
-        F.setLinkerRelaxable(false);
-    Sec.setFirstLinkerRelaxable(Sites ? First : -1u);
-  }
+  if (MCII)
+    getWriter().stateResizableCode();
   emitFrames();
   emitWindowsUnwindTables();
 

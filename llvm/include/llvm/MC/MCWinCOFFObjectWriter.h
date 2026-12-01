@@ -18,6 +18,7 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCFixup.h"
 #include "llvm/MC/MCObjectWriter.h"
+#include "llvm/Support/Alignment.h"
 #include <memory>
 
 namespace llvm {
@@ -25,6 +26,7 @@ namespace llvm {
 class MCAsmBackend;
 class MCContext;
 class MCFixup;
+class MCFragment;
 class MCValue;
 class raw_pwrite_stream;
 
@@ -138,36 +140,26 @@ public:
   /// States the field of \p Fixup in \p F as a span over \p Code.
   void addSpan(const MCFragment &F, const MCFixup &Fixup, const MCSection &Code,
                unsigned Kind, int64_t Operand = 0);
-  /// The COFF::SpanJump32 op of the jump that ends a fragment, where the
-  /// instruction does not state it: one with a one-byte distance only, and a
-  /// jmp that the jcc rel8 directly before it jumps over, the two being one
-  /// jump. A jmp through a pointer that such a jcc jumps over is here too,
-  /// and an ARM64 b that the branch of a short reach directly before it
-  /// jumps over, by SpanOpPair plus that branch's op.
-  DenseMap<const MCFragment *, unsigned> SpanJumpOps;
-
-  /// A jump that ends a fragment of a section the linker may resize, to a
-  /// point of that section: the distance its field holds; the bytes it loses
-  /// as its shortest form; the operand of its SpanJump32 span where the
-  /// linker chooses its form; the bits of the distance its shortest form
-  /// holds; whether it has that form; and whether it is the linker's
-  /// whatever its distance.
-  struct SectionJump {
-    MCFragment *F;
-    const MCSymbol *To;
-    int64_t Value, Own;
-    unsigned Operand, Reach;
-    bool Short, Always, Stated = false;
-  };
-  /// Decides, once the layout is done, which of a section's \p Jumps are the
-  /// linker's: one in its shortest form is final where it holds with every
-  /// site between it and its target at its longest and all padding the
-  /// linker redoes at its most, and one in a longer form where the shortest
-  /// would not hold with every site between at its shortest. A jump that is
-  /// the linker's counts as a site between the points of the others, so the
-  /// sites are the least fixed point. Adds the sizes of each such jump to
-  /// its fragment, and leaves the fragments of the rest the assembler's.
-  void stateJumps(MutableArrayRef<SectionJump> Jumps);
+  /// Before layout, of each code section the linker may resize: which
+  /// fragments are the linker's, by their sites' types, forms and markers,
+  /// and whether the section is resizable at all.
+  void stateResizableCode();
+  /// States \p Fixup of \p F, a PC-relative field to \p Target that the
+  /// assembler resolved in a section the linker resizes, as a span: a jump's
+  /// always, any other where the distance may change, of the kind its
+  /// relocation type has.
+  void stateField(const MCFragment &F, const MCFixup &Fixup,
+                  const MCValue &Target);
+  /// The operand of the span of each padding the linker redoes.
+  DenseMap<const MCFragment *, uint32_t> Paddings;
+  /// States the padding of \p F, an alignment to \p A, for the linker to
+  /// redo, of no-operations of at most \p Nop bytes or 0 for zeros, and of
+  /// mode \p Mode (COFF::SpanPad).
+  void stateAlign(MCFragment &F, Align A, unsigned Nop, unsigned Mode);
+  /// Where \p F follows the first fragment the linker resizes, states its
+  /// padding, \p Size, of no-operations of \p MinNop to \p Nop bytes, the most
+  /// bytes to skip its mode, 0 for any.
+  bool relaxAlign(MCFragment &F, unsigned &Size, unsigned MinNop, unsigned Nop);
 
   /// Of a section with loops that a cache line keeps: the places 0, 16, 32
   /// and 48 bytes into a line (bits 0 to 3) the assembler bars it from, and
@@ -184,9 +176,8 @@ public:
   /// Sections with a value that depends on their layout and that no
   /// relocation states, which the linker may not resize.
   SmallPtrSet<const MCSection *, 0> FixedSizeSections;
-  /// Whether the linker may not resize \p Sec, which it otherwise may, as
-  /// far as is known before layout or, with \p Laid, after it.
-  bool keepsSize(const MCSection &Sec, bool Laid) const;
+  /// Whether the linker may not resize \p Sec, which it otherwise may.
+  bool keepsSize(const MCSection &Sec) const;
 
   WinCOFFObjectWriter(std::unique_ptr<MCWinCOFFObjectTargetWriter> MOTW,
                       raw_pwrite_stream &OS);

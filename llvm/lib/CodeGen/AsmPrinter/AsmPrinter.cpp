@@ -2303,6 +2303,18 @@ void AsmPrinter::emitFunctionBody() {
         if (FusedSite Site = FusedSites.lookup(&MI);
             Site.ValueOnly && (!Site.Load || Site.Load == &MI))
           OutStreamer->emitCOFFSiteFact(Site.ValueOnly, 0);
+        // A jump that the conditional branch before it jumps over, to the
+        // block after it in its section, is one jump with it.
+        if (MI.isBarrier() && (MI.isBranch() || MI.isCall()) &&
+            TM.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()) {
+          const MachineInstr &Prev = *prev_nodbg(MI.getIterator(), MBB.instr_begin());
+          const MachineBasicBlock *Next = MBB.getNextNode();
+          if (Prev.isConditionalBranch() && Next && !Next->isBeginSection() &&
+              any_of(Prev.operands(), [&](const MachineOperand &MO) {
+                return MO.isMBB() && MO.getMBB() == Next;
+              }))
+            OutStreamer->emitCOFFSiteFact(COFF::SiteFactJumpOver, 0);
+        }
         emitInstruction(&MI);
 
         auto CountInstruction = [&](const MachineInstr &MI) {

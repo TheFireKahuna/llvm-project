@@ -68,7 +68,8 @@ protected: // Can only create subclasses.
   MCSymbol *PCRelTemp = nullptr;
 
   /// A label difference the linker may change is a fixup, in DWARF line and
-  /// CFA programs and LEB128 values, for a target that states such spans.
+  /// CFA programs and LEB128 values, for a target that states such spans, and
+  /// a PC-relative field resolved across code the linker resizes is one.
   bool StatesLayoutDeltas = false;
 
   /// Implement relaxDwarfLineAddr for a linker relaxation target: encode an

@@ -2647,34 +2647,44 @@ void COFFDumper::printCOFFLinkRecords() {
                                   Target);
                   }
                   uint64_t Offset = 0;
+                  uint16_t Machine = Obj->getMachine();
+                  bool AMD64 = Machine == COFF::IMAGE_FILE_MACHINE_AMD64;
                   for (uint64_t Count = Data.getULEB128(C); C && Count;
                        --Count) {
                     uint64_t Head = Data.getULEB128(C);
                     unsigned SpanKind = Head & 15;
                     Offset += Head >> 4;
-                    int64_t Operand =
-                        SpanKind == COFF::SpanAddend32 ? Data.getSLEB128(C)
-                        : SpanKind >= COFF::SpanData ||
-                                SpanKind == COFF::SpanJump32
-                            ? Data.getULEB128(C)
-                            : 0;
+                    int64_t Operand = SpanKind == COFF::SpanAddend32
+                                          ? Data.getSLEB128(C)
+                                      : COFF::hasSpanOperand(Machine, SpanKind)
+                                          ? Data.getULEB128(C)
+                                          : 0;
                     if (!C)
                       break;
                     raw_ostream &OS = W.startLine();
                     OS << format_hex(Offset, 1, /*Upper=*/true);
+                    // The last kind is padding in a section's own list.
                     if (SpanKind == COFF::SpanAddend32)
-                      OS << " ADDEND32 " << Operand << "\n";
+                      OS << (Target ? " ADDEND32 " : " PAD ") << Operand
+                         << "\n";
                     else if (SpanKind >= COFF::SpanData)
                       OS << ' '
-                         << Obj->getRelocationTypeName(COFF::getSpanType(
-                                Obj->getMachine(), SpanKind))
+                         << Obj->getRelocationTypeName(
+                                COFF::getSpanType(Machine, SpanKind))
                          << format(" 0x%" PRIX64 "\n", Operand);
-                    else if (SpanKind == COFF::SpanJump32)
-                      OS << " JUMP32 " << Operand << "\n";
+                    else if (SpanKind == COFF::SpanJump32 ||
+                             (AMD64 && SpanKind == COFF::SpanJump8))
+                      OS << (SpanKind ? " JUMP " : " JUMP8 ") << Operand
+                         << "\n";
+                    else if (!AMD64)
+                      OS << (SpanKind == COFF::SpanJump8  ? " BL\n"
+                             : SpanKind == COFF::SpanBack ? " BACK\n"
+                             : SpanKind == 3              ? " ADR\n"
+                                                          : " LITERAL\n");
                     else if (SpanKind > COFF::SpanRel32)
                       OS << " REL32_" << SpanKind - COFF::SpanRel32 << "\n";
                     else
-                      OS << (SpanKind ? " REL32\n" : " REL8\n");
+                      OS << " REL32\n";
                   }
                 }
                 return C.takeError();

@@ -360,11 +360,23 @@ bool BranchRelaxation::isBlockInRange(const MachineInstr &MI,
   int64_t DestOffset = BlockInfo[DestBB.getNumber()].Offset;
 
   const MachineBasicBlock *SrcBB = MI.getParent();
+  bool Away = SrcBB->getSectionID() != DestBB.getSectionID();
+  // On Windows Itanium and NT-POSIX the linker forms a branch to the cold part
+  // of a function whose hot part is a section of its own, through the
+  // trampoline this pass would place at the hot part's end where the cold
+  // part lies out of reach.
+  if (Away && DestBB.getSectionID() == MBBSectionID::ColdSectionID &&
+      TrampolineInsertionPoint &&
+      TM->getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment() &&
+      (TM->getFunctionSections() || MF->getFunction().hasComdat())) {
+    const BasicBlockInfo &End =
+        BlockInfo[TrampolineInsertionPoint->getNumber()];
+    DestOffset = End.Offset + End.Size;
+    Away = false;
+  }
 
-  if (TII->isBranchOffsetInRange(MI.getOpcode(),
-                                 SrcBB->getSectionID() != DestBB.getSectionID()
-                                     ? TM->getMaxCodeSize()
-                                     : DestOffset - BrOffset))
+  if (TII->isBranchOffsetInRange(MI.getOpcode(), Away ? TM->getMaxCodeSize()
+                                                      : DestOffset - BrOffset))
     return true;
 
   LLVM_DEBUG(dbgs() << "Out of range branch to destination "

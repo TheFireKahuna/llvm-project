@@ -51,8 +51,9 @@ TEST(COFFRelocTest, NamesAndMarkers) {
             "IMAGE_REL_LLVM_LOGIMM");
   EXPECT_EQ(getLLVMRelocName(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_LOGIMM),
             "");
-  EXPECT_EQ(getLLVMRelocType(IMAGE_FILE_MACHINE_AMD64, "IMAGE_REL_LLVM_ALIGN"),
-            IMAGE_REL_LLVM_ALIGN);
+  EXPECT_EQ(
+      getLLVMRelocType(IMAGE_FILE_MACHINE_AMD64, "IMAGE_REL_LLVM_TLS_BASE"),
+      IMAGE_REL_LLVM_TLS_BASE);
   EXPECT_EQ(getLLVMRelocType(IMAGE_FILE_MACHINE_AMD64, "IMAGE_REL_AMD64_REL32"),
             0);
   // A marker is one number on every machine, which its row gives its use.
@@ -175,30 +176,33 @@ TEST(COFFRelocTest, JumpPrefixes) {
   EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_ARM64, Jump));
 }
 
-// A site's fewest and most bytes in any link: a short jmp the linker may
-// widen, a long jcc it may narrow, a jcc rel8 over a jmp that the two are one
-// inverted jcc of, a loop that widens to its dec and jnz or, live, to two
-// jumps more, a call through a pointer, a place that takes a call, and a
-// native field, which no link resizes.
-TEST(COFFRelocTest, SiteSizes) {
+// The bytes a jump's number states before its field, short and long: a jmp,
+// a jcc, the jcc of a pair as one jcc of the opposite condition, and a loop
+// that counts in ecx, which out of reach is its dec and a jnz where the flags
+// are dead and else itself over two jmps.
+TEST(COFFRelocTest, JumpBytes) {
   struct {
-    uint16_t Type;
-    unsigned Shortest, Longest;
-  } Sites[] = {
-      {IMAGE_REL_LLVM_SPAN_JUMP + BranchOpJmp + SpanOpsAMD64, 2, 5},
-      {IMAGE_REL_LLVM_SPAN_JUMP + BranchOpJcc + 4, 2, 6},
-      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpJccOverJmp + 5 + SpanOpsAMD64, 2, 6},
-      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpLoopDead, 2, 9},
-      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpLoop + 7, 3, 10},
-      {IMAGE_REL_LLVM_SPAN_JUMP + SpanOpLoopDead + 3, 3, 8},
-      {IMAGE_REL_LLVM_MEM_CALL, 5, 6},
-      {IMAGE_REL_LLVM_INSERT, 0, 5},
-      {IMAGE_REL_AMD64_REL32, 4, 4},
+    unsigned M;
+    bool Long;
+    std::vector<uint8_t> Bytes;
+  } Jumps[] = {
+      {makeJump(JumpShape::Jmp, 0, JumpTail), false, {0xeb}},
+      {makeJump(JumpShape::Jmp, 0), true, {0xe9}},
+      {makeJump(JumpShape::Flags, 5), false, {0x75}},
+      {makeJump(JumpShape::Flags, 5), true, {0x0f, 0x85}},
+      {makeJump(JumpShape::Flags, 5, JumpOver), false, {0x74}},
+      {makeJump(JumpShape::Count, 2, JumpFlagsDead), true,
+       {0x48, 0xff, 0xc9, 0x0f, 0x85}},
+      {makeJump(JumpShape::Count, 4, JumpFlagsDead), true,
+       {0x85, 0xc9, 0x0f, 0x84}},
+      {makeJump(JumpShape::Count, 4), false, {0x67, 0xe3}},
+      {makeJump(JumpShape::Count, 7), true,
+       {0x67, 0xe2, 0x02, 0xeb, 0x05, 0xe9}},
   };
-  for (const auto &Site : Sites) {
-    SiteExtent E = getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Site.Type);
-    EXPECT_EQ(E.Shortest, Site.Shortest) << Site.Type;
-    EXPECT_EQ(E.Longest, Site.Longest) << Site.Type;
+  for (const auto &J : Jumps) {
+    uint8_t Out[8];
+    unsigned N = getJumpBytes(J.M, J.Long, Out);
+    EXPECT_EQ(std::vector<uint8_t>(Out, Out + N), J.Bytes) << J.M;
   }
 }
 
@@ -247,19 +251,26 @@ TEST(COFFRelocTest, Families) {
   EXPECT_TRUE(relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, Lea));
   EXPECT_FALSE(
       relocationMayResizeCode(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_LEA));
-  // A jump states whether it is a jmp, a jcc and of which condition, or a
-  // call.
-  BranchOp Jne = getBranchOp(IMAGE_REL_LLVM_JUMP32 + BranchOpJcc + 5);
-  EXPECT_TRUE(Jne.IsJcc);
-  EXPECT_EQ(Jne.Cond, 5);
-  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64,
-                          IMAGE_REL_LLVM_JUMP32 + BranchOpJcc + 5)
-                .Before,
-            2);
-  EXPECT_TRUE(getBranchOp(IMAGE_REL_LLVM_BRANCH32 + BranchOpCall).IsCall);
-  EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_BRANCH32 + 17).IsCall);
-  EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_BRANCH32 + 17).IsJcc);
-  EXPECT_FALSE(getBranchOp(IMAGE_REL_LLVM_JUMP8).IsJcc);
+  // A jump states its shape and condition, and its field follows from its
+  // width on AMD64 and from its shape on ARM64, a pair's being its b's.
+  unsigned Jne = makeJump(JumpShape::Flags, 5);
+  EXPECT_EQ(getJump(Jne).Shape, JumpShape::Flags);
+  EXPECT_EQ(getJump(Jne).Cond, 5);
+  EXPECT_EQ(
+      getSiteExtent(IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_LLVM_JUMP + Jne).Before,
+      2);
+  EXPECT_EQ(getJumpField(IMAGE_FILE_MACHINE_AMD64, Jne | JumpShort),
+            RelocField::S8);
+  EXPECT_EQ(getJumpField(IMAGE_FILE_MACHINE_ARM64, makeJump(JumpShape::Bit, 1)),
+            RelocField::Br14);
+  EXPECT_EQ(getJumpField(IMAGE_FILE_MACHINE_ARM64,
+                         makeJump(JumpShape::CmpImm, 0, JumpNoInverse)),
+            RelocField::Br9);
+  EXPECT_EQ(getJumpField(IMAGE_FILE_MACHINE_ARM64,
+                         makeJump(JumpShape::Reg, 0, JumpOver)),
+            RelocField::Br26);
+  EXPECT_FALSE(
+      getRelocRow(IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_LLVM_JUMP + JumpShort));
   // REL32_INSN: the bytes before and after, the read and the stack pointer.
   uint16_t Insn = makeRel32Insn(4, 4, getRel32ReadCode(16), true);
   EXPECT_EQ(getSiteField(Insn, SiteField::Before), 4u);
@@ -312,21 +323,38 @@ TEST(COFFRelocTest, Families) {
 
 // What a fused index's fact states of a record chain.
 TEST(COFFRelocTest, IndexFacts) {
-  EXPECT_EQ(getIndexSite(0).Step, ChainStep::Place);
-  EXPECT_EQ(getIndexSite(0 | 1 << SiteFactIndexStepShift).Step,
-            ChainStep::Form);
-  EXPECT_EQ(getIndexSite(SiteFactIndexPlace).Step, ChainStep::Base);
-  EXPECT_EQ(getIndexSite(SiteFactIndexBase | 2 << SiteFactIndexStepShift).Step,
+  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64, 0).Step, ChainStep::Place);
+  EXPECT_EQ(
+      getIndexSite(IMAGE_FILE_MACHINE_ARM64, 0 | 1 << SiteFactIndexStepShift)
+          .Step,
+      ChainStep::Form);
+  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64, SiteFactIndexPlace).Step,
+            ChainStep::Base);
+  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64,
+                         SiteFactIndexBase | 2 << SiteFactIndexStepShift)
+                .Step,
             ChainStep::Select);
-  EXPECT_EQ(getIndexSite(SiteFactIndexWide).Step, ChainStep::Rotate);
-  EXPECT_EQ(getIndexSite(SiteFactIndexKey | 1 << SiteFactIndexStepShift).Step,
+  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64, SiteFactIndexWide).Step,
+            ChainStep::Rotate);
+  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64,
+                         SiteFactIndexKey | 1 << SiteFactIndexStepShift)
+                .Step,
             ChainStep::Decode);
-  EXPECT_EQ(getIndexSite(SiteFactIndexWide | 3 << SiteFactIndexStepShift).Step,
+  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64,
+                         SiteFactIndexWide | 3 << SiteFactIndexStepShift)
+                .Step,
             ChainStep::Second);
-  IndexSite Offset = getIndexSite(8 | SiteFactViaFirst);
+  IndexSite Offset =
+      getIndexSite(IMAGE_FILE_MACHINE_ARM64, 8 | SiteFactViaFirst);
   EXPECT_EQ(Offset.Step, ChainStep::None);
   EXPECT_EQ(Offset.Word, 8);
   EXPECT_TRUE(Offset.ViaFirst);
+  // On AMD64 a select writes its first arm's register, whatever the bits say.
+  IndexSite Select = getIndexSite(
+      IMAGE_FILE_MACHINE_AMD64,
+      SiteFactIndexBase | 2 << SiteFactIndexStepShift | SiteFactIndexSecondArm);
+  EXPECT_TRUE(Select.FirstArm);
+  EXPECT_FALSE(Select.SecondArm);
   ThreadPointerSite T = getThreadPointerSite(makeThreadPointerSite({14, 300}));
   EXPECT_EQ(T.Reg, 14);
   EXPECT_EQ(T.Form, 300);

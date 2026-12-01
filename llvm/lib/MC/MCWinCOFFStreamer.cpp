@@ -169,11 +169,10 @@ void MCWinCOFFStreamer::emitLabel(MCSymbol *S, SMLoc Loc) {
   MCObjectStreamer::emitLabel(Symbol, Loc);
 }
 
-void MCWinCOFFStreamer::emitCVLocDirective(unsigned FunctionId,
-                                           unsigned FileNo, unsigned Line,
-                                           unsigned Column, bool PrologueEnd,
-                                           bool IsStmt, StringRef FileName,
-                                           SMLoc Loc) {
+void MCWinCOFFStreamer::emitCVLocDirective(unsigned FunctionId, unsigned FileNo,
+                                           unsigned Line, unsigned Column,
+                                           bool PrologueEnd, bool IsStmt,
+                                           StringRef FileName, SMLoc Loc) {
   SaveAndRestore InLine(LineLabel, true);
   MCObjectStreamer::emitCVLocDirective(FunctionId, FileNo, Line, Column,
                                        PrologueEnd, IsStmt, FileName, Loc);
@@ -333,7 +332,7 @@ void MCWinCOFFStreamer::emitCOFFLinkFact(const MCSymbol *Symbol, uint64_t Tag,
 }
 
 void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
-  // Three facts the assembler states in what it writes of the next
+  // Four facts the assembler states in what it writes of the next
   // instruction.
   if (Fact == COFF::SiteFactOnlyNextReads) {
     OnlyNextReads = true;
@@ -341,6 +340,10 @@ void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
   }
   if (Fact == COFF::SiteFactDead) {
     Dead = Value;
+    return;
+  }
+  if (Fact == COFF::SiteFactJumpOver) {
+    JumpsOver = true;
     return;
   }
   if (Fact == COFF::SiteFactIndexedRead) {
@@ -604,33 +607,34 @@ void MCWinCOFFStreamer::endResizableCode(MCFragment *From) {
   newFragment();
 }
 
+void MCWinCOFFStreamer::beginInstruction() {
+  BeginFrag = getCurrentFragment();
+  Follows = getInstEnd() == std::pair(BeginFrag, getCurFragSize());
+}
+
 void MCWinCOFFStreamer::finishInstruction(bool Resizable, MCFragment *From) {
   if (SiteInsts && !--SiteInsts)
     Resizable = true;
   if (Resizable)
     endResizableCode(From);
-}
-
-void MCWinCOFFStreamer::addMarkerSizes() {
-  uint16_t Machine = getMachine(getContext());
-  for (const auto &Reloc : getAssembler().getRelocDirectives()) {
-    MCValue At, Value;
-    if (!MCII || !mc::isRelocRelocation(Reloc.Kind) ||
-        !Reloc.Offset.evaluateAsRelocatable(At, nullptr) || !At.getAddSym() ||
-        At.getConstant() || !At.getAddSym()->getFragment() ||
-        !Reloc.Expr->evaluateAsRelocatable(Value, nullptr))
-      continue;
-    MCFragment &F = *At.getAddSym()->getFragment();
-    uint16_t Type = getCOFFRelocType(Reloc.Kind);
-    if (COFF::getRelocFamilyIndex(Type) >= 0)
-      Type += Value.getConstant();
-    COFF::SiteExtent Site =
-        COFF::getSiteExtent(Machine, Type, Value.getConstant());
-    F.setLinkerSizes(F.getLinkerGoes() + Site.Before + Site.After -
-                         Site.Shortest,
-                     F.getLinkerGrows() + Site.Longest - Site.Before -
-                         Site.After);
+  // A jump ends its fragment, and is the last fixup the instruction emitted.
+  // A conditional one may be one jump with a jmp or b directly after it: on
+  // AMD64 a jcc rel8, whose two bytes the linker deletes.
+  const MCFixup *Last = nullptr;
+  for (MCFragment *F = BeginFrag; F != getCurrentFragment(); F = F->getNext()) {
+    ArrayRef<MCFixup> Fixups =
+        F->getVarFixups().empty() ? F->getFixups() : F->getVarFixups();
+    if (!Fixups.empty())
+      Last = &Fixups.back();
   }
+  uint16_t Type = Last ? getCOFFSiteType(Last->getKind()) : 0;
+  COFF::Jump J = COFF::getJump(Type - COFF::IMAGE_REL_LLVM_JUMP);
+  PrevJump = COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_JUMP &&
+                     J.Inverts && !J.Over &&
+                     (J.Short || getMachine(getContext()) !=
+                                     COFF::IMAGE_FILE_MACHINE_AMD64)
+                 ? Type - COFF::IMAGE_REL_LLVM_JUMP
+                 : 0;
 }
 
 void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
@@ -907,9 +911,45 @@ void MCWinCOFFStreamer::finishImpl() {
     switchSection(Asm.getContext().getCOFFSection(".llvm.call-graph-profile",
                                                   COFF::IMAGE_SCN_LNK_REMOVE));
   }
+  // An exception table whose LEB128 fields measure code the linker resizes
+  // is a section it resizes too: each LEB128 of it is the linker's, so that
+  // its own lengths are spans, and the padding after the first, which the
+  // linker redoes, is stated.
+  for (MCSection &Sec : Asm) {
+    if (!MCII || Sec.getName() != ".xdata")
+      continue;
+    bool Lists = false;
+    for (const MCFragment &F : Sec) {
+      MCValue Value;
+      const MCSymbol *A =
+          F.getKind() == MCFragment::FT_LEB &&
+                  F.getLEBValue().evaluateAsRelocatable(Value, nullptr)
+              ? Value.getAddSym()
+              : nullptr;
+      Lists |= A && A->isInSection() && A->getSection().isLinkerRelaxable() &&
+               A->getSection().isText();
+    }
+    if (!Lists)
+      continue;
+    for (MCFragment &F : Sec) {
+      if (F.getKind() == MCFragment::FT_LEB) {
+        if (!Sec.isLinkerRelaxable())
+          Sec.setFirstLinkerRelaxable(F.getLayoutOrder());
+        F.setLinkerRelaxable();
+      } else if (F.getKind() == MCFragment::FT_Align &&
+                 Sec.isLinkerRelaxable() && !F.hasAlignEmitNops() &&
+                 !F.getAlignFill()) {
+        unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
+                               ? F.getAlignMaxBytesToEmit()
+                               : 0;
+        if (isUInt<12>(MaxSkip))
+          getWriter().stateAlign(F, F.getAlignment(), 0, MaxSkip);
+      }
+    }
+  }
   // A section the linker may not resize is laid out as one.
   for (MCSection &Sec : Asm)
-    if (getWriter().keepsSize(Sec, false))
+    if (getWriter().keepsSize(Sec))
       Sec.setFirstLinkerRelaxable(-1u);
 
   MCObjectStreamer::finishImpl();

@@ -129,6 +129,10 @@ void MCAsmBackend::maybeAddReloc(const MCFragment &F, const MCFixup &Fixup,
                                  bool IsResolved) {
   if (!IsResolved)
     Asm->getWriter().recordRelocation(F, Fixup, Target, Value);
+  else if (StatesLayoutDeltas && Fixup.isPCRel() &&
+           F.getParent()->isLinkerRelaxable())
+    static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
+        .stateField(F, Fixup, Target);
 }
 
 bool MCAsmBackend::isPCRelFixupResolved(const MCSymbol *SymA,

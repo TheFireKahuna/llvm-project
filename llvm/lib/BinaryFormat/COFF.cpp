@@ -121,6 +121,8 @@ constexpr COFF::detail::FieldBits COFF::detail::FieldsBits[] = {
     {4, 2, 2, true, false, {{0, 26}}},                    // Br26
     {4, 2, 2, true, false, {{5, 19}}},                    // Br19
     {4, 2, 2, true, false, {{5, 14}}},                    // Br14
+    {4, 2, 2, true, false, {{5, 9}}},                     // Br9
+    {0, 0, 0, false, false, {}},                          // Back16
     {4, 0, 0, false, false, {{5, 16}}},                   // Movw16
     {0, 0, 0, false, false, {}},                          // LogImm
     {4, 1, 0, true, false,

@@ -39,6 +39,8 @@ public:
     CurSymbol = nullptr;
     FusedSite.Offset = Behind.Offset = nullptr;
     DerivedSites.clear();
+    PrevJump = 0;
+    JumpsOver = false;
     OnlyNextReads = false;
     Dead = 0;
     MarkerCount = 0;
@@ -167,15 +169,25 @@ protected:
   /// assembler resolves no distance across it; with padding between, the code
   /// begins in \p From.
   void endResizableCode(MCFragment *From = nullptr);
-  /// A target calls this once it has emitted an instruction, which began in
-  /// \p From. \p Resizable says that the linker may resize it or the site it
-  /// ends.
+  /// Where the current instruction began, and whether it directly follows
+  /// the last.
+  MCFragment *BeginFrag = nullptr;
+  bool Follows = false;
+  /// The JUMP number of the last instruction where it is a conditional jump
+  /// that a jmp or b after it may be one jump with, and whether assembly
+  /// stated COFF::SiteFactJumpOver of the next instruction.
+  unsigned PrevJump = 0;
+  bool JumpsOver = false;
+  /// The JUMP number of the conditional that the jmp or b emitted next is one
+  /// jump with, as assembly stated, or 0.
+  unsigned takeJumpOver() {
+    return std::exchange(JumpsOver, false) && Follows ? PrevJump : 0;
+  }
+  /// A target calls this before it emits an instruction, and
+  /// finishInstruction once it has. \p Resizable says that the linker may
+  /// resize the instruction or the site it ends, which began in \p From.
+  void beginInstruction();
   void finishInstruction(bool Resizable, MCFragment *From = nullptr);
-  /// Gives the fragment of each marker that .reloc states the bytes the
-  /// linker may take from and add to its site, which is the instruction the
-  /// marker marks and ends the fragment: .reloc places the marker itself
-  /// only once the layout is done.
-  void addMarkerSizes();
 
   /// A piece of a SiteForms entry: a COFF::SiteFormPiece, its operand (a
   /// field's displacement, a count, or a relocation type) and its bytes.

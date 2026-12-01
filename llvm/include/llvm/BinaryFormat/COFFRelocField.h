@@ -122,6 +122,8 @@ inline int64_t readRelocField(RelocField F, ArrayRef<uint8_t> Field) {
     return SignExtend64<7>(Insn >> 15) *
            (int64_t(1) << detail::getPairScale(Insn));
   }
+  case RelocField::Back16:
+    return -int64_t(support::endian::read32le(Field.data()) >> 5 & 0xffff) * 4;
   default:
     break;
   }
@@ -169,6 +171,9 @@ inline bool relocFieldFits(RelocField F, int64_t V, ArrayRef<uint8_t> Field,
     Aligned = !(V & ((1 << Scale) - 1));
     return isInt<7>(V >> Scale);
   }
+  case RelocField::Back16:
+    Aligned = !(V & 3);
+    return V <= 0 && isUInt<16>(-V >> 2);
   case RelocField::LogImm: {
     uint64_t Imm;
     return AArch64_AM::processLogicalImmediate(
@@ -211,6 +216,11 @@ inline void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
                                       ((V >> Scale) & 0x7f) << 15);
     return;
   }
+  case RelocField::Back16:
+    support::endian::write32le(
+        P, (support::endian::read32le(P) & ~(0xffffu << 5)) | (-V >> 2 & 0xffff)
+                                                                  << 5);
+    return;
   case RelocField::LogImm: {
     uint32_t Insn = support::endian::read32le(P);
     uint64_t Imm = 0;
@@ -242,7 +252,7 @@ inline void writeRelocField(RelocField F, MutableArrayRef<uint8_t> Field,
 /// with no field.
 inline unsigned getRelocFieldSize(RelocField F) {
   if (F == RelocField::Imm12Ldr || F == RelocField::LogImm ||
-      F == RelocField::Pair7)
+      F == RelocField::Pair7 || F == RelocField::Back16)
     return 4;
   return detail::FieldsBits[size_t(F)].Bytes;
 }
@@ -254,6 +264,7 @@ inline unsigned getBranchReach(RelocField F) {
   case RelocField::Br26:
   case RelocField::Br19:
   case RelocField::Br14:
+  case RelocField::Br9:
   case RelocField::ThumbBr20:
   case RelocField::ThumbBr24: {
     const detail::FieldBits &B = detail::FieldsBits[size_t(F)];
@@ -291,10 +302,11 @@ enum class RelocFit : uint8_t { Fits, OutOfRange, Misaligned, BadInstruction };
 inline RelocFit applyReloc(const RelocRow &Row, uint16_t Type,
                            MutableArrayRef<uint8_t> Field, int64_t S, int64_t P,
                            uint64_t ImageBase = 0) {
-  if (!detail::hasFieldInstructions(Row.Field, Field))
+  RelocField F = getRelocField(Row, Type);
+  if (!detail::hasFieldInstructions(F, Field))
     return RelocFit::BadInstruction;
   int64_t V =
-      S + (Row.has(RelocFlag::NoAddend) ? 0 : readRelocField(Row.Field, Field));
+      S + (Row.has(RelocFlag::NoAddend) ? 0 : readRelocField(F, Field));
   switch (Row.Expr) {
   case RelocExpr::VA:
     V += ImageBase;
@@ -303,7 +315,7 @@ inline RelocFit applyReloc(const RelocRow &Row, uint16_t Type,
     V -= P;
     break;
   case RelocExpr::PCEnd:
-    V -= P + getRelocFieldSize(Row.Field) + getRelocK(Row, Type);
+    V -= P + getRelocFieldSize(F) + getRelocK(Row, Type);
     break;
   case RelocExpr::Page:
     V = (V >> 12) - (P >> 12);
@@ -325,8 +337,8 @@ inline RelocFit applyReloc(const RelocRow &Row, uint16_t Type,
     break;
   }
   bool Aligned;
-  bool Fits = relocFieldFits(Row.Field, V, Field, Aligned);
-  writeRelocField(Row.Field, Field, V);
+  bool Fits = relocFieldFits(F, V, Field, Aligned);
+  writeRelocField(F, Field, V);
   return !Aligned                            ? RelocFit::Misaligned
          : Fits || Row.has(RelocFlag::Wraps) ? RelocFit::Fits
                                              : RelocFit::OutOfRange;

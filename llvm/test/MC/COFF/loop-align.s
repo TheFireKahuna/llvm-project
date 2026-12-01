@@ -11,9 +11,6 @@
 // RUN:   --defsym ERR=1 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
 // RUN: not llvm-mc -triple x86_64-unknown-windows-itanium -filetype=obj \
 // RUN:   --defsym ERR=2 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR2
-// RUN: not llvm-mc -triple x86_64-unknown-windows-itanium -filetype=obj \
-// RUN:   -x86-align-branch-boundary=32 -x86-align-branch=jcc+fused \
-// RUN:   --defsym ERR=3 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR3
 
 // A .p2align of code names, as its fourth operand, the end of the loop that
 // begins after it. In an x86-64 Windows Itanium object a loop of at most 32
@@ -127,15 +124,11 @@
 // DIS:       c9: nopl
 // DIS:       da: jne 0xd0
 
-// ERR: [[#@LINE+28]]:25: error: only a .p2align of code without a fill value takes the end of a loop
-// ERR: [[#@LINE+28]]:21: error: only a .p2align of code without a fill value takes the end of a loop
+// ERR: [[#@LINE+24]]:25: error: only a .p2align of code without a fill value takes the end of a loop
+// ERR: [[#@LINE+24]]:21: error: only a .p2align of code without a fill value takes the end of a loop
 // ERR2: error: .p2align loop end symbol '.Lbefore' must follow it in the current section
 // ERR2: error: .p2align loop end symbol 'a' must follow it in the current section
 // ERR2: error: .p2align loop end symbol 'undefined' must follow it in the current section
-// Padding before a branch that what follows it makes unstatable shows only
-// after layout that a section is not resized, once its loops behind a site
-// were laid out for the linker to keep.
-// ERR3: error: a line cannot keep a loop behind a resizable site in '.text$x', which its layout leaves fixed
 
 .macro loop name, before, size
   .rept \before
@@ -157,22 +150,6 @@
 .if ERR == 1
   .p2align 4, 0x90, 10, .Lbefore
   .balign 16, , 10, .Lbefore
-.elseif ERR == 3
-  .section .text$x,"xr"
-  movq __imp_g@FUSED(%rip), %rax
-  .p2align 4, , 10, .Lx_end
-.Lx:
-  .rept 10
-  nop
-  .endr
-  jmp .Lx
-.Lx_end:
-  movq %rax, %rcx
-  cmpq %rax, %rcx
-  .fill 30, 1, 0x90
-  je .Ly
-.Ly:
-  ret
 .else
   nop
   .p2align 4, , 10, .Lbefore

@@ -9,14 +9,14 @@
 
 ; Compiled code states what the linker may resize. eh's section, with a call
 ; through an import pointer, is listed, and so is its cold section, where its
-; handler makes one; leaf's is not. On AArch64 eh's table
+; handler makes one; leaf's is not. The exception table, whose LEB128 fields
+; measure that code, is resizable too. On AArch64 eh's table
 ; of call sites is spans from a label at its start, which .pdata names; its
 ; unwind data is not packed, and its length is SSPAN_WORDS18 from that label.
 ; On x86-64 the section states its spans: the table's values and its
 ; epilogue's distance have no relocation and no label, but for the start of
-; its pads, the cold section's, and .pdata names the section's symbol. The
-; exception table, whose LEB128 fields measure that code, is resizable too,
-; and its padding after them is an ALIGN.
+; its pads, the cold section's, and .pdata names the section's symbol; the
+; exception table's padding after its LEB128 fields is an ALIGN.
 
 ; CHECK:      Section ({{[0-9]+}}) .xdata {
 ; A64-NEXT:     IMAGE_REL_LLVM_SSPAN_WORDS18 $L
@@ -32,7 +32,7 @@
 ; CHECK:        Kind: Sections (0x2)
 ; CHECK-NEXT:   ResizableSection: .text
 ; CHECK-NEXT:   ResizableSection: .text$split
-; X64-NEXT:     ResizableSection: .xdata
+; CHECK-NEXT:   ResizableSection: .xdata
 ; CHECK-NEXT: }
 ; X64:          Kind: Spans (0x5)
 ; X64:          Field: .xdata

@@ -200,9 +200,6 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
       AArch64::Specifier Spec = A64E->getSpecifier();
       if (Spec == AArch64::S_SECREL_LO12)
         return COFF::IMAGE_REL_ARM64_SECREL_LOW12L;
-      // A load of a pointer whose register only fused sites read.
-      if (Spec == AArch64::S_FUSED_LO12)
-        return COFF::IMAGE_REL_LLVM_FUSED_READ;
       if (Spec == AArch64::S_TPREL_LO12)
         return COFF::IMAGE_REL_LLVM_TPOFF_LOW12L;
       if (Spec == AArch64::S_TPREL_LO12_NC)
@@ -229,16 +226,8 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
     return COFF::IMAGE_REL_ARM64_BRANCH19;
 
   case AArch64::fixup_aarch64_pcrel_branch26:
-    // On Windows Itanium and NT-POSIX the type of a b states that it is no
-    // bl.
-    if (Ctx.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-      return COFF::IMAGE_REL_LLVM_JUMP26;
-    [[fallthrough]];
   case AArch64::fixup_aarch64_pcrel_call26:
     return COFF::IMAGE_REL_ARM64_BRANCH26;
-
-  case AArch64::fixup_aarch64_pcrel_tail26:
-    return COFF::IMAGE_REL_LLVM_BRANCH_TAIL;
   }
 }
 

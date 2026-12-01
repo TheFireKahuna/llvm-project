@@ -69,6 +69,9 @@ protected:
   // Within .bundle_lock/.bundle_unlock. A section cannot be switched while a
   // group is open, so no per-section state is needed.
   bool BundleLocked = false;
+  // Where the last instruction ends: its fragment and the offset in it, or
+  // the start of an empty fragment begun there.
+  std::pair<const MCFragment *, size_t> InstEnd;
 
   MCObjectStreamer(MCContext &Context, std::unique_ptr<MCAsmBackend> TAB,
                    std::unique_ptr<MCObjectWriter> OW,
@@ -94,6 +97,9 @@ public:
   MCAssembler *getAssemblerPtr() override;
 
   bool isBundleLocked() const { return BundleLocked; }
+  const std::pair<const MCFragment *, size_t> &getInstEnd() const {
+    return InstEnd;
+  }
 
   /// \name MCStreamer Interface
   /// @{

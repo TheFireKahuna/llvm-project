@@ -29,7 +29,7 @@ static_assert(std::is_trivially_destructible_v<MCFragment>,
 
 MCFragment::MCFragment(FragmentType Kind, bool HasInstructions)
     : Kind(Kind), LinkerRelaxable(false), HasInstructions(HasInstructions),
-      AllowAutoPadding(false), LinkerGoes(0) {
+      AllowAutoPadding(false) {
   static_assert(sizeof(MCFragment::Tail) <= 16,
                 "Keep the variable-size tail small");
 }

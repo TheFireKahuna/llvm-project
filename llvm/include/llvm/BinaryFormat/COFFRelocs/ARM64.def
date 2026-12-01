@@ -53,8 +53,6 @@ COFF_RELOC(PAIR,           0x0012, None,     None,   Whole, 0, None, Pair, None,
 
 COFF_LLVM_ROW(ADDR32NB_CALL,           S32,      RVA,    Whole, 0, None,   Wraps, CallField, 0, 4, CallField)
 COFF_LLVM_ROW(REL32_CALL,              S32,      PCEnd,  Whole, 0, None,   0, CallField, 0, 4, CallField)
-COFF_LLVM_ROW(BRANCH_TAIL,             Br26,     PC,     Whole, 0, None, Resizes | NoAddend | Branch, Branch, 0, 4, Branch)
-COFF_LLVM_ROW(ALIGN,                   None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 0, None)
 COFF_LLVM_ROW(SSPAN8,                  S8,       Span,   Whole, 0, None,   Paired, None, 0, 1, None)
 COFF_LLVM_ROW(SSPAN16,                 S16,      Span,   Whole, 0, None,   Paired, None, 0, 2, None)
 COFF_LLVM_ROW(SSPAN32,                 S32,      Span,   Whole, 0, None,   Paired, None, 0, 4, None)
@@ -87,7 +85,6 @@ COFF_LLVM_ROW(TPOFF_LOW12A,            Imm12,    TpOff,  Whole, 0, None,   0, Fi
 COFF_LLVM_ROW(TPOFF_LOW12L,            Imm12Ldr, TpOff,  Whole, 0, None,   0, Field, 0, 4, Field)
 COFF_LLVM_ROW(DTPOFF_LOW12A,           Imm12,    SecRel, Whole, 0, None,   0, Field, 0, 4, Field)
 COFF_LLVM_ROW(DTPOFF_LOW12L,           Imm12Ldr, SecRel, Whole, 0, None,   0, Field, 0, 4, Field)
-COFF_LLVM_ROW(JUMP26,                  Br26,     PC,     Whole, 0, None,   NoAddend | Branch, Branch, 0, 4, Branch)
 COFF_LLVM_ROW(SECREL_HIGH12A_FOLD,     Imm12,    SecRel, Hi12,  0, None,   Resizes, Field, 0, 8, Field)
 COFF_LLVM_ROW(SECREL_LOW12A_FOLD,      Imm12,    SecRel, Lo12,  0, None,   Resizes | Wraps, Field, 0, 8, Field)
 COFF_LLVM_ROW(TPOFF_HIGH12A_FOLD,      Imm12,    TpOff,  Hi12,  0, None,   Resizes, Field, 0, 8, Field)
@@ -96,7 +93,7 @@ COFF_LLVM_ROW(DTPOFF_LOW12A_FOLD,      Imm12,    SecRel, Whole, 0, None,   Resiz
 COFF_LLVM_ROW(TPOFF_LOW12A_FOLD,       Imm12,    TpOff,  Whole, 0, None,   Resizes, Field, 0, 8, Field)
 COFF_LLVM_ROW(LDR_LITERAL,             Br19,     PC,     Whole, 0, None,   Address, Field, 0, 4, Field)
 COFF_LLVM_ROW(PAGEOFFSET_12L_STORE,    Imm12Ldr, RVA,    Lo12,  0, None,   Address | Wraps | Paired, Load, 0, 4, Load)
-COFF_LLVM_FAMILY_ROW(PAGEBASE_REL21_FOLD, 4, Adr21, Page, Whole,  0, None,   Resizes | Address | Wraps, Page, 0, 8, PairAdd)
+COFF_LLVM_FAMILY_ROW(PAGEBASE_REL21_FOLD, 5, Adr21, Page, Whole,  0, None,   Resizes | Address | Wraps, Page, 0, 8, PairAdd)
 COFF_LLVM_FAMILY_ROW(LEA,          1,  Imm12,    RVA,    Lo12,  0, None,   Address | Wraps | Paired, Address, 0, 4, Address)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD,     1,  Imm12Ldr, RVA,    Lo12,  0, None,   Address | Wraps | Paired, Load, 0, 4, Load)
 COFF_LLVM_FAMILY_ROW(FUSED_READ,   1,  Imm12Ldr, RVA,    Lo12,  0, None,   Resizes | Fused | Wraps, Read, 0, 4, Read)
@@ -104,7 +101,8 @@ COFF_LLVM_FAMILY_ROW(FUSED_WORD,   6,  None,     None,   Whole, 0, Access, Resiz
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS, 16, None,     None,   Whole, 0, Access, Fused, Use, 0, 4, UseOffset)
 COFF_LLVM_FAMILY_ROW(FUSED_INDEX,  10, None,     None,   Whole, 0, Index,  Resizes | Fused, Use, 0, 4, IndexAdd)
 COFF_LLVM_FAMILY_ROW(SPAN_LEB,     2,  None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 0, Uleb)
-COFF_LLVM_FAMILY_ROW(SPAN_JUMP,    256, None,    None,   Whole, 0, None,   NoSymbol | Resizes | Branch, Branch, 0, 4, Span19)
+COFF_LLVM_ROW(SPAN_PAD,                None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 0, None)
+COFF_LLVM_FAMILY_ROW(JUMP,         512, Br26,    PC,     Whole, 0, None,   Resizes | NoAddend | Branch, Branch, 0, 4, Jmp)
 // clang-format on
 
 #undef COFF_RELOC

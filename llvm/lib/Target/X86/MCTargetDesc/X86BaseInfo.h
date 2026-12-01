@@ -75,14 +75,16 @@ enum IPREFIXES {
   IP_PREFIX_BYTES_SHIFT = 16,
   IP_PREFIX_BYTES = 15U << IP_PREFIX_BYTES_SHIFT,
   IP_AFTER_UNKNOWN = 1U << 20,
-  // Not prefixes: the je or jne that reads a fused test, and that one of the
-  // prefix-only instructions before the instruction is a prefix a direct
-  // jump may not drop.
-  IP_TEST_JUMP = 1U << 21,
+  // Not a prefix: one of the prefix-only instructions before the instruction
+  // is a prefix a direct jump may not drop.
   IP_PREFIX_KEPT = 1U << 22,
   // Not a prefix: assembly states the flags dead at a site the linker may
   // rewrite.
   IP_FLAGS_DEAD = 1U << 23,
+  // Not prefixes: from bit 24, of a jmp that the jcc rel8 directly before it
+  // jumps over, the two being one jump, that jcc's condition plus one.
+  IP_JUMP_OVER_SHIFT = 24,
+  IP_JUMP_OVER = 31U << IP_JUMP_OVER_SHIFT,
 };
 
 enum OperandType : unsigned {

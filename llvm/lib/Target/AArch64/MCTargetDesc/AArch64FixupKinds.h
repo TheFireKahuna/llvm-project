@@ -66,9 +66,6 @@ enum Fixups {
   // branch26 only on ELF.
   fixup_aarch64_pcrel_call26,
 
-  // The same, for a b that no Windows unwind frame covers.
-  fixup_aarch64_pcrel_tail26,
-
   // Marker
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind

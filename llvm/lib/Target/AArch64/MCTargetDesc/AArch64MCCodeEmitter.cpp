@@ -16,6 +16,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
@@ -25,6 +26,7 @@
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCValue.h"
+#include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/EndianStream.h"
 #include <cassert>
@@ -487,8 +489,6 @@ AArch64MCCodeEmitter::getBranchTargetOpValue(const MCInst &MI, unsigned OpIdx,
 
   unsigned Kind = MI.getOpcode() == AArch64::BL
                       ? AArch64::fixup_aarch64_pcrel_call26
-                  : MI.getFlags() & AArch64::TailBranchFlag
-                      ? AArch64::fixup_aarch64_pcrel_tail26
                       : AArch64::fixup_aarch64_pcrel_branch26;
   addFixup(Fixups, 0, MO.getExpr(), Kind, true);
 
@@ -796,7 +796,8 @@ void AArch64MCCodeEmitter::encodeInstruction(const MCInst &MI,
   // instruction it is at where a linker may change that instruction: the low
   // half of an address or of a pointer's load, a 64-bit add or load with no
   // addend, into the other; and where the instruction reads nothing of what
-  // it reaches. A site's own instructions are its own type's.
+  // it reaches. A site's own instructions are its own type's, and a fused
+  // read's type is its own.
   //
   // The linker may delete a fused read, where it binds it with its adrp to
   // one instruction or to none, and a b that no unwind frame covers, and may
@@ -823,12 +824,49 @@ void AArch64MCCodeEmitter::encodeInstruction(const MCInst &MI,
               : 0;
       if (Type)
         Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(), Type);
+    } else if (SE && SE->getSpecifier() == AArch64::S_FUSED_LO12) {
+      Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
+                              COFF::IMAGE_REL_LLVM_FUSED_READ);
     }
-    MCFixupKind Kind = Fixup.getKind();
-    if (Kind == AArch64::fixup_aarch64_pcrel_tail26 ||
-        Kind == AArch64::fixup_aarch64_pcrel_branch19 ||
-        Kind == AArch64::fixup_aarch64_pcrel_branch14 ||
-        (SE && SE->getSpecifier() == AArch64::S_FUSED_LO12))
+    // A jump's type states its shape and condition: that of a b.cond or a
+    // bc.cond, the nz bit of a cbz or cbnz and a tbz or tbnz, and a cb<cc>'s
+    // three bits, whose immediate states where it has no inverse; and of a b
+    // the branch that jumps over it, or that the linker may delete it.
+    using COFF::JumpShape;
+    bool Imm = Binary >> 24 & 1;
+    unsigned Cond = Binary >> 21 & 7, Value = Binary >> 15 & 63;
+    int M = -1;
+    switch (Fixup.getKind()) {
+    case AArch64::fixup_aarch64_pcrel_branch26:
+      M = MI.getFlags() >> AArch64::JumpOverShift
+              ? MI.getFlags() >> AArch64::JumpOverShift | COFF::JumpOver
+              : COFF::makeJump(JumpShape::Jmp, 0,
+                               MI.getFlags() & AArch64::TailBranchFlag
+                                   ? COFF::JumpTail
+                                   : 0);
+      break;
+    case AArch64::fixup_aarch64_pcrel_branch19:
+      M = Opc == AArch64::Bcc ? COFF::makeJump(JumpShape::Flags, Binary & 15)
+          : Opc == AArch64::BCcc
+              ? COFF::makeJump(JumpShape::FlagsHinted, Binary & 15)
+              : COFF::makeJump(JumpShape::Reg, Imm);
+      break;
+    case AArch64::fixup_aarch64_pcrel_branch14:
+      M = COFF::makeJump(JumpShape::Bit, Imm);
+      break;
+    case AArch64::fixup_aarch64_pcrel_branch9:
+      M = COFF::makeJump(Imm ? JumpShape::CmpImm : JumpShape::CmpReg, Cond,
+                         Imm && Cond < 4 && Value == (Cond & 1 ? 0 : 63)
+                             ? COFF::JumpNoInverse
+                             : 0);
+      break;
+    }
+    if (M >= 0)
+      Fixup = MCFixup::create(Fixup.getOffset(), Fixup.getValue(),
+                              COFF::IMAGE_REL_LLVM_JUMP + M, true);
+    if (COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_ARM64,
+                           getCOFFSiteType(Fixup.getKind()),
+                           COFF::RelocFlag::Resizes))
       Fixup.setLinkerRelaxable();
   }
 }

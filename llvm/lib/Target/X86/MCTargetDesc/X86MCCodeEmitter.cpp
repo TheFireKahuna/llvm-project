@@ -1772,19 +1772,15 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
       break;
 
     const MCOperand &Op = MI.getOperand(CurOp++);
-    // On Windows Itanium and NT-POSIX the relocation type states whether
-    // the branch is a call, a jmp or a jcc and of which condition.
-    unsigned BranchKind = X86::reloc_branch_4byte_pcrel;
-    if (MI.getFlags() & X86::IP_TAIL_JUMP)
-      BranchKind = COFF::IMAGE_REL_LLVM_BRANCH_TAIL;
-    else if (STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
-      BranchKind =
-          COFF::IMAGE_REL_LLVM_BRANCH32 +
-          (Opcode == X86::CALL64pcrel32 ? unsigned(COFF::BranchOpCall)
-           : Opcode == X86::JCC_4
-               ? COFF::BranchOpJcc + MI.getOperand(CurOp).getImm()
-               : unsigned(COFF::BranchOpJmp));
-    emitImmediate(Op, MI.getLoc(), BranchKind, true, StartByte, CB, Fixups);
+    // On Windows Itanium and NT-POSIX the relocation type states a call, and
+    // a jump's its jump.
+    emitImmediate(
+        Op, MI.getLoc(),
+        Opcode == X86::CALL64pcrel32 &&
+                STI.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment()
+            ? unsigned(COFF::IMAGE_REL_LLVM_BRANCH32)
+            : unsigned(X86::reloc_branch_4byte_pcrel),
+        true, StartByte, CB, Fixups);
     break;
   }
   case X86II::RawFrmMemOffs:
@@ -2216,8 +2212,45 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
                        Site.getOffset(), Site.getValue(),
                        COFF::withSiteField(Type, COFF::SiteField::FlagsDead, 1),
                        Site.isPCRel());
-    if (Opcode == X86::JMP_1 || Opcode == X86::JCC_1 ||
-        COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_AMD64,
+    // A direct jmp or jcc states its jump: a jcc's condition, and of a jmp
+    // the jcc rel8 that jumps over it or that the linker may delete it; and
+    // its width.
+    bool Short = Opcode == X86::JMP_1 || Opcode == X86::JCC_1;
+    unsigned Over =
+        (MI.getFlags() & X86::IP_JUMP_OVER) >> X86::IP_JUMP_OVER_SHIFT;
+    if (Short || Opcode == X86::JMP_4 || Opcode == X86::JCC_4) {
+      unsigned M =
+          Opcode == X86::JCC_1 || Opcode == X86::JCC_4
+              ? COFF::makeJump(COFF::JumpShape::Flags,
+                               MI.getOperand(1).getImm())
+          : Over
+              ? COFF::makeJump(COFF::JumpShape::Flags, Over - 1, COFF::JumpOver)
+              : COFF::makeJump(
+                    COFF::JumpShape::Jmp, 0,
+                    MI.getFlags() & X86::IP_TAIL_JUMP ? COFF::JumpTail : 0);
+      Fixups.back() = MCFixup::create(
+          Fixups.back().getOffset(), Fixups.back().getValue(),
+          COFF::IMAGE_REL_LLVM_JUMP + M + (Short ? COFF::JumpShort : 0), true);
+#ifndef NDEBUG
+      // The jump is the instruction its type states, but for the jcc before
+      // it that a pair's states.
+      uint8_t Stated[8];
+      unsigned N = COFF::getJumpBytes(M, !Short, Stated);
+      assert((Over ||
+              (Fixups.back().getOffset() >= N &&
+               !memcmp(Stated,
+                       CB.data() + StartByte + Fixups.back().getOffset() - N,
+                       N))) &&
+             "a jump is not the instruction its type states");
+#endif
+    } else if (COFF::getRelocFamily(getCOFFSiteType(Fixups.back().getKind())) ==
+               COFF::IMAGE_REL_LLVM_MEM_JUMP_TAIL) {
+      // Of a jmp through a pointer, the jcc's condition plus one.
+      Fixups.back() = MCFixup::create(
+          Fixups.back().getOffset(), Fixups.back().getValue(),
+          Fixups.back().getKind() + 4 * Over, Fixups.back().isPCRel());
+    }
+    if (COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_AMD64,
                            getCOFFSiteType(Fixups.back().getKind()),
                            COFF::RelocFlag::Resizes))
       Fixups.back().setLinkerRelaxable();

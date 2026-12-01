@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/MC/MCObjectStreamer.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCAssembler.h"
@@ -75,7 +76,10 @@ void MCObjectStreamer::newFragment() {
     F = allocFragSpace(0);
   }
   new (F) MCFragment();
+  bool Follows = InstEnd == std::pair(getCurrentFragment(), getCurFragSize());
   addFragment(F);
+  if (Follows)
+    InstEnd = {F, 0};
 }
 
 void MCObjectStreamer::ensureHeadroom(size_t Headroom) {
@@ -176,6 +180,7 @@ void MCObjectStreamer::reset() {
   EmitEHFrame = true;
   EmitDebugFrame = false;
   BundleLocked = false;
+  InstEnd = {};
   FragStorage.clear();
   FragSpace = 0;
   SpecialFragAllocator.Reset();
@@ -405,6 +410,7 @@ void MCObjectStreamer::emitInstruction(const MCInst &Inst,
     return;
 
   MCStreamer::emitInstruction(Inst, STI);
+  scope_exit Ended([&] { InstEnd = {getCurrentFragment(), getCurFragSize()}; });
 
   MCSection *Sec = getCurrentSectionOnly();
   Sec->setHasInstructions(true);

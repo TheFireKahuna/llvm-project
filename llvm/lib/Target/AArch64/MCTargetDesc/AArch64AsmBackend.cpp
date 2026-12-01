@@ -13,6 +13,7 @@
 #include "Utils/AArch64BaseInfo.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
@@ -67,8 +68,7 @@ public:
         {"fixup_aarch64_pcrel_branch16", 5, 16, 0},
         {"fixup_aarch64_pcrel_branch19", 5, 19, 0},
         {"fixup_aarch64_pcrel_branch26", 0, 26, 0},
-        {"fixup_aarch64_pcrel_call26", 0, 26, 0},
-        {"fixup_aarch64_pcrel_tail26", 0, 26, 0}};
+        {"fixup_aarch64_pcrel_call26", 0, 26, 0}};
 
     // Fixup kinds from raw relocation types and .reloc directives force
     // relocations and do not need these fields.
@@ -77,15 +77,26 @@ public:
 
     if (Kind < FirstTargetFixupKind)
       return MCAsmBackend::getFixupKindInfo(Kind);
-    // A field whose type states its instruction is an adrp's or a page
-    // offset's.
-    if (uint16_t Type = getCOFFSiteType(Kind))
-      return COFF::getRelocFamily(Type) ==
-                     COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD
-                 ? Infos[AArch64::fixup_aarch64_pcrel_adrp_imm21 -
-                         FirstTargetFixupKind]
-                 : Infos[AArch64::fixup_aarch64_add_imm12 -
-                         FirstTargetFixupKind];
+    // A field whose type states its instruction is an adrp's, a jump's by
+    // its field, or a page offset's.
+    if (uint16_t Type = getCOFFSiteType(Kind)) {
+      uint16_t Family = COFF::getRelocFamily(Type);
+      COFF::RelocField Field = COFF::getRelocField(
+          *COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64, Type), Type);
+      return Infos[(Family == COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD
+                        ? AArch64::fixup_aarch64_pcrel_adrp_imm21
+                    : Field == COFF::RelocField::Br19
+                        ? AArch64::fixup_aarch64_pcrel_branch19
+                    : Field == COFF::RelocField::Br14
+                        ? AArch64::fixup_aarch64_pcrel_branch14
+                    : Field == COFF::RelocField::Br9
+                        ? AArch64::fixup_aarch64_pcrel_branch9
+                    : COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_ARM64, Type,
+                                         COFF::RelocFlag::Branch)
+                        ? AArch64::fixup_aarch64_pcrel_branch26
+                        : AArch64::fixup_aarch64_add_imm12) -
+                   FirstTargetFixupKind];
+    }
 
     assert(unsigned(Kind - FirstTargetFixupKind) <
                AArch64::NumTargetFixupKinds &&
@@ -136,7 +147,6 @@ static unsigned getFixupKindNumBytes(unsigned Kind) {
   case AArch64::fixup_aarch64_pcrel_adrp_imm21:
   case AArch64::fixup_aarch64_pcrel_branch26:
   case AArch64::fixup_aarch64_pcrel_call26:
-  case AArch64::fixup_aarch64_pcrel_tail26:
   case FK_Data_4:
   case FK_SecRel_4:
     return 4;
@@ -161,8 +171,7 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, const MCValue &Target,
       is_contained({AArch64::fixup_aarch64_pcrel_branch14,
                     AArch64::fixup_aarch64_pcrel_branch19,
                     AArch64::fixup_aarch64_pcrel_branch26,
-                    AArch64::fixup_aarch64_pcrel_call26,
-                    AArch64::fixup_aarch64_pcrel_tail26},
+                    AArch64::fixup_aarch64_pcrel_call26},
                    Fixup.getKind()))
     Ctx.reportError(Fixup.getLoc(), "cannot perform a PC-relative fixup with "
                                     "a non-zero symbol offset");
@@ -354,7 +363,6 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, const MCValue &Target,
     return (Value >> 2) & 0xffff;
   case AArch64::fixup_aarch64_pcrel_branch26:
   case AArch64::fixup_aarch64_pcrel_call26:
-  case AArch64::fixup_aarch64_pcrel_tail26:
     // Signed 28-bit immediate
     if (!isInt<28>(SignedValue))
       Ctx.reportError(Fixup.getLoc(), "fixup value out of range");
@@ -430,35 +438,8 @@ unsigned AArch64AsmBackend::getFixupKindContainereSizeInBytes(unsigned Kind) con
   case AArch64::fixup_aarch64_pcrel_adrp_imm21:
   case AArch64::fixup_aarch64_pcrel_branch26:
   case AArch64::fixup_aarch64_pcrel_call26:
-  case AArch64::fixup_aarch64_pcrel_tail26:
     // Instructions are always little endian
     return 0;
-  }
-}
-
-// The op that a span states an ARM64 branch of a short reach by, whose
-// instruction is at Word: a b.cond's condition, then cbz, cbnz, tbz and tbnz.
-static unsigned getNarrowBranchOp(MCFixupKind Kind, const uint8_t *Word) {
-  uint32_t Insn = support::endian::read32le(Word);
-  return Kind == AArch64::fixup_aarch64_pcrel_branch14 ? 18 + (Insn >> 24 & 1)
-         : (Insn & 0x7e000000) == 0x34000000           ? 16 + (Insn >> 24 & 1)
-                                                       : Insn & 15;
-}
-
-// Whether COFF has a relocation type for a PC-relative field of the kind,
-// a literal load's on Windows Itanium and NT-POSIX alone.
-static bool hasCOFFPCRelType(MCFixupKind Kind) {
-  switch (Kind) {
-  case AArch64::fixup_aarch64_ldr_pcrel_imm19:
-  case AArch64::fixup_aarch64_pcrel_adr_imm21:
-  case AArch64::fixup_aarch64_pcrel_branch14:
-  case AArch64::fixup_aarch64_pcrel_branch19:
-  case AArch64::fixup_aarch64_pcrel_branch26:
-  case AArch64::fixup_aarch64_pcrel_call26:
-  case AArch64::fixup_aarch64_pcrel_tail26:
-    return true;
-  default:
-    return false;
   }
 }
 
@@ -484,41 +465,14 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   MCFixupKind Kind = Fixup.getKind();
   // On Windows Itanium and NT-POSIX a literal load states its literal, whose
   // word the linker may not bind in code, and a field whose type states its
-  // instruction is the linker's.
+  // instruction is the linker's, but a branch's.
   uint16_t Site = getCOFFSiteType(Kind);
-  if (shouldForceRelocation(Fixup) || Site ||
+  bool Branch = Site && COFF::hasRelocFlag(COFF::IMAGE_FILE_MACHINE_ARM64, Site,
+                                           COFF::RelocFlag::Branch);
+  if (shouldForceRelocation(Fixup) || (Site && !Branch) ||
       (Kind == AArch64::fixup_aarch64_ldr_pcrel_imm19 &&
        TheTriple.isWindowsItaniumOrNTPOSIXEnvironment()))
     IsResolved = false;
-  // A field the assembler resolved across code the linker resizes is a span:
-  // a bl's, a b's or an adr's. A branch of a short reach to a point of its
-  // section is a site of it where the linker chooses its form, and states
-  // its op where the linker does not; one that jumps over the b after it,
-  // the two being one branch, is that b's.
-  if (IsResolved && Fixup.isPCRel() && hasCOFFPCRelType(Kind) &&
-      F.getParent()->isLinkerRelaxable()) {
-    auto &W = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
-    bool Ends = Fixup.getOffset() + 4 == F.getFixedSize();
-    bool Narrow = Kind == AArch64::fixup_aarch64_pcrel_branch19 ||
-                  Kind == AArch64::fixup_aarch64_pcrel_branch14;
-    auto Pair = W.SpanJumpOps.find(&F);
-    if (Ends && F.isLinkerRelaxable() &&
-        (Narrow || Pair != W.SpanJumpOps.end())) {
-      W.addSpan(F, Fixup, *F.getParent(), COFF::SpanJump32,
-                Narrow ? getNarrowBranchOp(Kind, Data) + COFF::SpanOpsARM64
-                       : Pair->second);
-    } else if (!(Narrow && Ends && W.SpanJumpOps.contains(F.getNext())) &&
-               !isPCRelFixupResolved(Target.getAddSym(), F)) {
-      if (Narrow)
-        W.addSpan(F, Fixup, *F.getParent(), COFF::SpanJump32,
-                  getNarrowBranchOp(Kind, Data) + 2 * COFF::SpanOpsARM64);
-      else
-        W.addSpan(F, Fixup, *F.getParent(),
-                  Kind == AArch64::fixup_aarch64_pcrel_call26      ? 0
-                  : Kind == AArch64::fixup_aarch64_pcrel_adr_imm21 ? 3
-                                                                   : 1);
-    }
-  }
   // A distance in instructions: a compressed jump table's entry, or the low
   // 18 bits of an unwind record's word, which is written as assembled where
   // the assembler folded it. It and a field whose type states its
@@ -547,19 +501,29 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     Value = Target.getConstant();
     if (IsAdd ? !isUInt<12>(Value) : !isInt<12>(Target.getConstant()))
       getContext().reportError(Fixup.getLoc(), "fixup value out of range");
+  } else if (Kind == AArch64::fixup_aarch64_pcrel_branch16 && IsResolved &&
+             StatesLayoutDeltas && F.getParent()->isLinkerRelaxable()) {
+    // A PAuth_LR instruction counts back to its function's signing, which
+    // is a span where the linker may resize code between them.
+    if (!isPCRelFixupResolved(Target.getAddSym(), F))
+      static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
+          .addSpan(F, Fixup, *F.getParent(), COFF::SpanBack);
   } else if (!Target.isAbsolute() || !IsWordSpan) {
     maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   }
   if (IsWordSpan || Site) {
-    COFF::RelocField F =
-        COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64,
-                          Site ? Site : getCOFFRelocType(Kind))
-            ->Field;
+    uint16_t Type = Site ? Site : getCOFFRelocType(Kind);
+    COFF::RelocField F = COFF::getRelocField(
+        *COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64, Type), Type);
     MutableArrayRef<uint8_t> Field(Data, COFF::getRelocFieldSize(F));
     bool Aligned;
     if (IsWordSpan && Target.getAddSym() && !Target.getSubSym())
       getContext().reportError(Fixup.getLoc(),
                                "expected relocatable expression");
+    else if (Branch && !IsResolved && Value)
+      getContext().reportError(Fixup.getLoc(),
+                               "cannot perform a PC-relative fixup with a "
+                               "non-zero symbol offset");
     else if (!COFF::relocFieldFits(F, Value, Field, Aligned) || !Aligned)
       getContext().reportError(Fixup.getLoc(), "fixup value out of range");
     COFF::writeRelocField(F, Field, Value);
@@ -926,112 +890,11 @@ public:
     StatesLayoutDeltas = TheTriple.isWindowsItaniumOrNTPOSIXEnvironment();
   }
 
-  // A PC-relative field that the assembler resolves across an instruction the
-  // linker may resize, and that COFF has no relocation type for, keeps its
-  // section's size: the object writer reads FixedSizeSections after layout.
-  // A branch of a short reach to a point of its section is the linker's
-  // where it would not hold in every link, and the pair of one with the b
-  // it jumps over where the one branch would hold in some link.
-  bool finishLayout() const override {
-    auto &Writer = static_cast<WinCOFFObjectWriter &>(Asm->getWriter());
-    for (MCSection &Sec : *Asm) {
-      if (!Sec.isLinkerRelaxable())
-        continue;
-      SmallVector<WinCOFFObjectWriter::SectionJump, 0> Jumps;
-      for (MCFragment &F : Sec) {
-        if (!F.isLinkerRelaxable() || F.getFixups().empty())
-          continue;
-        const MCFixup &Field = F.getFixups().back();
-        MCFixupKind Kind = Field.getKind();
-        bool Narrow = Kind == AArch64::fixup_aarch64_pcrel_branch19 ||
-                      Kind == AArch64::fixup_aarch64_pcrel_branch14;
-        auto Pair = Writer.SpanJumpOps.find(&F);
-        if (Field.getOffset() + 4 != F.getFixedSize() ||
-            (!Narrow && Pair == Writer.SpanJumpOps.end()))
-          continue;
-        // A branch to another section keeps its relocation and its form.
-        MCValue Target;
-        const MCSymbol *To =
-            Field.getValue()->evaluateAsRelocatable(Target, Asm) &&
-                    !Target.getSubSym()
-                ? Target.getAddSym()
-                : nullptr;
-        if (!To || !To->getFragment() ||
-            To->getFragment()->getParent() != &Sec) {
-          Writer.SpanJumpOps.erase(&F);
-          F.setLinkerRelaxable(F.getLinkerGoes());
-          continue;
-        }
-        unsigned Op = Narrow
-                          ? getNarrowBranchOp(Kind,
-                                              reinterpret_cast<const uint8_t *>(
-                                                  F.getContents().data()) +
-                                                  Field.getOffset())
-                          : Pair->second;
-        Jumps.push_back({&F, To,
-                         int64_t(Asm->getSymbolOffset(*To)) +
-                             Target.getConstant() -
-                             int64_t(Asm->getFragmentOffset(F) +
-                                     Field.getOffset()),
-                         Narrow ? 0 : 4,
-                         Narrow ? Op + COFF::SpanOpsARM64 : Op,
-                         Op % COFF::SpanOpPair < COFF::SpanOpTest ? 21u : 16u,
-                         Narrow, false});
-      }
-      // A branch that jumps over the b after it is that b's.
-      erase_if(Jumps, [&](const WinCOFFObjectWriter::SectionJump &J) {
-        if (!J.Short || !Writer.SpanJumpOps.contains(J.F->getNext()))
-          return false;
-        J.F->setLinkerRelaxable(false);
-        return true;
-      });
-      Writer.stateJumps(Jumps);
-      for (const WinCOFFObjectWriter::SectionJump &J : Jumps)
-        if (!J.Stated)
-          Writer.SpanJumpOps.erase(J.F);
-      for (const MCFragment &F : Sec)
-        for (const MCFixup &Fixup :
-             concat<const MCFixup>(F.getFixups(), F.getVarFixups())) {
-          MCValue Target;
-          if (!Fixup.isPCRel() || hasCOFFPCRelType(Fixup.getKind()) ||
-              shouldForceRelocation(Fixup) ||
-              !Fixup.getValue()->evaluateAsRelocatable(Target, Asm))
-            continue;
-          const MCSymbol *A = Target.getAddSym();
-          if (A && !Target.getSubSym() && !A->isUndefined() &&
-              !A->isAbsolute() &&
-              Writer.isSymbolRefDifferenceFullyResolvedImpl(*A, F, false,
-                                                            true) &&
-              !Asm->getBackend().isPCRelFixupResolved(A, F))
-            Writer.FixedSizeSections.insert(&Sec);
-        }
-    }
-    return false;
-  }
-
   // In a section the linker resizes, alignment after the first instruction it
-  // may resize is the linker's to redo: an ALIGN relocation at the padding
-  // packs the alignment, the four bytes of the one no-operation and the most
-  // bytes to skip, 0 for any number, into its index.
+  // may resize is the linker's to redo, of the one 4-byte no-operation.
   bool relaxAlign(MCFragment &F, unsigned &Size) override {
-    if (F.getLayoutOrder() <= F.getParent()->firstLinkerRelaxable() ||
-        F.getAlignment() <= Align(4))
-      return false;
-    unsigned MaxSkip = F.getAlignMaxBytesToEmit() < F.getAlignment().value()
-                           ? F.getAlignMaxBytesToEmit()
-                           : 0;
-    if (!isUInt<12>(MaxSkip) || Size % 4)
-      return false;
-    if (Size > F.getAlignMaxBytesToEmit())
-      Size = 0;
-    // The fixup's offset is from the start of the padding.
-    F.setVarFixups({MCFixup::create(
-        0,
-        MCConstantExpr::create(Log2(F.getAlignment()) | 4 << 5 | MaxSkip << 9,
-                               getContext()),
-        getCOFFRelocFixupKind(COFF::IMAGE_REL_LLVM_ALIGN))});
-    F.setLinkerRelaxable();
-    return true;
+    return static_cast<WinCOFFObjectWriter &>(Asm->getWriter())
+        .relaxAlign(F, Size, 4, 4);
   }
 
   std::unique_ptr<MCObjectTargetWriter>

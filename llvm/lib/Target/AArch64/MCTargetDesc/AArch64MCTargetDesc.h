@@ -81,9 +81,11 @@ enum OperandType {
   OPERAND_IMM_UINT8,
 };
 
-// MCInst flags: a b that no Windows unwind frame covers, and an instruction
-// of a site whose own relocation states it whole.
-enum : unsigned { TailBranchFlag = 1, InSiteFlag = 2 };
+// MCInst flags: a b that no Windows unwind frame covers; an instruction of a
+// site whose own relocation states it whole; and from bit 2, of a b that the
+// branch directly before it jumps over, the two being one branch, that
+// branch's JUMP number, which no conditional's is 0.
+enum : unsigned { TailBranchFlag = 1, InSiteFlag = 2, JumpOverShift = 2 };
 } // namespace AArch64
 
 } // namespace llvm
