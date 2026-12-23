@@ -36,6 +36,7 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
 ; CHECK-NEXT:  andl $63, %eax
 ; CHECK-NEXT:  lea{{[lq]}} (%rax,%rcx,4), %r14
 ; CHECK-NEXT:  shlq $10, %r14
+; CHECK-NEXT:  .site_fact 17, {{[0-9]+}}
 ; CHECK-NEXT:  addq __imp___tp_base$val(%rip), %r14
 ; CHECK:       [[LOOP:.LBB0_[0-9]+]]: # %loop
 ; CHECK:       callq g$tp
@@ -71,7 +72,9 @@ done:
 ; CHECK-NEXT:  movq (%r14,%rax), %rax
 ; CHECK-NEXT:  rorq $17, %rax
 ; CHECK-NEXT:  xorq __imp___tp_register$init+16(%rip), %rax
+; CHECK-NEXT:  .site_fact 17, {{[0-9]+}}
 ; CHECK-NEXT:  movl own@SECREL32(%rax), %eax
+; CHECK-NEXT:  .site_fact 17, {{[0-9]+}}
 ; CHECK-NEXT:  addl le@TPOFF(%r14), %eax
 define i32 @image() "thread-pointer-argument" {
   %p = call ptr @llvm.threadlocal.address.p0(ptr @own)
@@ -95,33 +98,32 @@ define i32 @after_call() "thread-pointer-argument" {
 
 ; The record form: the record, the place word's place and form, the key
 ; through the importer's own import of __tp_key, the wide word decoded,
-; the form's select, the variable's offset. Each instruction that reads a
-; value the chain derived carries a FUSED_INDEX naming it: the place (1), the
-; thread pointer plus it (2), the wide word and its decode (3), with ViaFirst
-; (16) where it is the first register source; the access that adds the
-; offset to the select's base names the register the direct arm read the
-; thread pointer from, which still holds it (14, r14's encoding).
+; the form's select, the variable's offset. Each step of the chain carries a
+; TLS_STEP naming the record, its step in the addend's bits 4-6: place (0),
+; base (1), wide (2), rotation (3), decode (4), the form's test (5), select
+; (6). The access that adds the offset to the select's base names the
+; register the base step read the thread pointer from, which still holds it
+; (14, r14's encoding).
 ; CHECK-LABEL: record$tp:
 ; CHECK:       movq __imp_ext$tls@FUSED(%rip), %[[R:[a-z0-9]+]]
-; CHECK:       movq (%[[R]]), %[[P:[a-z0-9]+]]
-; CHECK:       .site_fact 8, 0
+; CHECK:       .site_fact 9, 0
+; CHECK-NEXT:  movq (%[[R]]), %[[P:[a-z0-9]+]]
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+0
 ; CHECK-NEXT:  movq (%[[P]]), %[[PL:[a-z0-9]+]]
-; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_INDEX, __imp_ext$tls
-; CHECK-NEXT:  .site_fact 8, 1
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+16
 ; CHECK-NEXT:  leaq (%r14,%[[PL]]), %[[T:[a-z0-9]+]]
-; CHECK:       .site_fact 8, 1
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+32
 ; CHECK-NEXT:  movq (%r14,%[[PL]]), %[[W:[a-z0-9]+]]
-; CHECK-NEXT:  movq __imp___tp_key@FUSED(%rip), %[[K:[a-z0-9]+]]
-; CHECK:       .site_fact 8, 3
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+48
 ; CHECK-NEXT:  rorq $17, %[[W]]
-; CHECK:       .site_fact 8, 19
+; CHECK:       movq __imp___tp_key@FUSED(%rip), %[[K:[a-z0-9]+]]
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+64
 ; CHECK-NEXT:  .Ltmp{{[0-9]+}}:
 ; CHECK-NEXT:  .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_ACCESS, __imp___tp_key
 ; CHECK-NEXT:  xorq (%[[K]]), %[[W]]
-; CHECK:       .site_fact 8, 0
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+80
 ; CHECK-NEXT:  cmpq $0, 8(%[[P]])
-; CHECK:       .site_fact 8, 19
-; CHECK:       .site_fact 8, 2
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+96
 ; CHECK-NEXT:  cmoveq %[[T]], %[[W]]
 ; CHECK:       movl 8(%[[R]]),
 ; CHECK:       .site_fact 8, 8
@@ -134,7 +136,7 @@ define i32 @record() "thread-pointer-argument" {
 }
 
 ; The access says it reads the thread pointer only where the register the
-; direct arm read it from still holds it, and nothing keeps it there for the
+; base step read it from still holds it, and nothing keeps it there for the
 ; access: an entry's derivation here is overwritten by the key's pointer, so
 ; neither access says so and the frame saves no register for it.
 ; CHECK-LABEL: record_after_call:
@@ -162,9 +164,9 @@ define i32 @record_after_call() {
 ; derivation, which relaxation to $tpoff words deletes, so the access still
 ; names it (rax, 0).
 ; CHECK-LABEL: derived:
-; CHECK:       .site_fact 8, 1
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+16
 ; CHECK-NEXT:  leaq (%rax,%[[PL:[a-z0-9]+]]), %[[T:[a-z0-9]+]]
-; CHECK:       .site_fact 8, 1
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+32
 ; CHECK-NEXT:  movq (%rax,%[[PL]]), %rax
 ; CHECK:       cmoveq %[[T]], %rax
 ; CHECK:       .site_fact 8, 8

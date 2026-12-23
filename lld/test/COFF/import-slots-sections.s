@@ -98,7 +98,7 @@
 # TLS:      Name: .rdata
 # LOADER:   error: loader.obj: .tls$ holds the address of fn, imported from imp.dll, at offset 0x0, in the loader's thread-local template, which threads copy before the image's fill runs
 
-# BAD-DAG: error: xdata.obj: .xdata holds the address of fn, imported from imp.dll, at offset 0x8, but is read-only and cannot be laid out with the import address table; refer to __imp_fn there
+# BAD-DAG: error: xdata.obj: .xdata+0x8: the word, which holds the address of {{.*}}, lies in a read-only section outside the import address table, where the loader cannot write it; keep its section apart from /merge and /section, or make it writable
 
 ## Merged into a writable section, .ro's slot is writable and stays there.
 # MERGED:     IATSize: 0x10
@@ -106,7 +106,7 @@
 # MERGED:     ImportAddressTableRVA: 0x[[#%X,DATA:]]
 # MERGED:     ImportAddressTableRVA: 0x[[#DATA+0x1008]]
 
-# OUTSIDE:  error: ro.obj: the address of fn, imported from imp.dll, at offset 0x8 of .ro is in the read-only section .rdata, where /merge:.ro=.rdata put it, outside the import address table, where the loader cannot write it; keep its section apart from /merge and /section, or make it writable
+# OUTSIDE:  error: ro.obj: .ro+0x8: the word, which holds the address of {{.*}}, lies in a read-only section outside the import address table, where the loader cannot write it; keep its section apart from /merge and /section, or make it writable
 # READONLY: error: data.obj: the address of fn, imported from imp.dll, at offset 0x0 of .data is in the read-only section .data outside the import address table
 # EXEC:     error: data.obj: the address of fn, imported from imp.dll, at offset 0x0 of .data is in the executable section .text, where the loader cannot write it
 # PAGES:    error: section .rdata shares the pages of the import address table, which holds in-place import slots, with section .ro but not its protection

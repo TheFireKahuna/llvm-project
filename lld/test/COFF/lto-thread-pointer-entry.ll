@@ -1,9 +1,10 @@
 ; REQUIRES: x86, aarch64
 
-;; The code LTO generates for a function X$tp defines its plain entry X, which
-;; the bitcode does not list: the link takes X as defined, keeps X$tp where an
+;; The bitcode lists the plain entry X that the code LTO generates for a
+;; function X$tp defines: the link takes X as defined, keeps X$tp where an
 ;; object that passes no thread pointer references X, and exports X with an
-;; exported X$tp. The subsystem is inferred from main.
+;; exported X$tp, as their definitions state. The subsystem is inferred from
+;; main.
 
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-mc -filetype=obj -triple=x86_64-windows-itanium %S/Inputs/fill-entry.s -o fill-x86_64.obj

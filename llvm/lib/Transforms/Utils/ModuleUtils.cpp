@@ -21,6 +21,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Mangler.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/MD5.h"
@@ -736,10 +737,7 @@ void llvm::createThreadPointerPlainEntries(Module &M) {
   // has one: any but a local one that only callers holding it call.
   SmallVector<std::pair<Function *, GlobalValue *>, 16> Bodies;
   for (Function &F : M)
-    if (!F.isDeclaration() && !F.hasAvailableExternallyLinkage() &&
-        F.hasFnAttribute("thread-pointer-argument") &&
-        !F.getName().starts_with("\01") &&
-        !M.getNamedValue(("\01" + F.getName()).str()) &&
+    if (!F.isDeclaration() && hasThreadPointerPlainEntry(F) &&
         (!F.hasLocalLinkage() || any_of(F.uses(), [](const Use &U) {
           const auto *CB = dyn_cast<CallBase>(U.getUser());
           return !CB || !CB->isCallee(&U) ||

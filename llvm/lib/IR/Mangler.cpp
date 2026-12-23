@@ -226,6 +226,14 @@ static bool canBeUnquotedInDirective(StringRef Name) {
   return true;
 }
 
+bool llvm::hasThreadPointerPlainEntry(const Function &F) {
+  return F.hasFnAttribute("thread-pointer-argument") &&
+         !F.getName().starts_with("\01") &&
+         !F.getParent()->getNamedValue(("\01" + F.getName()).str()) &&
+         (F.hasFnAttribute("weak-alternate") ||
+          (!F.isDeclaration() && !F.hasAvailableExternallyLinkage()));
+}
+
 void llvm::emitLinkerFlagsForGlobalCOFF(raw_ostream &OS, const GlobalValue *GV,
                                         const Triple &TT, Mangler &Mangler) {
   // A function declaration that names its alternate is a weak definition. An
@@ -398,9 +406,29 @@ bool llvm::isOverridableByNameCOFF(const GlobalValue *GV, const Triple &TT) {
 void llvm::emitLinkFactsForGlobalCOFF(
     const GlobalValue *GV, const Triple &TT,
     function_ref<void(uint64_t Tag, ArrayRef<LinkFactOperand> Operands)> Fact) {
-  if (!TT.isWindowsItaniumOrNTPOSIXEnvironment() ||
-      GV->isDeclarationForLinker())
+  if (!TT.isWindowsItaniumOrNTPOSIXEnvironment())
     return;
+
+  // The KCFI types whose pointers code without a prefix of ours may hand the
+  // unit's code where a declaration names such code, or such code names a
+  // definition; and the type of the calls of a declared function whose
+  // address the unit takes.
+  auto *GO = dyn_cast<GlobalObject>(GV);
+  if (const MDNode *Types = GO ? GO->getMetadata("kcfi_flow") : nullptr) {
+    SmallVector<LinkFactOperand, 4> Operands;
+    for (const MDOperand &Type : Types->operands())
+      Operands.push_back(mdconst::extract<ConstantInt>(Type)->getZExtValue());
+    Fact(COFF::LinkFactTypeFlow, Operands);
+  }
+  if (GV->isDeclarationForLinker()) {
+    if (const MDNode *Type =
+            GO ? GO->getMetadata(LLVMContext::MD_kcfi_type) : nullptr;
+        Type && isAddressTaken(GV))
+      Fact(
+          COFF::LinkFactTypeTaken,
+          {mdconst::extract<ConstantInt>(Type->getOperand(0))->getZExtValue()});
+    return;
+  }
 
   auto *Var = dyn_cast_or_null<GlobalVariable>(GV->getAliaseeObject());
 

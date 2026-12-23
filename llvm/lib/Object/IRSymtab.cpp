@@ -114,7 +114,7 @@ struct Builder {
   Expected<int> getComdatIndex(const Comdat *C, const Module *M);
 
   Error addModule(Module *M);
-  Error addSymbol(const ModuleSymbolTable &Msymtab,
+  Error addSymbol(Module &M, const ModuleSymbolTable &Msymtab,
                   const SmallPtrSet<GlobalValue *, 4> &Used,
                   ModuleSymbolTable::Symbol Sym);
 
@@ -186,7 +186,7 @@ Error Builder::addModule(Module *M) {
     });
 
   for (ModuleSymbolTable::Symbol Msym : Msymtab.symbols())
-    if (Error Err = addSymbol(Msymtab, Used, Msym))
+    if (Error Err = addSymbol(*M, Msymtab, Used, Msym))
       return Err;
   COFFLinkFactSymbols.clear();
   COFFSymvers.clear();
@@ -224,7 +224,7 @@ Expected<int> Builder::getComdatIndex(const Comdat *C, const Module *M) {
   return P.first->second;
 }
 
-Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
+Error Builder::addSymbol(Module &M, const ModuleSymbolTable &Msymtab,
                          const SmallPtrSet<GlobalValue *, 4> &Used,
                          ModuleSymbolTable::Symbol Msym) {
   Syms.emplace_back();
@@ -269,18 +269,26 @@ Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
 
   Sym.ComdatIndex = -1;
   auto *GV = dyn_cast_if_present<GlobalValue *>(Msym);
+  // A plain entry of a function passed its thread pointer is in its COMDAT,
+  // and states its visibility and its export, but it is no name that LTO
+  // resolves apart from the function.
+  Function *Plain = GV ? nullptr : M.getFunction(Name);
+  if (Plain && !Plain->hasLocalLinkage() && hasThreadPointerPlainEntry(*Plain))
+    GV = Plain;
+  else
+    Plain = nullptr;
   if (!GV) {
     // Undefined module asm symbols act as GC roots and are implicitly used.
     if (Flags & object::BasicSymbolRef::SF_Undefined)
       Sym.Flags |= 1 << storage::Symbol::FB_used;
     else if (COFFSymvers.contains(Name))
-      Sym.Flags |= 1 << storage::Symbol::FB_named_export;
+      Sym.Flags |= (COFF::SymbolNamedExport >> 10)
+                   << storage::Symbol::FB_coff_definition;
     setStr(Sym.IRName, "");
     return Error::success();
   }
 
-  StringRef GVName = GV->getName();
-  setStr(Sym.IRName, GVName);
+  setStr(Sym.IRName, Plain ? "" : GV->getName());
 
   if (Used.count(GV))
     Sym.Flags |= 1 << storage::Symbol::FB_used;
@@ -318,22 +326,23 @@ Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
 
   if (TT.isOSBinFormatCOFF()) {
     emitLinkerFlagsForGlobalCOFF(COFFLinkerOptsOS, GV, TT, Mang);
-    uint16_t SymbolFlags = getSymbolFlagsForGlobalCOFF(GV, TT);
-    if (SymbolFlags & COFF::SymbolExported)
-      Sym.Flags |= 1 << storage::Symbol::FB_exported;
-    if (SymbolFlags & COFF::SymbolLinkOnce)
-      Sym.Flags |= 1 << storage::Symbol::FB_linkonce;
-    if (SymbolFlags & COFF::SymbolUnique)
-      Sym.Flags |= 1 << storage::Symbol::FB_unique;
-    if (SymbolFlags & COFF::SymbolNamedExport)
-      Sym.Flags |= 1 << storage::Symbol::FB_named_export;
+    Sym.Flags |= (getSymbolFlagsForGlobalCOFF(GV, TT) >> 10)
+                 << storage::Symbol::FB_coff_definition;
     // A function's facts are of its attachments, which a lazily read module
     // holds only once the function is materialized.
     if (TT.isWindowsItaniumOrNTPOSIXEnvironment())
       if (Error E = GV->materialize())
         return E;
+    // Code that takes the address of a function with a plain entry takes
+    // the plain entry's, which states that the address is significant, as
+    // the object does; the function states the rest.
+    auto *Fn = dyn_cast<Function>(GV);
+    bool Apart = Plain || (Fn && !Fn->hasLocalLinkage() &&
+                           hasThreadPointerPlainEntry(*Fn));
     emitLinkFactsForGlobalCOFF(
         GV, TT, [&](uint64_t Tag, ArrayRef<LinkFactOperand> Operands) {
+          if (Apart && (Tag == COFF::LinkFactAddressSignificant) != bool(Plain))
+            return;
           SmallVector<uint64_t, 2> Numbers;
           for (const LinkFactOperand &Operand : Operands) {
             if (Operand.Symbol && COFFLinkFactSymbols.empty())
@@ -362,11 +371,12 @@ Error Builder::addSymbol(const ModuleSymbolTable &Msymtab,
       // A declaration that names its alternate is a weak external of it,
       // whose symbol passed the thread pointer falls back to the alternate's.
       if (Attribute Alt = F->getFnAttribute("weak-alternate"); Alt.isValid())
-        setStr(Uncommon().COFFWeakExternFallbackName,
-               Saver.save(Alt.getValueAsString() +
-                          (F->hasFnAttribute("thread-pointer-argument")
-                               ? "$tp"
-                               : "")));
+        setStr(
+            Uncommon().COFFWeakExternFallbackName,
+            Saver.save(Alt.getValueAsString() +
+                       (F->hasFnAttribute("thread-pointer-argument") && !Plain
+                            ? "$tp"
+                            : "")));
     }
   }
 

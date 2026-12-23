@@ -9,6 +9,7 @@
 #ifndef LLD_COFF_SYMBOLS_H
 #define LLD_COFF_SYMBOLS_H
 
+#include "Binding.h"
 #include "Chunks.h"
 #include "Config.h"
 #include "lld/Common/LLVM.h"
@@ -38,6 +39,7 @@ class SymbolTable;
 
 const COFFSyncStream &operator<<(const COFFSyncStream &,
                                  const llvm::object::Archive::Symbol *);
+const COFFSyncStream &operator<<(const COFFSyncStream &, Symbol *);
 
 // The base class for real symbol classes.
 class Symbol {
@@ -107,8 +109,10 @@ protected:
   explicit Symbol(Kind k, StringRef n = "")
       : symbolKind(k), isExternal(true), isCOMDAT(false),
         writtenToSymtab(false), isUsedInRegularObj(false),
+        isUsedInTypedObj(false), keepsNoWeakDefault(false),
         pendingArchiveLoad(false), isGCRoot(false), isRuntimePseudoReloc(false),
         deferUndefined(false), canInline(true), isWeak(false), weakKind(Alias),
+        split(false), visibility(0), definitionSeen(false), isExported(false),
         nameSize(n.size()), nameData(n.empty() ? nullptr : n.data()) {
     assert((!n.empty() || k <= LastDefinedCOFFKind) &&
            "If the name is empty, the Symbol must be a DefinedCOFF.");
@@ -127,6 +131,14 @@ public:
 
   // True if this symbol was referenced by a regular (non-bitcode) object.
   unsigned isUsedInRegularObj : 1;
+
+  // True if a typed object refers to this symbol, which resolves the
+  // reference as such an object needs.
+  unsigned isUsedInTypedObj : 1;
+
+  // True if this is __imp_X and an object that keeps no weak reference to X
+  // refers to it, which refers to X strongly.
+  unsigned keepsNoWeakDefault : 1;
 
   // True if we've seen both a lazy and an undefined symbol with this symbol
   // name, which means that we have enqueued an archive member load and should
@@ -161,6 +173,22 @@ public:
   enum WeakKind { Alias, NoLibrary, Library, WeakDefinition, AntiDependency };
   unsigned weakKind : 3;
   bool isAntiDep() const { return weakKind == AntiDependency; }
+
+  // True if what provides the symbol's address is not what provides its
+  // body, or a copy of it serves its readers, as its SymbolAux says.
+  unsigned split : 1;
+
+  // What the symbols of the name in typed objects state, merged: its
+  // visibility and, of its definitions, whether the source marks it for
+  // export and whether it is link-once or unique. These are the bits of
+  // llvm::COFF::SymbolVisibility, shifted down by 8.
+  unsigned visibility : 5;
+
+  // Whether a definition has stated the name's flags.
+  unsigned definitionSeen : 1;
+
+  // Whether the image exports the symbol for what its objects state of it.
+  unsigned isExported : 1;
 
 protected:
   // Symbol name length. Assume symbol lengths fit in a 32-bit integer.
@@ -228,7 +256,13 @@ public:
     return s->kind() == DefinedRegularKind;
   }
 
-  uint64_t getRVA() const { return (*data)->getRVA() + sym->Value; }
+  // A symbol keeps its object's offset, which a section the link resized
+  // maps to where that place now lies.
+  uint64_t getRVA() const {
+    SectionChunk *c = *data;
+    return c->getRVA() +
+           (c->resizable ? mapOffset(*c, sym->Value) : sym->Value);
+  }
   SectionChunk *getChunk() const { return *data; }
   uint32_t getValue() const { return sym->Value; }
 
@@ -284,14 +318,14 @@ private:
   const COFFLinkerContext &ctx;
 };
 
-// This symbol is used for linker-synthesized symbols like __ImageBase and
-// __safe_se_handler_table.
 // Whether s is absolute zero, as a weak external nothing defines resolves.
 inline bool isAbsoluteZero(const Symbol *s) {
   auto *d = dyn_cast<DefinedAbsolute>(s);
   return d && d->getVA() == 0;
 }
 
+// This symbol is used for linker-synthesized symbols like __ImageBase and
+// __safe_se_handler_table.
 class DefinedSynthetic : public Defined {
 public:
   explicit DefinedSynthetic(StringRef name, Chunk *c, uint32_t offset = 0)
@@ -324,8 +358,6 @@ public:
   static bool classof(const Symbol *s) { return s->kind() == LazyArchiveKind; }
 
   MemoryBufferRef getMemberBuffer();
-  // Whether the member is an import object, which defines another image's.
-  bool isImport();
 
   ArchiveFile *file;
   const Archive::Symbol sym;
@@ -400,13 +432,19 @@ public:
     return s->kind() == DefinedImportDataKind;
   }
 
-  uint64_t getRVA() { return getChunk()->getRVA(); }
+  uint64_t getRVA() { return getChunk()->getRVA() + file->offset; }
   Chunk *getChunk() { return location; }
   void setLocation(Chunk *addressTable) { location = addressTable; }
 
   StringRef getDLLName() { return file->dllName; }
   StringRef getExternalName() { return file->externalName; }
   uint16_t getOrdinal() { return file->hdr->OrdinalHint; }
+  // What the loader looks the import up by, as its lookup table and a word
+  // it binds in place hold it: where its hint and name lie, or its ordinal.
+  uint64_t getLookupEntry() {
+    return file->hintName ? file->hintName->getRVA()
+                          : (1ULL << 63) | getOrdinal();
+  }
 
   ImportFile *file;
   Chunk *&location;
@@ -540,11 +578,16 @@ void replaceSymbol(Symbol *s, ArgT &&... arg) {
                 "SymbolUnion not aligned enough");
   assert(static_cast<Symbol *>(static_cast<T *>(nullptr)) == nullptr &&
          "Not a Symbol");
-  bool canInline = s->canInline;
-  bool isUsedInRegularObj = s->isUsedInRegularObj;
+  Symbol old = *s;
   new (s) T(std::forward<ArgT>(arg)...);
-  s->canInline = canInline;
-  s->isUsedInRegularObj = isUsedInRegularObj;
+  s->canInline = old.canInline;
+  s->isUsedInRegularObj = old.isUsedInRegularObj;
+  // What objects state of a name is the name's, whatever defines it.
+  s->isUsedInTypedObj = old.isUsedInTypedObj;
+  s->keepsNoWeakDefault = old.keepsNoWeakDefault;
+  s->visibility = old.visibility;
+  s->definitionSeen = old.definitionSeen;
+  s->isExported = old.isExported;
 }
 } // namespace coff
 

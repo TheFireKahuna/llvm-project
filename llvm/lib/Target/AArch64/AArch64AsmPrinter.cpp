@@ -30,6 +30,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -107,6 +108,15 @@ class AArch64AsmPrinter : public AsmPrinter {
   unsigned PAuthIFuncNextUniqueID = 1;
   // The fast fail that the function's thread-pointer checks branch to.
   MCSymbol *ThreadPointerCheckFail = nullptr;
+  // The slow paths of the function's inline KCFI checks, each calling the
+  // type's check thunk with the target in X15 and returning to the call, and
+  // the 8 bytes each check expects before the entry.
+  struct KCFISlowPath {
+    MCSymbol *Slow, *Thunk, *Call, *Expected;
+    MCRegister Target;
+    uint64_t Word;
+  };
+  SmallVector<KCFISlowPath, 0> KCFISlowPaths;
 
 public:
   static char ID;
@@ -354,7 +364,13 @@ public:
     findFusedSites(
         IsPointerLoad,
         [&](const MachineInstr &Load, const MachineInstr &MI, unsigned &Op) {
-          COFF::FusedUse Use = AArch64_MC::getFusedUse(MI, Op);
+          // A step of a record chain reads as its instruction does.
+          MCInst Inst;
+          bool Step = AArch64::getTlsStep(MI.getOpcode());
+          if (Step)
+            MCInstLowering.Lower(&MI, Inst);
+          COFF::FusedUse Use = Step ? AArch64_MC::getFusedUse(Inst, Op)
+                                    : AArch64_MC::getFusedUse(MI, Op);
           if (Use == COFF::FusedUse::Call || Use == COFF::FusedUse::Jump)
             return Use;
           if (!optimizesFusedSites() ||
@@ -377,6 +393,11 @@ public:
                   Size)
             return -1;
           return MI.getOperand(2).getImm() * Size;
+        },
+        [](const MachineInstr &MI) {
+          const AArch64::TlsStepInfo *Step =
+              AArch64::getTlsStep(MI.getOpcode());
+          return Step ? int(Step->Step) : -1;
         });
 
     // The linker proves that an adrp and the instruction with the low part
@@ -475,8 +496,24 @@ public:
                         (!Page.getGlobal()->isStrongDefinitionForLinker() ||
                          !F->isStrongDefinitionForLinker() ||
                          F->hasMetadata("overridable"));
-          if (!IsTake && !IsPointerLoad(*Low))
+          // Any other load with a literal form of what the adrp names, from
+          // its register, which it is the last to read, is one literal load
+          // with the adrp directly before it, which states that it alone
+          // reads the register.
+          static constexpr unsigned LiteralLoads[] = {
+              AArch64::LDRWui, AArch64::LDRXui, AArch64::LDRSWui,
+              AArch64::LDRSui, AArch64::LDRDui, AArch64::LDRQui};
+          if (!IsTake && !IsPointerLoad(*Low)) {
+            if (is_contained(LiteralLoads, Low->getOpcode()) &&
+                Page.getTargetFlags() == AArch64II::MO_PAGE &&
+                Low->getOperand(1).getReg() == Reg &&
+                IsPageOf(Page, Low->getOperand(2)) &&
+                IsDead(MBB, Reg, std::next(Low))) {
+              MBB.splice(Low, &MBB, MI.getIterator());
+              OnlyNextReads.insert(&MI);
+            }
             continue;
+          }
           const MachineOperand &Offset = Low->getOperand(2);
           Register To = Low->getOperand(0).getReg();
           if (Low->getOperand(1).getReg() != Reg || !IsPageOf(Page, Offset) ||
@@ -524,6 +561,46 @@ public:
           if (Next->modifiesRegister(Reg, TRI) ||
               IsDead(MBB, Reg, std::next(Next)))
             OnlyNextReads.insert(&MI);
+        }
+      // The load of a record's guard that only a cbz or cbnz after it reads
+      // moves down to it, over what neither stores, calls nor touches its
+      // registers, and is the guard's test, which the linker deletes where
+      // the guard is set for good.
+      for (MachineBasicBlock &MBB : MF)
+        for (MachineInstr &MI : make_early_inc_range(MBB)) {
+          auto Fused = FusedSites.find(&MI);
+          if (Fused == FusedSites.end() ||
+              Fused->second.Use != COFF::FusedUse::Index ||
+              (Fused->second.Index & ~COFF::SiteFactViaFirst) != 12 ||
+              MI.getOpcode() != AArch64::LDRBBroX ||
+              MI.getOperand(3).getImm() || MI.getOperand(4).getImm())
+            continue;
+          Register Byte = MI.getOperand(0).getReg();
+          Register Base = MI.getOperand(1).getReg();
+          Register Index = MI.getOperand(2).getReg();
+          MachineBasicBlock::iterator Test = std::next(MI.getIterator());
+          while (Test != MBB.end() && (Test->isDebugInstr() ||
+                                       !(Test->mayStore() || Test->isCall() ||
+                                         Test->hasUnmodeledSideEffects() ||
+                                         Test->readsRegister(Byte, TRI) ||
+                                         Test->modifiesRegister(Byte, TRI) ||
+                                         Test->modifiesRegister(Base, TRI) ||
+                                         Test->modifiesRegister(Index, TRI))))
+            ++Test;
+          if (Test == MBB.end() ||
+              (Test->getOpcode() != AArch64::CBZW &&
+               Test->getOpcode() != AArch64::CBNZW) ||
+              Test->getOperand(0).getReg() != Byte ||
+              MBB.computeRegisterLiveness(TRI, Byte, std::next(Test)) !=
+                  MachineBasicBlock::LQR_Dead)
+            continue;
+          for (MachineInstr &I :
+               make_range(std::next(MachineBasicBlock::iterator(MI)), Test)) {
+            I.clearRegisterKills(Base, TRI);
+            I.clearRegisterKills(Index, TRI);
+          }
+          MBB.splice(Test, &MBB, MI.getIterator());
+          Fused->second.Index |= COFF::SiteFactGuardTest;
         }
 #ifdef EXPENSIVE_CHECKS
       MF.verify(nullptr, "After pairing addresses", &errs());
@@ -602,8 +679,8 @@ private:
 
   AArch64FunctionInfo *AArch64FI = nullptr;
 
-  /// The adds of a thread-local's offset part that only the next instruction
-  /// reads (COFF::SiteFactOnlyNextReads).
+  /// The adrps, and the adds of a thread-local's offset part, whose register
+  /// only the next instruction reads (COFF::SiteFactOnlyNextReads).
   SmallPtrSet<const MachineInstr *, 8> OnlyNextReads;
 
   /// Emit the LOHs contained in AArch64FI.
@@ -1003,6 +1080,94 @@ void AArch64AsmPrinter::emitKCFITypeId(const GlobalObject &F) {
 void AArch64AsmPrinter::LowerKCFI_CHECK(const MachineInstr &MI) {
   bool TP = MI.getOpcode() == AArch64::KCFI_CHECK_TP;
   Register AddrReg = MI.getOperand(TP).getReg();
+
+  // Where functions carry type prefixes, on COFF, the check is the one the
+  // type's thunk makes: a target in the image's code range below the type's
+  // extent, whose 8 bytes before the entry are the marker's end, the move
+  // and the type, is called here; any other goes to the type's check thunk
+  // first. X16 and X17 are the scratch registers, X9 for one that holds the
+  // target.
+  const Function &F = MI.getMF()->getFunction();
+  if (const auto *Marker = mdconst::extract_or_null<ConstantInt>(
+          F.getParent()->getModuleFlag("function-type-prefix"));
+      Marker && TM.getTargetTriple().isOSBinFormatCOFF() && !TP) {
+    uint32_t Type = MI.getOperand(1).getImm();
+    KCFISlowPath P = {OutContext.createTempSymbol(),
+                      OutContext.getOrCreateSymbol(COFF::KCFITypeName{
+                          COFF::KCFITypeName::Check, false, false, Type}
+                                                       .str()),
+                      OutContext.createTempSymbol(),
+                      OutContext.createTempSymbol(),
+                      AddrReg.asMCReg(),
+                      getTypePrefixPattern(Marker->getZExtValue(), 0) >> 32 |
+                          uint64_t(Type) << 32};
+    MCRegister S0 = AddrReg == AArch64::X16 ? AArch64::X9 : AArch64::X16;
+    MCRegister S1 = AddrReg == AArch64::X17 ? AArch64::X9 : AArch64::X17;
+    MCSymbol *Start =
+        OutContext.getOrCreateSymbol(COFF::KCFITypeName::CodeStart);
+    MCSymbol *Extent = OutContext.getOrCreateSymbol(
+        COFF::KCFITypeName{COFF::KCFITypeName::Extent, false, false, Type}
+            .str());
+    const MCExpr *Slow = MCSymbolRefExpr::create(P.Slow, OutContext);
+    MCOperand Page, Low;
+    MCInstLowering.lowerOperand(
+        MachineOperand::CreateMCSymbol(Start, AArch64II::MO_PAGE), Page);
+    MCInstLowering.lowerOperand(
+        MachineOperand::CreateMCSymbol(Start, AArch64II::MO_PAGEOFF |
+                                                  AArch64II::MO_NC),
+        Low);
+    EmitToStreamer(MCInstBuilder(AArch64::ADRP).addReg(S0).addOperand(Page));
+    EmitToStreamer(MCInstBuilder(AArch64::ADDXri)
+                       .addReg(S0)
+                       .addReg(S0)
+                       .addOperand(Low)
+                       .addImm(0));
+    EmitToStreamer(MCInstBuilder(AArch64::SUBXrs)
+                       .addReg(S0)
+                       .addReg(AddrReg)
+                       .addReg(S0)
+                       .addImm(0));
+    EmitToStreamer(MCInstBuilder(AArch64::MOVZXi)
+                       .addReg(S1)
+                       .addExpr(MCSpecifierExpr::create(
+                           MCSymbolRefExpr::create(Extent, OutContext),
+                           AArch64::S_ABS_G1, OutContext))
+                       .addImm(16));
+    EmitToStreamer(MCInstBuilder(AArch64::MOVKXi)
+                       .addReg(S1)
+                       .addReg(S1)
+                       .addExpr(MCSpecifierExpr::create(
+                           MCSymbolRefExpr::create(Extent, OutContext),
+                           AArch64::S_ABS_G0_NC, OutContext))
+                       .addImm(0));
+    EmitToStreamer(MCInstBuilder(AArch64::SUBSXrs)
+                       .addReg(AArch64::XZR)
+                       .addReg(S0)
+                       .addReg(S1)
+                       .addImm(0));
+    EmitToStreamer(
+        MCInstBuilder(AArch64::Bcc).addImm(AArch64CC::HS).addExpr(Slow));
+    int64_t PrefixNops =
+        F.getFnAttributeAsParsedInteger("patchable-function-prefix");
+    EmitToStreamer(MCInstBuilder(AArch64::LDURXi)
+                       .addReg(S0)
+                       .addReg(AddrReg)
+                       .addImm(-(PrefixNops * 4 + 8)));
+    EmitToStreamer(
+        MCInstBuilder(AArch64::LDRXl)
+            .addReg(S1)
+            .addExpr(MCSymbolRefExpr::create(P.Expected, OutContext)));
+    EmitToStreamer(MCInstBuilder(AArch64::SUBSXrs)
+                       .addReg(AArch64::XZR)
+                       .addReg(S0)
+                       .addReg(S1)
+                       .addImm(0));
+    EmitToStreamer(
+        MCInstBuilder(AArch64::Bcc).addImm(AArch64CC::NE).addExpr(Slow));
+    OutStreamer->emitLabel(P.Call);
+    KCFISlowPaths.push_back(P);
+    return;
+  }
 #ifndef NDEBUG
   // A tail call's epilogue may lie between the check and the call.
   const MachineInstr &Call = *find_if(
@@ -1670,6 +1835,26 @@ void AArch64AsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
 }
 
 void AArch64AsmPrinter::emitFunctionBodyEnd() {
+  // The check thunk and the check function it continues into preserve X15,
+  // and not the target's own register.
+  for (const KCFISlowPath &P : KCFISlowPaths) {
+    OutStreamer->emitLabel(P.Slow);
+    if (P.Target != AArch64::X15)
+      emitMovXReg(AArch64::X15, P.Target);
+    EmitToStreamer(MCInstBuilder(AArch64::BL)
+                       .addExpr(MCSymbolRefExpr::create(P.Thunk, OutContext)));
+    if (P.Target != AArch64::X15)
+      emitMovXReg(P.Target, AArch64::X15);
+    EmitToStreamer(MCInstBuilder(AArch64::B)
+                       .addExpr(MCSymbolRefExpr::create(P.Call, OutContext)));
+  }
+  if (!KCFISlowPaths.empty())
+    OutStreamer->emitValueToAlignment(Align(8));
+  for (const KCFISlowPath &P : KCFISlowPaths) {
+    OutStreamer->emitLabel(P.Expected);
+    OutStreamer->emitInt64(P.Word);
+  }
+  KCFISlowPaths.clear();
   if (ThreadPointerCheckFail) {
     OutStreamer->emitLabel(ThreadPointerCheckFail);
     EmitToStreamer(MCInstBuilder(AArch64::MOVZWi)
@@ -3966,6 +4151,17 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
   if (OnlyNextReads.contains(MI))
     OutStreamer->emitCOFFSiteFact(COFF::SiteFactOnlyNextReads, 0);
 
+  // A step of a record chain states its step, and a select the arm whose
+  // register it writes.
+  if (const AArch64::TlsStepInfo *Step = AArch64::getTlsStep(MI->getOpcode())) {
+    Register Out = MI->getOperand(0).getReg();
+    emitTlsStepMarker(*MI, Step->Step,
+                      Step->Real != AArch64::CSELXr       ? 0
+                      : Out == MI->getOperand(1).getReg() ? 1
+                      : Out == MI->getOperand(2).getReg() ? 2
+                                                          : 0);
+  }
+
   // Do any auto-generated pseudo lowerings.
   if (MCInst OutInst; lowerPseudoInstExpansion(MI, OutInst)) {
     EmitToStreamer(*OutStreamer, OutInst);
@@ -4785,16 +4981,14 @@ void AArch64AsmPrinter::emitInstruction(const MachineInstr *MI) {
 }
 
 void AArch64AsmPrinter::emitFusedSite(const MachineInstr *MI) {
-  auto GetPointer = [&](const MachineInstr &Load) {
-    const MachineOperand &Pointer = Load.getOperand(2);
-    return Pointer.isGlobal() ? MCInstLowering.GetGlobalAddressSymbol(Pointer)
-                              : MCInstLowering.GetExternalSymbolSymbol(Pointer);
-  };
-  emitDerivedReads(*MI, GetPointer);
   FusedSite Site = FusedSites.lookup(MI);
   if (!Site.Load)
     return;
-  AsmPrinter::emitFusedSite(Site, GetPointer(*Site.Load));
+  const MachineOperand &Pointer = Site.Load->getOperand(2);
+  AsmPrinter::emitFusedSite(
+      Site, Pointer.isGlobal()
+                ? MCInstLowering.GetGlobalAddressSymbol(Pointer)
+                : MCInstLowering.GetExternalSymbolSymbol(Pointer));
 }
 
 void AArch64AsmPrinter::recordIfImportCall(

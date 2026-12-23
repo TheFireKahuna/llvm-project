@@ -55,8 +55,8 @@
 # DEBUG:     Name: imp.dll
 # DEBUG-NOT: Name: imp.dll
 
-# BAD:     error: bad.obj: .data+0x18: addresses fn+4, but imp.dll exports neither fn$so4 nor fn$ap4
-# BAD:     error: bad.obj: .data+0x0: holds an address inside obj, for which imp.dll exports no name: the image computes it as it starts, which needs __llvm_fill_dll; link the builtins library
+# BAD:     error: bad.obj: .data+0x18: {{.*}} addresses fn+4, but imp.dll exports neither fn$so4 nor fn$ap4
+# BAD:     error: the image binds or computes words as it starts, which needs the runtime's __llvm_fill_dll; link the builtins library
 
 #--- imp.def
 LIBRARY imp.dll

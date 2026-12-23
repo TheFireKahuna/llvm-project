@@ -34,7 +34,8 @@
 # X64-NEXT:    callq {{.*}} <f>
 # X64-NEXT:    48 8d 05 {{.*}} leaq {{.*}} <v+0x4>
 # X64-NEXT:    4c 8d 25 {{.*}} leaq {{.*}} # 0x[[#%x,V - 16]]
-# X64-NEXT:    movq $0x0, %rcx
+# X64-NEXT:    48 8d 05 {{.*}} leaq {{.*}} <v+0x8>
+# X64-NEXT:    movl $0x0, %ecx
 # X64-NEXT:    leaq 0x8(%rcx), %rcx
 # X64-NEXT:    leaq {{.*}} <u>
 # X64-NEXT:    movl (%rax), %ecx
@@ -79,8 +80,10 @@
 # X64-NEXT:    movq $0x0, %rdx
 # X64-NEXT:    callq *%rdx
 # X64-NEXT:    retq
-## A mov reads the flags that the fourth load leaves alone, and the last
-## pointer holds an absolute address.
+## The first three loads state the flags dead, and a mov reads those that
+## the fourth leaves alone: a zero is the xor of the register where it may
+## change them, and else, as the last pointer's absolute address is,
+## mov r32, imm32.
 # X64-LABEL: <zero>:
 # X64-NEXT:    31 c9 xorl %ecx, %ecx
 # X64-NEXT:    testq %rcx, %rcx
@@ -88,9 +91,9 @@
 # X64-NEXT:    cmpq $0x1, %r9
 # X64-NEXT:    d5 55 31 c9 xorl %r25d, %r25d
 # X64-NEXT:    testq %r25, %r25
-# X64-NEXT:    movq $0x0, %rdx
+# X64-NEXT:    ba 00 00 00 00 movl $0x0, %edx
 # X64-NEXT:    movq %rdx, %rax
-# X64-NEXT:    movq $0x1234, %rcx
+# X64-NEXT:    b9 34 12 00 00 movl $0x1234, %ecx
 
 ## The image holds no pointer to v or to f: its read-only data is the byte
 ## of the span and its empty offer table, and on ARM64 the table alone.
@@ -185,6 +188,9 @@
 # A64-NEXT:    add x8, x8, #0xffc
 # A64-NEXT:    ldp w1, w2, [x8]
 # A64-NEXT:    ret
+# A64-LABEL: <fpread>:
+# A64-NEXT:    ldr s0, 0x[[#%x,]] <v+0x4>
+# A64-NEXT:    ret
 # A64-LABEL: <same>:
 # A64-NEXT:    adrp x8, 0x[[#%x,]]
 # A64-NEXT:    nop
@@ -246,6 +252,10 @@ main:
   movq __imp_v(%rip), %r12
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
   leaq -16(%r12), %r12
+## As compiled code has it: the load of a fused add is a fused read.
+  movq __imp_v@FUSED(%rip), %rax
+  .reloc ., IMAGE_REL_LLVM_FUSED_ADD
+  leaq 8(%rax), %rax
   movq __imp_w(%rip), %rcx
   .reloc ., IMAGE_REL_LLVM_FUSED_ADD
   leaq 8(%rcx), %rcx
@@ -320,10 +330,13 @@ test:
   .section .text$z,"xr"
   .globl zero
 zero:
+  .site_fact 17, 0x10000
   movq __imp_w(%rip), %rcx
   testq %rcx, %rcx
+  .site_fact 17, 0x10000
   movq __imp_w(%rip), %r9
   cmpq $1, %r9
+  .site_fact 17, 0x10000
   movq __imp_w(%rip), %r25
   testq %r25, %r25
   movq __imp_w(%rip), %rdx
@@ -451,6 +464,14 @@ main:
   ldr x8, [x8, :fused_lo12:__imp_e]
   .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_e
   ldp w1, w2, [x8]
+  ret
+
+## A load of a floating-point register has a literal form too.
+  fn fpread, .text$q
+  adrp x8, __imp_v
+  ldr x8, [x8, :fused_lo12:__imp_v]
+  .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_v
+  ldr s0, [x8, #4]
   ret
 
 ## The sum does not fit the first add.

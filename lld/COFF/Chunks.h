@@ -32,6 +32,8 @@ using llvm::object::COFFSymbolRef;
 using llvm::object::SectionRef;
 
 class Baserel;
+struct Relocation;
+struct SectionAux;
 class Defined;
 class DefinedImportData;
 class DefinedRegular;
@@ -77,9 +79,9 @@ public:
     // Treat zero byte alignment as 1 byte alignment.
     align = align ? align : 1;
     assert(llvm::isPowerOf2_32(align) && "alignment is not a power of 2");
-    p2Align = llvm::Log2_32(align);
-    assert(p2Align <= Log2MaxSectionAlignment &&
+    assert(llvm::Log2_32(align) <= Log2MaxSectionAlignment &&
            "impossible requested alignment");
+    p2Align = llvm::Log2_32(align);
   }
 
   // Write this chunk to a mmap'ed file, assuming Buf is pointing to
@@ -131,9 +133,10 @@ public:
   void setEntryThunk(Defined *entryThunk);
 
 protected:
-  Chunk(Kind k = OtherKind) : chunkKind(k), hasData(true), p2Align(0) {}
+  Chunk(Kind k = OtherKind)
+      : chunkKind(k), hasData(true), p2Align(0), leftOut(0) {}
 
-  const Kind chunkKind;
+  const Kind chunkKind : 3;
 
 public:
   // Returns true if this has non-zero data. BSS chunks return
@@ -145,7 +148,11 @@ public:
 public:
   // The alignment of this chunk, stored in log2 form. The writer uses the
   // value.
-  uint8_t p2Align : 7;
+  uint8_t p2Align : 4;
+  // The bytes at the chunk's start that the image leaves out: its address
+  // counts them, so every offset into it stands, and they lie over the end of
+  // what precedes it.
+  uint8_t leftOut;
 
   // The output section index for this chunk. The first valid section number is
   // one.
@@ -239,20 +246,23 @@ public:
                               std::random_access_iterator_tag, Symbol *> {
     friend SectionChunk;
 
-    ObjFile *file;
+    const SectionChunk *chunk;
 
-    symbol_iterator(ObjFile *file, const coff_relocation *i)
-        : symbol_iterator::iterator_adaptor_base(i), file(file) {}
+    symbol_iterator(const SectionChunk *chunk, const coff_relocation *i)
+        : symbol_iterator::iterator_adaptor_base(i), chunk(chunk) {}
 
   public:
     symbol_iterator() = default;
 
-    Symbol *operator*() const { return file->getSymbol(I->SymbolTableIndex); }
+    Symbol *operator*() const { return chunk->getRelocTarget(*I); }
   };
 
   SectionChunk(ObjFile *file, const coff_section *header, Kind k = SectionKind);
   static bool classof(const Chunk *c) { return c->kind() <= SectionECKind; }
-  size_t getSize() const { return header->SizeOfRawData; }
+  size_t getSize() const {
+    return resizable ? getResizedSize() : header->SizeOfRawData;
+  }
+  size_t getResizedSize() const;
   ArrayRef<uint8_t> getContents() const;
   void writeTo(uint8_t *buf) const;
   MachineTypes getMachine() const;
@@ -274,17 +284,28 @@ public:
   }
   void getBaserels(std::vector<Baserel> *res);
   bool isCOMDAT() const;
-  void applyRelocation(uint8_t *off, const coff_relocation &rel) const;
-  void applyRelX64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelX86(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelARM(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                     uint64_t p, uint64_t imageBase) const;
-  void applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                    uint64_t p, uint64_t imageBase) const;
+  // Applies rel, whose field is at off, at offset in the section as written.
+  // r is the scan's relocation where the scan kept one: it names the target,
+  // and the one after it a PAIR's.
+  void applyRelocation(uint8_t *off, const coff_relocation &rel,
+                       uint32_t offset, const Relocation *r) const;
+  const coff_relocation *getPair(const coff_relocation &rel) const;
+
+  // The symbol a relocation refers to, or null for one that refers to none: a
+  // type that names no symbol, and outside an object LLVM made for Windows
+  // Itanium or NT-POSIX a PAIR, whose symbol keeps nothing live, as in
+  // link.exe.
+  Symbol *getRelocTarget(const coff_relocation &rel) const;
+
+  // The offset from its symbol that the field of rel holds, or that its span
+  // states where the field, an ARM64 instruction's, holds none.
+  int64_t getAddend(const coff_relocation &rel) const;
+
+  // What the link knows of this section beyond its header, or null; and the
+  // same, made where it is none, which is only while no other thread reads
+  // the records of the section's object.
+  SectionAux *getAux() const;
+  SectionAux &allocateAux();
 
   void getRuntimePseudoRelocs(std::vector<RuntimePseudoReloc> &res);
 
@@ -311,8 +332,8 @@ public:
 
   // Allow iteration over the bodies of this chunk's relocated symbols.
   llvm::iterator_range<symbol_iterator> symbols() const {
-    return llvm::make_range(symbol_iterator(file, relocsData),
-                            symbol_iterator(file, relocsData + relocsSize));
+    return llvm::make_range(symbol_iterator(this, relocsData),
+                            symbol_iterator(this, relocsData + relocsSize));
   }
 
   ArrayRef<coff_relocation> getRelocs() const {
@@ -376,9 +397,9 @@ public:
   // The COMDAT leader symbol if this is a COMDAT chunk.
   DefinedRegular *sym = nullptr;
 
-  // The CRC of the contents as described in the COFF spec 4.5.5.
-  // Auxiliary Format 5: Section Definitions. Used for ICF.
-  uint32_t checksum = 0;
+  // One more than the index of the section's SectionAux among its object's,
+  // or 0 where the link knows nothing more of it.
+  uint32_t aux = 0;
 
   // Used by the garbage collector.
   bool live;
@@ -386,6 +407,14 @@ public:
   // Whether this section needs to be kept distinct from other sections during
   // ICF. This is set by the driver using address-significance tables.
   bool keepUnique = false;
+
+  // Whether the object states that the link may change this section's size:
+  // every value that depends on its layout is then one the link recomputes.
+  bool resizable : 1;
+
+  // Whether ICF must never fold this section: a program enumerates it
+  // through __start_ and __stop_ symbols.
+  bool keepDistinct : 1;
 
   // The COMDAT selection if this is a COMDAT chunk.
   llvm::COFF::COMDATType selection = (llvm::COFF::COMDATType)0;
@@ -449,6 +478,12 @@ inline StringRef Chunk::getSectionName() const {
   if (isa<SectionChunk>(this))
     return static_cast<const SectionChunk *>(this)->getSectionName();
   return static_cast<const NonSectionChunk *>(this)->getSectionName();
+}
+
+// Whether c is of the group .tls and .tls$*, which the loader's or the
+// image's thread-local template is, as link.exe groups it.
+inline bool isTlsChunk(const Chunk *c) {
+  return c->getSectionName().split('$').first == ".tls";
 }
 
 inline void Chunk::getBaserels(std::vector<Baserel> *res) {
@@ -578,6 +613,9 @@ public:
   // to avoid generating unnecessary thunks.
   bool live;
 
+  // Has the thunk jump through another pointer to the function.
+  void setPointer(Defined *s) { impSymbol = s; }
+
 protected:
   Defined *impSymbol;
   COFFLinkerContext &ctx;
@@ -620,12 +658,20 @@ public:
       : ImportThunkChunk(ctx, s), machine(machine) {
     setAlignment(4);
   }
-  size_t getSize() const override { return sizeof(importThunkARM64); }
+  size_t getSize() const override;
   void writeTo(uint8_t *buf) const override;
   MachineTypes getMachine() const override { return machine; }
+  bool verifyRanges() override;
+  uint32_t extendRanges() override;
 
 private:
+  // In an image of typed objects the thunk starts as the literal load of
+  // its pointer and the br, and takes the adrp form once the layout puts the
+  // pointer beyond the load's reach.
+  bool near() const;
+
   MachineTypes machine;
+  bool far = false;
 };
 
 // ARM64EC __impchk_* thunk implementation.
@@ -676,7 +722,11 @@ public:
   void writeTo(uint8_t *buf) const override;
   MachineTypes getMachine() const override { return machine; }
 
+  // What the thunk reaches: target, and an offset from it that the branch's
+  // relocation states; and how it unwinds, empty as a leaf.
   Defined *target;
+  int64_t addend = 0;
+  StringRef unwind;
 
 private:
   MachineTypes machine;
@@ -710,6 +760,23 @@ public:
   size_t getSize() const override;
   void getBaserels(std::vector<Baserel> *res) override;
   void writeTo(uint8_t *buf) const override;
+  Defined *getTarget() const { return sym; }
+  void setTarget(Defined *s) { sym = s; }
+  // A pointer is plain read-only data, which lies with other such data
+  // unless it is a word that a writer's words lie apart for.
+  StringRef getSectionName() const override { return ".rdata"; }
+  uint32_t getOutputCharacteristics() const override {
+    return llvm::COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+           llvm::COFF::IMAGE_SCN_MEM_READ;
+  }
+
+  // Whether a site still reads the pointer once the relocations are scanned;
+  // the image holds no pointer that none reads.
+  bool live = false;
+  // Whether an object that states no sites, and whose code reads the
+  // pointer, is told that what it imports is local: not where the pointer is
+  // to the default of a weak reference.
+  bool reported = true;
 
 private:
   Defined *sym;
@@ -736,26 +803,26 @@ struct ChunkAndOffset {
 
 using SymbolRVASet = llvm::DenseSet<ChunkAndOffset>;
 
-// Table which contains symbol RVAs. Used for /safeseh and /guard:cf.
+// Table which contains symbol RVAs, each followed by a flag byte where the
+// table has flags, the entry's from flags or else zero. Used for /safeseh and
+// /guard.
 class RVATableChunk : public NonSectionChunk {
 public:
-  explicit RVATableChunk(SymbolRVASet s) : syms(std::move(s)) {}
-  size_t getSize() const override { return syms.size() * 4; }
+  RVATableChunk(SymbolRVASet s, bool hasFlag,
+                llvm::DenseMap<ChunkAndOffset, uint8_t> flags)
+      : syms(std::move(s)), flags(std::move(flags)), hasFlag(hasFlag) {}
+  size_t getSize() const override { return syms.size() * (hasFlag ? 5 : 4); }
   void writeTo(uint8_t *buf) const override;
+  // Orders the entries as the layout places them, one per address, and
+  // returns their number.
+  size_t settle();
 
 private:
+  // The entries in order, each its RVA above its flag.
+  SmallVector<uint64_t, 0> entries;
   SymbolRVASet syms;
-};
-
-// Table which contains symbol RVAs with flags. Used for /guard:ehcont.
-class RVAFlagTableChunk : public NonSectionChunk {
-public:
-  explicit RVAFlagTableChunk(SymbolRVASet s) : syms(std::move(s)) {}
-  size_t getSize() const override { return syms.size() * 5; }
-  void writeTo(uint8_t *buf) const override;
-
-private:
-  SymbolRVASet syms;
+  llvm::DenseMap<ChunkAndOffset, uint8_t> flags;
+  bool hasFlag;
 };
 
 // Windows-specific.
@@ -892,7 +959,8 @@ private:
   uint8_t size;
 };
 
-// Dynamic relocation chunk containing ARM64X relocations for the hybrid image.
+// Dynamic relocation chunk containing ARM64X relocations for the hybrid image,
+// and the function-override record of an image whose bodies Windows selects.
 class DynamicRelocsChunk : public NonSectionChunk {
 public:
   DynamicRelocsChunk() {}
@@ -906,6 +974,8 @@ public:
   }
 
   void set(Arm64XRelocVal offset, Arm64XRelocVal value);
+
+  std::vector<uint8_t> functionOverrides;
 
 private:
   std::vector<Arm64XDynamicRelocEntry> arm64xRelocs;
@@ -978,6 +1048,12 @@ void applyArm64Addr(uint8_t *off, uint64_t s, uint64_t p, int shift);
 void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit);
 void applyArm64Branch26(uint8_t *off, int64_t v);
 
+// Writes the value of a relocation of the type at loc in bytes the linker
+// makes, for a target at s from place p, as an object's relocation would be,
+// and returns whether its field holds it.
+bool applyValue(uint16_t machine, uint8_t *loc, uint16_t type, uint64_t s,
+                uint64_t p, uint64_t imageBase = 0);
+
 // Convenience class for initializing a coff_section with specific flags.
 class FakeSection {
 public:
@@ -997,6 +1073,39 @@ public:
   }
 
   SectionChunk chunk;
+};
+
+// The RVA that f's field reaches, once what it names is placed.
+uint64_t getFixupRVA(const Fixup &f);
+
+// Bytes the link makes, with their relocations: a stub, a cell, a table.
+// Each is placed and written as a section is.
+class Blob : public NonSectionChunk {
+public:
+  Blob(COFFLinkerContext &ctx, StringRef section, uint32_t characteristics,
+       ArrayRef<uint8_t> bytes, uint32_t align);
+
+  size_t getSize() const override { return data.size(); }
+  StringRef getSectionName() const override { return section; }
+  uint32_t getOutputCharacteristics() const override {
+    return characteristics;
+  }
+  MachineTypes getMachine() const override;
+  void writeTo(uint8_t *buf) const override;
+  void getBaserels(std::vector<Baserel> *res) override;
+  bool verifyRanges() override;
+  uint32_t extendRanges() override;
+
+  llvm::SmallVector<uint8_t, 0> data;
+  llvm::SmallVector<Fixup, 2> fixups;
+  // Of a guard, the symbol that its sites reach it by, which the sites that
+  // are alike share.
+  Symbol *sym = nullptr;
+
+private:
+  COFFLinkerContext &ctx;
+  StringRef section;
+  uint32_t characteristics;
 };
 
 } // namespace lld::coff

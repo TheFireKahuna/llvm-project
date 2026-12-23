@@ -361,7 +361,8 @@ void MCWinCOFFStreamer::emitCOFFSiteFact(uint64_t Fact, uint64_t Value) {
     getWriter().SiteFacts.push_back({Here, Fact, Value});
   } else if (Fact == COFF::SiteFactIndex) {
     // The instruction of the site states the rest of each value.
-    Site->Index = Value & (15 | COFF::SiteFactViaFirst);
+    Site->Index =
+        Value & (15 | COFF::SiteFactViaFirst | COFF::SiteFactGuardTest);
   } else if (Fact == COFF::SiteFactThreadPointer) {
     Site->ThreadPointer = Value & 31;
   } else {
@@ -686,6 +687,19 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
         getMachine(getContext()) == COFF::IMAGE_FILE_MACHINE_AMD64 ? 4 : 6;
   if (Expr)
     visitUsedExpr(*Expr);
+  // A record chain's step states its step, and an ARM64 select its arm, as
+  // the addend of the record's import pointer: the number's operands.
+  MCValue Value;
+  if (COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_TLS_STEP) {
+    if (!Expr || !Expr->evaluateAsRelocatable(Value, nullptr) ||
+        !Value.getAddSym() || Value.getSubSym() || Value.getConstant() < 0 ||
+        !COFF::getRelocRow(getMachine(getContext()),
+                           Type + Value.getConstant()))
+      return getContext().reportError(
+          Loc, Name + " does not name a pointer and a step it has");
+    Type += Value.getConstant();
+    Expr = MCSymbolRefExpr::create(Value.getAddSym(), getContext());
+  }
   auto *Pointer = dyn_cast_or_null<MCSymbolRefExpr>(Expr);
   Markers.push_back({Pointer ? &Pointer->getSymbol() : nullptr,
                      Loc,
@@ -698,18 +712,16 @@ void MCWinCOFFStreamer::emitRelocDirective(const MCExpr &Offset, StringRef Name,
                      {}});
 }
 
-// Whether a marker of \p Use whose fact states \p Index marks a reader of a
-// value a record chain derived, which leaves the marker to that reader.
-static bool readsDerived(int Index, COFF::FusedUse Use) {
-  return Use == COFF::FusedUse::Index &&
-         (Index & 15) >= int(COFF::SiteFactIndexPlace) &&
-         (Index & 15) <= int(COFF::SiteFactIndexForm);
+// Whether a marker of \p Type marks a step of a record chain, which leaves
+// the instruction's own site to another marker.
+static bool isTlsStep(uint16_t Type) {
+  return COFF::getRelocFamily(Type) == COFF::IMAGE_REL_LLVM_TLS_STEP;
 }
 
 const MCWinCOFFStreamer::PendingMarker *
 MCWinCOFFStreamer::getFusedSite() const {
   for (const PendingMarker &Site : Markers)
-    if (Site.Use != COFF::FusedUse::None && !readsDerived(Site.Index, Site.Use))
+    if (Site.Use != COFF::FusedUse::None && !isTlsStep(Site.Type))
       return &Site;
   return nullptr;
 }
@@ -720,7 +732,7 @@ void MCWinCOFFStreamer::selectFusedIndex(const MCInst &Inst,
   const PendingMarker *Site = getFusedSite();
   if (!Site || Site->Use != COFF::FusedUse::Index)
     return;
-  int Word = Site->Index & ~int(COFF::SiteFactViaFirst);
+  int Word = Site->Index & 15;
   if (Word == 0)
     Use = Use == COFF::FusedUse::Access ? COFF::FusedUse::Index
                                         : COFF::FusedUse::None;
@@ -758,13 +770,12 @@ unsigned MCWinCOFFStreamer::checkFused(const MCInst &Inst,
     PendingMarker &Site = Markers[I];
     FusedSiteForm Form{Site.Type};
     // A fused site begins at its marker, and has the form the marker's type
-    // says. A reader of a value a record chain derived reads it in its first
-    // register source where the code says ViaFirst, and otherwise in its
-    // second or only one; the linker may resize it, or delete it with its
-    // chain.
+    // says. A step of a record chain reads its value in its first register
+    // source where its step says ViaFirst, and otherwise in its second or
+    // only one; the linker may resize it, or delete it with its chain.
     unsigned Op = RegOp;
     bool IsSite = &Site == Own && Use == Site.Use;
-    if (readsDerived(Site.Index, Site.Use)) {
+    if (isTlsStep(Site.Type)) {
       SmallVector<unsigned, 3> Sources;
       for (unsigned I = Desc.getNumDefs(), E = Inst.getNumOperands(); I != E;
            ++I)
@@ -772,7 +783,11 @@ unsigned MCWinCOFFStreamer::checkFused(const MCInst &Inst,
           Sources.push_back(I);
       IsSite = !Sources.empty();
       if (IsSite)
-        Op = Sources[Site.Index & COFF::SiteFactViaFirst || Sources.size() == 1
+        Op = Sources[COFF::getTlsStep(
+                         Machine,
+                         COFF::getSiteField(Site.Type, COFF::SiteField::Step))
+                                 .ViaFirst ||
+                             Sources.size() == 1
                          ? 0
                          : 1];
     }
@@ -784,27 +799,8 @@ unsigned MCWinCOFFStreamer::checkFused(const MCInst &Inst,
       reportMisplacedFusedSite(Site);
       Form.Type = 0;
     }
-    // The fact of a fused index states its step of a record chain: the second
-    // marker of one pointer at an instruction states only that; the first of
-    // two is the chain's select; and the instruction tells the steps that
-    // read one value apart.
-    if (Site.Index >= 0) {
-      COFF::IndexSite Index = COFF::getIndexSite(
-          Machine, Site.Index | Form.IndexBits |
-                       uint64_t(Form.SecondStep)
-                           << COFF::SiteFactIndexStepShift);
-      bool HasPrev = I && Markers[I - 1].Index >= 0 &&
-                     Markers[I - 1].Pointer == Site.Pointer;
-      bool HasNext = I + 1 != E && Markers[I + 1].Index >= 0 &&
-                     Markers[I + 1].Pointer == Site.Pointer;
-      if (Index.Step != COFF::ChainStep::None && HasPrev)
-        Index.Step = COFF::ChainStep::Second;
-      else if (Index.Step != COFF::ChainStep::None &&
-               Index.Word > COFF::SiteFactIndexPlace && HasNext)
-        Index.Step = COFF::ChainStep::Select;
-      Site.Facts.push_back(
-          {COFF::SiteFactIndex, COFF::makeIndexSite(Machine, Index)});
-    }
+    if (Site.Index >= 0)
+      Site.Facts.push_back({COFF::SiteFactIndex, uint64_t(Site.Index)});
     if (Site.ThreadPointer >= 0)
       Site.Facts.push_back({COFF::SiteFactThreadPointer,
                             Site.ThreadPointer | Form.ThreadPointerBits});

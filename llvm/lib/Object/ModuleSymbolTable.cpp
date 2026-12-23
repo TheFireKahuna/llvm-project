@@ -62,6 +62,13 @@ void ModuleSymbolTable::addModule(Module *M) {
     SymTab.push_back(new (AsmSymbols.Allocate())
                          AsmSymbol(std::string(Name), Flags));
   });
+
+  // The object also has the plain entry of a function passed its thread
+  // pointer, which code generation makes and names as the function is named.
+  for (Function &F : *M)
+    if (!F.hasLocalLinkage() && hasThreadPointerPlainEntry(F))
+      SymTab.push_back(new (AsmSymbols.Allocate())
+                           AsmSymbol(F.getName().str(), getSymbolFlags(&F)));
 }
 
 static void

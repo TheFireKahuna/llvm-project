@@ -39,6 +39,7 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/CodeGenCommonISel.h"
@@ -6782,6 +6783,64 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
     return SDValue(DAG.getMachineNode(AArch64::TLS_BASE, DL, MVT::i64, MVT::i64,
                                       Op.getOperand(1)),
                    0);
+  case Intrinsic::threadlocal_record_base: {
+    // A record's chain, one step to each pseudo, which names the record: the
+    // place and the form from the place word the record holds the address
+    // of, the base at the thread pointer plus the place, the wide word at the
+    // thread pointer indexed by the place, decoded with the key and rotated,
+    // and the base the form selects. The words it reads are fixed for the
+    // thread's life.
+    MachineFunction &MF = DAG.getMachineFunction();
+    auto Invariant =
+        MachineMemOperand::MOInvariant | MachineMemOperand::MODereferenceable;
+    const GlobalValue *Record =
+        cast<GlobalAddressSDNode>(Op.getOperand(2))->getGlobal();
+    SDValue Rec = DAG.getTargetGlobalAddress(Record, DL, MVT::i64, 0,
+                                             AArch64II::MO_DLLIMPORT);
+    SDValue Word =
+        DAG.getLoad(MVT::i64, DL, DAG.getEntryNode(), Op.getOperand(2),
+                    MachinePointerInfo(Record), Align(8), Invariant);
+    SDValue Key = DAG.getLoad(
+        MVT::i64, DL, DAG.getEntryNode(), Op.getOperand(3),
+        MachinePointerInfo(
+            cast<GlobalAddressSDNode>(Op.getOperand(3))->getGlobal()),
+        Align(8), Invariant);
+    SDValue Zero = DAG.getTargetConstant(0, DL, MVT::i32);
+    MachineSDNode *Place = DAG.getMachineNode(
+        AArch64::TLS_STEP_PLACE, DL, MVT::i64, MVT::i64,
+        {Word, DAG.getTargetConstant(TP_PLACE_AT / 8, DL, MVT::i32), Rec});
+    SDValue Pl(Place, 0), Tp = Op.getOperand(1);
+    SDValue Base(DAG.getMachineNode(AArch64::TLS_STEP_BASE, DL, MVT::i64,
+                                    {Tp, Pl, Zero, Rec}),
+                 0);
+    MachineSDNode *Wide = DAG.getMachineNode(
+        AArch64::TLS_STEP_WIDE, DL, MVT::i64, {Tp, Pl, Zero, Zero, Rec});
+    SDValue Decoded(DAG.getMachineNode(
+                        AArch64::TLS_STEP_DECODE, DL, MVT::i64,
+                        {Key, SDValue(Wide, 0),
+                         DAG.getTargetConstant(AArch64_AM::getShifterImm(
+                                                   AArch64_AM::ROR, TP_ROTATE),
+                                               DL, MVT::i32),
+                         Rec}),
+                    0);
+    MachineSDNode *Form =
+        DAG.getMachineNode(AArch64::TLS_STEP_FORM, DL, MVT::i64, MVT::Glue,
+                           {SDValue(Place, 1), Zero, Zero, Rec});
+    DAG.setNodeMemRefs(
+        Place, {MF.getMachineMemOperand(MachinePointerInfo(),
+                                        MachineMemOperand::MOLoad | Invariant,
+                                        16, Align(8))});
+    DAG.setNodeMemRefs(
+        Wide, {MF.getMachineMemOperand(MachinePointerInfo(),
+                                       MachineMemOperand::MOLoad | Invariant, 8,
+                                       Align(8))});
+    return SDValue(
+        DAG.getMachineNode(AArch64::TLS_STEP_SELECT, DL, MVT::i64,
+                           {Decoded, Base,
+                            DAG.getTargetConstant(AArch64CC::NE, DL, MVT::i32),
+                            Rec, SDValue(Form, 1)}),
+        0);
+  }
   case Intrinsic::thread_pointer: {
     // On Windows it is the thread's TLS array, through which native TLS
     // reaches the variables of every image.

@@ -289,13 +289,9 @@ protected:
   };
   /// The current function's fused reads and sites.
   DenseMap<const MachineInstr *, FusedSite> FusedSites;
-  /// The values of record chains that each instruction reads, each with the
-  /// load of the pointer its marker names and its COFF::SiteFactIndex code.
-  struct DerivedRead {
-    const MachineInstr *Load;
-    uint8_t Code;
-  };
-  DenseMap<const MachineInstr *, SmallVector<DerivedRead, 2>> DerivedReads;
+  /// The steps of record chains that the current function states, each with
+  /// its record.
+  DenseMap<const MachineInstr *, const GlobalValue *> TlsSteps;
 
   /// For dso_local functions, the current $local alias for the function.
   MCSymbol *CurrentFnBeginLocal = nullptr;
@@ -1006,15 +1002,15 @@ public:
                      SmallVectorImpl<MachineInstr *> &DebugValues,
                      function_ref<void(MachineInstr &)> Reader,
                      unsigned DefOp = 0) const;
-  /// Finds the instructions that read the values record chains derive, after
-  /// findFusedSites, which \p GetWord serves.
-  void findDerivedReads(
-      function_ref<int(const MachineInstr &, const MachineInstr &)> GetWord);
-  /// Emits the markers of the record chains' values that \p MI reads, with
-  /// the pointer that \p GetPointer gives for the load of each.
-  void emitDerivedReads(
-      const MachineInstr &MI,
-      function_ref<const MCSymbol *(const MachineInstr &)> GetPointer);
+  /// Finds the record chains whose steps the function states, after
+  /// findFusedSites, which \p GetWord and \p GetStep serve.
+  void findRecordChains(
+      function_ref<int(const MachineInstr &, const MachineInstr &)> GetWord,
+      function_ref<int(const MachineInstr &)> GetStep);
+  /// Emits the marker of \p MI, step \p Step of a record chain whose record
+  /// is its last explicit operand, where the function states its chain; at
+  /// an ARM64 select, \p Arm is the arm whose register it writes.
+  void emitTlsStepMarker(const MachineInstr &MI, unsigned Step, unsigned Arm);
 
   /// Finds the current function's fused sites where the object states them,
   /// before any instruction is emitted or described. \p IsPointerLoad says
@@ -1029,7 +1025,9 @@ public:
   /// instruction loads whole, where the first is a load of the record's
   /// pointer and the second a load through a register, and otherwise a
   /// negative number: the instructions that read such a word as \p GetUse
-  /// says a fused index does are sites as well. \p Place is given
+  /// says a fused index does are sites as well. \p GetStep returns the step
+  /// of a record chain that an instruction is, as a COFF::TLS_STEP numbers
+  /// it, and otherwise a negative number. \p Place is given
   /// each such load, with its sites, and returns whether it removed the load
   /// and its sites; it may otherwise move the load in its block. A variable
   /// said to be in such a load's register is set undefined.
@@ -1043,6 +1041,7 @@ public:
       bool AccessNeedsRead, bool SharesSites,
       function_ref<int(const MachineInstr &Load, const MachineInstr &MI)>
           GetWord,
+      function_ref<int(const MachineInstr &)> GetStep,
       function_ref<bool(MachineInstr &, const FusedSiteList &)> Place =
           nullptr);
 
@@ -1069,9 +1068,9 @@ public:
   void emitFusedSite(const FusedSite &Site, const MCSymbol *Pointer);
 
 #ifdef EXPENSIVE_CHECKS
-  /// Checks the current function's fused sites and record chains against its
-  /// code as it is emitted, and reports a fatal error where the linker could
-  /// not rewrite them as their facts say.
+  /// Checks the current function's fused sites against its code as it is
+  /// emitted, and reports a fatal error where the linker could not rewrite
+  /// them as their facts say.
   void verifyFusedSites();
 #endif
 

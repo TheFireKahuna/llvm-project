@@ -2240,6 +2240,16 @@ llvm::Constant *ConstantLValueEmitter::tryEmit() {
   auto destTy = CGM.getTypes().ConvertTypeForMem(DestType);
   assert(isa<llvm::IntegerType>(destTy) || isa<llvm::PointerType>(destTy));
 
+  // A function pointer that holds anything but a function of its type.
+  if (DestType->isFunctionPointerType() && !Value.isNullPointer()) {
+    const auto *D = base.dyn_cast<const ValueDecl *>();
+    CGM.noteKCFIConversion(isa_and_nonnull<FunctionDecl>(D) &&
+                                   !hasNonZeroOffset()
+                               ? CGM.getContext().getPointerType(D->getType())
+                               : CGM.getContext().VoidPtrTy,
+                           DestType, nullptr);
+  }
+
   // If there's no base at all, this is a null or absolute pointer,
   // possibly cast back to an integer type.
   if (!base) {

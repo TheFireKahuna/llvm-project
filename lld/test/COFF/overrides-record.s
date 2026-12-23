@@ -99,9 +99,9 @@ plain:
         .weak new
 __cfi_new:
 .ifdef OTHER
-        .long 0x11111111, 0x22222222, 0x44444444
+        .long 0x06801f0f, 0xb8001c5a, 0x44444444
 .else
-        .long 0x11111111, 0x22222222, 0x33333333
+        .long 0x06801f0f, 0xb8001c5a, 0x33333333
 .endif
 new:
         ret
@@ -126,11 +126,15 @@ delsa:
 kept:
         ret
         .link_fact new, 0, 0
-        .link_fact new, 9, 0
-        .link_fact newa, 9, 1, 0
-        .link_fact dela, 9, 8
-        .link_fact delsa, 9, 31, 8, 2
-        .link_fact kept, 9, 5
+.ifdef OTHER
+        .link_fact new, 9, 0, 0, 0, 0x44444444
+.else
+        .link_fact new, 9, 0, 0, 0, 0x33333333
+.endif
+        .link_fact newa, 9, 1, 1, 0
+        .link_fact dela, 9, 8, 0, 0
+        .link_fact delsa, 9, 31, 9, 2
+        .link_fact kept, 9, 5, 0, 0
 
 #--- user.s
         .data
@@ -148,9 +152,9 @@ other:
         ret
         .weak newa
         .weak dela
-        .link_fact other, 9, 0
-        .link_fact newa, 9, 4
-        .link_fact dela, 9, 8, 1
+        .link_fact other, 9, 0, 0, 0
+        .link_fact newa, 9, 4, 0, 0
+        .link_fact dela, 9, 8, 2, 0
 
 #--- graph.s
         .text
@@ -163,6 +167,6 @@ round:
         .weak about
 about:
         ret
-        .link_fact lost, 9, 7, 6
-        .link_fact round, 9, 10, 11
-        .link_fact about, 9, 11, 10
+        .link_fact lost, 9, 7, 7, 0
+        .link_fact round, 9, 10, 12, 0
+        .link_fact about, 9, 11, 11, 0

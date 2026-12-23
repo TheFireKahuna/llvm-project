@@ -11,7 +11,10 @@
 ## is GOTTPOFF32, its addend in the field, and on AArch64 :gottprel: on an adrp
 ## and :gottprel_lo12: on a 64-bit load are GOTTPOFF_PAGE21 and
 ## GOTTPOFF_LOW12L, each a relocation against the thread-local whose offset the
-## word the linker makes holds, as on ELF. Each error is one row under ERR.
+## word the linker makes holds, as on ELF. Where the load directly follows the
+## adrp, into its register, the two are one site, GOTTPOFF_PAGE21_FOLD at the
+## adrp, as an adrp and the load of an address's word are one
+## PAGEBASE_REL21_FOLD. Each error is one row under ERR.
 
 # REQUIRES: aarch64-registered-target
 # RUN: llvm-mc -filetype=obj -triple=x86_64-windows-ntposix %s -o %t.obj
@@ -59,10 +62,12 @@
 # A64-NEXT: 0x10 IMAGE_REL_LLVM_TPOFF_LOW12L_NC tv
 # A64-NEXT: 0x14 IMAGE_REL_LLVM_DTPOFF_LOW12A tv
 # A64-NEXT: 0x18 IMAGE_REL_LLVM_DTPOFF_LOW12L tv
-# A64-NEXT: 0x1C IMAGE_REL_ARM64_PAGEBASE_REL21 place
-# A64-NEXT: 0x20 IMAGE_REL_ARM64_PAGEOFFSET_12L place
-# A64-NEXT: 0x2C IMAGE_REL_LLVM_GOTTPOFF_PAGE21 tv
-# A64-NEXT: 0x30 IMAGE_REL_LLVM_GOTTPOFF_LOW12L tv
+# A64-NEXT: 0x1C IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD place
+# A64-NEXT: 0x2C IMAGE_REL_LLVM_GOTTPOFF_PAGE21_FOLD tv
+# A64-NEXT: 0x38 IMAGE_REL_LLVM_GOTTPOFF_PAGE21 tv
+# A64-NEXT: 0x3C IMAGE_REL_LLVM_GOTTPOFF_LOW12L tv
+# A64-NEXT: 0x40 IMAGE_REL_ARM64_PAGEBASE_REL21 tv
+# A64-NEXT: 0x44 IMAGE_REL_LLVM_GOTTPOFF_LOW12L tv
 
 # ERR-COUNT-2: error: @TPOFF is not a 32-bit absolute field
 # ERR-COUNT-2: error: @GOTTPOFF is on neither a 64-bit mov nor a 64-bit add of a field relative to rip into one of the first sixteen registers
@@ -109,6 +114,10 @@ f:
   adrp x11, :gottprel:tv
   ldr x11, [x11, :gottprel_lo12:tv]
   ldr w1, [x28, x11]
+  adrp x12, :gottprel:tv
+  ldr x13, [x12, :gottprel_lo12:tv]
+  adrp x14, tv
+  ldr x14, [x14, :gottprel_lo12:tv]
 .ifdef ERR
   movz x0, #:tprel_g0:tv
   add x0, x0, :dtprel_hi12:tv

@@ -2585,6 +2585,9 @@ constexpr EnumStringDef<COFF::LinkFactTag> LinkFactTagDefs[] = {
     {{"TlsRecord"}, COFF::LinkFactTlsRecord},
     {{"Overridable"}, COFF::LinkFactOverridable},
     {{"OverridableByName"}, COFF::LinkFactOverridableByName},
+    {{"TypeTaken"}, COFF::LinkFactTypeTaken},
+    {{"TypeFlow"}, COFF::LinkFactTypeFlow},
+    {{"TypeOpen"}, COFF::LinkFactTypeOpen},
 };
 constexpr auto LinkFactTags = BUILD_ENUM_STRINGS(LinkFactTagDefs);
 
@@ -2604,116 +2607,104 @@ void COFFDumper::printCOFFLinkRecords() {
             [&](uint64_t Kind, StringRef Payload) -> Error {
               DictScope G(W, "Group");
               W.printEnum("Kind", Kind, EnumStrings(LinkRecordKinds));
-              if (Kind == COFF::LinkRecordSections) {
-                DataExtractor Data(Payload, /*IsLittleEndian=*/true);
-                DataExtractor::Cursor C(0);
-                for (uint64_t Count = Data.getULEB128(C); C && Count; --Count) {
-                  uint64_t Section = Data.getULEB128(C);
-                  if (C)
-                    W.printNumber("ResizableSection", getSymbolName(Section),
-                                  Section);
-                }
-                for (uint64_t Count = C && !Data.eof(C) ? Data.getULEB128(C)
-                                                        : 0;
-                     C && Count; --Count) {
-                  uint64_t Section = Data.getULEB128(C);
-                  uint64_t Head = Data.getULEB128(C);
-                  if (C)
-                    W.printNumber("LinePlacesBarred", getSymbolName(Section),
-                                  Head & 15);
-                  for (uint64_t Offset = 0, N = Head >> 4; C && N; --N) {
-                    uint64_t Loop = Data.getULEB128(C);
-                    Offset += Loop >> 5;
-                    if (C)
-                      W.printNumber("Loop",
-                                    ("0x" + Twine::utohexstr(Offset)).str(),
-                                    (Loop & 31) + 1);
-                  }
-                }
-                return C.takeError();
-              }
-              if (Kind == COFF::LinkRecordSpans) {
-                DataExtractor Data(Payload, /*IsLittleEndian=*/true);
-                DataExtractor::Cursor C(0);
-                while (C && !Data.eof(C)) {
-                  DictScope L(W, "Spans");
-                  // A target of 0 is the fields' own section.
-                  uint64_t Field = Data.getULEB128(C);
-                  uint64_t Target = Data.getULEB128(C);
-                  if (C) {
-                    W.printNumber("Field", getSymbolName(Field), Field);
-                    W.printNumber("Target",
-                                  getSymbolName(Target ? Target : Field),
-                                  Target);
-                  }
-                  uint64_t Offset = 0;
-                  uint16_t Machine = Obj->getMachine();
-                  bool AMD64 = Machine == COFF::IMAGE_FILE_MACHINE_AMD64;
-                  for (uint64_t Count = Data.getULEB128(C); C && Count;
-                       --Count) {
-                    uint64_t Head = Data.getULEB128(C);
-                    unsigned SpanKind = Head & 15;
-                    Offset += Head >> 4;
-                    int64_t Operand = SpanKind == COFF::SpanAddend32
-                                          ? Data.getSLEB128(C)
-                                      : COFF::hasSpanOperand(Machine, SpanKind)
-                                          ? Data.getULEB128(C)
-                                          : 0;
-                    if (!C)
-                      break;
-                    raw_ostream &OS = W.startLine();
-                    OS << format_hex(Offset, 1, /*Upper=*/true);
-                    // The last kind is padding in a section's own list.
-                    if (SpanKind == COFF::SpanAddend32)
-                      OS << (Target ? " ADDEND32 " : " PAD ") << Operand
-                         << "\n";
-                    else if (SpanKind >= COFF::SpanData)
-                      OS << ' '
-                         << Obj->getRelocationTypeName(
-                                COFF::getSpanType(Machine, SpanKind))
-                         << format(" 0x%" PRIX64 "\n", Operand);
-                    else if (SpanKind == COFF::SpanJump32 ||
-                             (AMD64 && SpanKind == COFF::SpanJump8))
-                      OS << (SpanKind ? " JUMP " : " JUMP8 ") << Operand
-                         << "\n";
-                    else if (!AMD64)
-                      OS << (SpanKind == COFF::SpanJump8  ? " BL\n"
-                             : SpanKind == COFF::SpanBack ? " BACK\n"
-                             : SpanKind == 3              ? " ADR\n"
-                                                          : " LITERAL\n");
-                    else if (SpanKind > COFF::SpanRel32)
-                      OS << " REL32_" << SpanKind - COFF::SpanRel32 << "\n";
-                    else
-                      OS << " REL32\n";
-                  }
-                }
-                return C.takeError();
-              }
+              if (Kind == COFF::LinkRecordSections)
+                return readCOFFLinkSections(
+                    Payload,
+                    [&](uint64_t Section) {
+                      W.printNumber("ResizableSection", getSymbolName(Section),
+                                    Section);
+                      return Error::success();
+                    },
+                    [&](uint64_t Section, unsigned Barred,
+                        StringRef Loops) -> Error {
+                      W.printNumber("LinePlacesBarred", getSymbolName(Section),
+                                    Barred);
+                      DataExtractor Data(Loops, /*IsLittleEndian=*/true);
+                      DataExtractor::Cursor C(0);
+                      for (uint64_t Offset = 0; C && !Data.eof(C);) {
+                        uint64_t Loop = Data.getULEB128(C);
+                        Offset += Loop >> 5;
+                        W.printNumber("Loop",
+                                      ("0x" + Twine::utohexstr(Offset)).str(),
+                                      (Loop & 31) + 1);
+                      }
+                      consumeError(C.takeError());
+                      return Error::success();
+                    });
+              uint16_t Machine = Obj->getMachine();
+              bool AMD64 = Machine == COFF::IMAGE_FILE_MACHINE_AMD64;
+              std::optional<DictScope> L;
+              uint64_t Target = 0;
+              if (Kind == COFF::LinkRecordSpans)
+                return readCOFFLinkSpans(
+                    Payload, Machine,
+                    [&](uint64_t Field, uint64_t Measured) {
+                      // A target of 0 is the fields' own section.
+                      L.reset();
+                      L.emplace(W, "Spans");
+                      Target = Measured;
+                      W.printNumber("Field", getSymbolName(Field), Field);
+                      W.printNumber("Target",
+                                    getSymbolName(Target ? Target : Field),
+                                    Target);
+                      return Error::success();
+                    },
+                    [&](uint64_t Offset, unsigned SpanKind, int64_t Operand) {
+                      raw_ostream &OS = W.startLine();
+                      OS << format_hex(Offset, 1, /*Upper=*/true);
+                      // The last kind is padding in a section's own list.
+                      if (SpanKind == COFF::SpanAddend32)
+                        OS << (Target ? " ADDEND32 " : " PAD ") << Operand
+                           << "\n";
+                      else if (SpanKind >= COFF::SpanData)
+                        OS << ' '
+                           << Obj->getRelocationTypeName(
+                                  COFF::getSpanType(Machine, SpanKind))
+                           << format(" 0x%" PRIX64 "\n", uint64_t(Operand));
+                      else if (SpanKind == COFF::SpanJump32 ||
+                               (AMD64 && SpanKind == COFF::SpanJump8))
+                        OS << (SpanKind ? " JUMP " : " JUMP8 ") << Operand
+                           << "\n";
+                      else if (!AMD64)
+                        OS << (SpanKind == COFF::SpanJump8  ? " BL\n"
+                               : SpanKind == COFF::SpanBack ? " BACK\n"
+                               : SpanKind == 3              ? " ADR\n"
+                                                            : " LITERAL\n");
+                      else if (SpanKind > COFF::SpanRel32)
+                        OS << " REL32_" << SpanKind - COFF::SpanRel32 << "\n";
+                      else
+                        OS << " REL32\n";
+                      return Error::success();
+                    });
               if (Kind == COFF::LinkRecordSiteForms) {
-                DataExtractor Data(Payload, /*IsLittleEndian=*/true);
-                DataExtractor::Cursor C(0);
-                for (uint64_t N = Data.getULEB128(C); C && N; --N) {
-                  raw_ostream &OS = W.startLine();
-                  for (uint64_t P = Data.getULEB128(C); C && P; --P) {
-                    uint64_t Tag = Data.getULEB128(C);
-                    if (Tag == COFF::SiteFormWordInsn)
-                      OS << "insn(" << format_hex(Data.getULEB128(C), 6)
-                         << ") ";
-                    if (Tag == COFF::SiteFormBytes ||
-                        Tag == COFF::SiteFormWordInsn)
-                      for (uint8_t Byte : Data.getBytes(C, Data.getULEB128(C)))
-                        OS << format("%02x ", Byte);
-                    else if (Tag == COFF::SiteFormTail)
-                      OS << "tail " << Data.getULEB128(C) << ' ';
-                    else
-                      OS << (Tag == COFF::SiteFormPCRel32       ? "pc"
-                             : Tag == COFF::SiteFormWordPCRel32 ? "word"
-                                                                : "abs")
-                         << '(' << Data.getSLEB128(C) << ") ";
-                  }
-                  OS << "\n";
-                }
-                return C.takeError();
+                raw_ostream *OS = nullptr;
+                Error E = readCOFFSiteForms(
+                    Payload,
+                    [&] {
+                      if (OS)
+                        *OS << "\n";
+                      OS = &W.startLine();
+                    },
+                    [&](uint64_t Tag, uint16_t Type, StringRef Bytes,
+                        int64_t Operand) {
+                      if (Tag == COFF::SiteFormWordInsn)
+                        *OS << "insn(" << format_hex(Type, 6) << ") ";
+                      if (Tag == COFF::SiteFormBytes ||
+                          Tag == COFF::SiteFormWordInsn)
+                        for (uint8_t Byte : Bytes.bytes())
+                          *OS << format("%02x ", Byte);
+                      else if (Tag == COFF::SiteFormTail)
+                        *OS << "tail " << Operand << ' ';
+                      else
+                        *OS << (Tag == COFF::SiteFormPCRel32       ? "pc"
+                                : Tag == COFF::SiteFormWordPCRel32 ? "word"
+                                                                   : "abs")
+                            << '(' << Operand << ") ";
+                      return Error::success();
+                    });
+                if (OS)
+                  *OS << "\n";
+                return E;
               }
               if (Kind == COFF::LinkRecordSiteFacts)
                 return readCOFFSiteFacts(

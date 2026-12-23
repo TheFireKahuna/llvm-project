@@ -1532,6 +1532,7 @@ static Address EmitPointerWithAlignment(const Expr *E, LValueBaseInfo *BaseInfo,
   if (const CastExpr *CE = dyn_cast<CastExpr>(E)) {
     if (const auto *ECE = dyn_cast<ExplicitCastExpr>(CE))
       CGF.CGM.EmitExplicitCastExprType(ECE, &CGF);
+    CGF.CGM.noteKCFICast(CE);
 
     switch (CE->getCastKind()) {
     // Non-converting casts (but not C's implicit conversion from void*).
@@ -6497,6 +6498,7 @@ LValue CodeGenFunction::EmitCastLValue(const CastExpr *E) {
     const auto *CE = cast<ExplicitCastExpr>(E);
 
     CGM.EmitExplicitCastExprType(CE, this);
+    CGM.noteKCFICast(CE);
     LValue LV = EmitLValue(E->getSubExpr());
     Address V = LV.getAddress().withElementType(
         ConvertTypeForMem(CE->getTypeAsWritten()->getPointeeType()));
@@ -6791,6 +6793,7 @@ CGCallee CodeGenFunction::EmitCallee(const Expr *E) {
     // function pointers.
     if (ICE->getCastKind() == CK_LValueToRValue) {
       const Expr *SubExpr = ICE->getSubExpr();
+      CGM.noteKCFIRead(SubExpr);
       if (const auto *PtrType = SubExpr->getType()->getAs<PointerType>()) {
         std::pair<llvm::Value *, CGPointerAuthInfo> Result =
             EmitOrigPointerRValue(E);

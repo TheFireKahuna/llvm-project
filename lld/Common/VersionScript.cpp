@@ -44,6 +44,28 @@ void VersionScriptParser::readVersionScriptCommand() {
   }
 }
 
+void VersionScriptParser::readDynamicList(SmallVector<SymbolVersion, 0> &list) {
+  SaveAndRestore saved(lexState, State::VersionNode);
+  expect("{");
+  SmallVector<SymbolVersion, 0> locals;
+  SmallVector<SymbolVersion, 0> globals;
+  std::tie(locals, globals) = readSymbols();
+  expect(";");
+
+  StringRef tok = peek();
+  if (tok.size()) {
+    setError("EOF expected, but got " + tok);
+    return;
+  }
+  if (!locals.empty()) {
+    setError("\"local:\" scope not supported in --dynamic-list");
+    return;
+  }
+
+  for (SymbolVersion v : globals)
+    list.push_back(v);
+}
+
 // Reads an anonymous version declaration.
 void VersionScriptParser::readAnonymousDeclaration() {
   SmallVector<SymbolVersion, 0> locals;
@@ -134,6 +156,15 @@ SmallVector<SymbolVersion, 0> VersionScriptParser::readVersionExtern() {
     expect(";");
   }
   return ret;
+}
+
+std::string lld::getVersionName(ArrayRef<VersionDefinition> versionDefinitions,
+                                uint16_t id) {
+  if (id == VER_NDX_LOCAL)
+    return "VER_NDX_LOCAL";
+  if (id == VER_NDX_GLOBAL)
+    return "VER_NDX_GLOBAL";
+  return ("version '" + versionDefinitions[id].name + "'").str();
 }
 
 std::string lld::demangleForVersion(StringRef name) {

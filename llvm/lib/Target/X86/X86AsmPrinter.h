@@ -29,6 +29,16 @@ class TargetMachine;
 class LLVM_LIBRARY_VISIBILITY X86AsmPrinter : public AsmPrinter {
   // The fast fail that the function's thread-pointer checks branch to.
   MCSymbol *ThreadPointerCheckFail = nullptr;
+  // The slow paths of the function's inline KCFI checks, which call the
+  // type's dispatch thunk with the target in In and resume after the call;
+  // the call that the last check guards, and whether it was just emitted.
+  struct KCFISlowPath {
+    MCSymbol *Slow, *Thunk, *Resume;
+    MCRegister Target, In;
+  };
+  SmallVector<KCFISlowPath, 0> KCFISlowPaths;
+  const MachineInstr *KCFICall = nullptr;
+  bool KCFICallEmitted = false;
 
 public:
   static char ID;

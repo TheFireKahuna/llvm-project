@@ -107,36 +107,35 @@
 
 ## The executable's calls reach the replacements and the thunk of the middle
 ## drop, and its address-takes the replacement and the import of a forwarded
-## default.
+## default. The thunks, which carry type prefixes, lie in the code range
+## before the executable's code, which states none.
+# x64-itanium:      jmp 0x[[#%x,DELA:]] <dela>
+# x64-itanium:      [[#%x,M:]]: movq %r8, %rdx
+# x64-itanium-NEXT: jmp 0x[[#DELA]] <dela>
 # x64-itanium:      <main>:
 # x64-itanium-NEXT: callq 0x[[#%x,NEW:]] <new>
 # x64-itanium-NEXT: callq 0x[[#NEW]] <new>
-# x64-itanium-NEXT: callq 0x[[#%x,DELA:]] <dela>
-# x64-itanium-NEXT: callq 0x[[#%x,M:]]
+# x64-itanium-NEXT: callq 0x[[#DELA]] <dela>
+# x64-itanium-NEXT: callq 0x[[#M]]
 # x64-itanium-NEXT: leaq {{.*}} <new>
 # x64-itanium-NEXT: movq {{.*}} <__imp_newa>
-# x64-itanium:      jmp 0x[[#DELA]] <dela>
-# x64-itanium:      [[#M]]: movq %r8, %rdx
-# x64-itanium-NEXT: jmp 0x[[#DELA]] <dela>
 
+# x64-ntposix:      [[#%x,M:]]: movq %rdx, %rsi
+# x64-ntposix-NEXT: jmp 0x[[#%x,DELA:]] <dela>
 # x64-ntposix:      <main>:
 # x64-ntposix-NEXT: callq 0x[[#%x,NEW:]] <new>
 # x64-ntposix-NEXT: callq 0x[[#NEW]] <new>
-# x64-ntposix-NEXT: callq 0x[[#%x,DELA:]] <dela>
-# x64-ntposix-NEXT: callq 0x[[#%x,M:]]
-# x64-ntposix:      [[#M]]: movq %rdx, %rsi
-# x64-ntposix-NEXT: jmp 0x[[#DELA]] <dela>
+# x64-ntposix-NEXT: callq 0x[[#DELA]] <dela>
+# x64-ntposix-NEXT: callq 0x[[#M]]
 
+# arm64-itanium:      b 0x[[#%x,DELA:]] <dela>
+# arm64-itanium:      [[#%x,M:]]: mov x1, x2
+# arm64-itanium-NEXT: b 0x[[#DELA]] <dela>
 # arm64-itanium:      <main>:
 # arm64-itanium-NEXT: bl 0x[[#%x,NEW:]] <new>
 # arm64-itanium-NEXT: bl 0x[[#NEW]] <new>
-# arm64-itanium-NEXT: bl 0x[[#%x,DELA:]] <dela>
-# arm64-itanium-NEXT: bl 0x[[#%x,M:]]
-# arm64-itanium:      b 0x[[#DELA]] <dela>
-# arm64-itanium-NEXT: brk #0
-# arm64-itanium-NEXT: brk #0
-# arm64-itanium:      [[#M]]: mov x1, x2
-# arm64-itanium-NEXT: b 0x[[#DELA]] <dela>
+# arm64-itanium-NEXT: bl 0x[[#DELA]] <dela>
+# arm64-itanium-NEXT: bl 0x[[#M]]
 
 ## Each address of the anchor is relocated, and each is a call target, the
 ## shared thunk once. The executable imports only the default whose address
@@ -217,18 +216,20 @@
         DEFAULT delsa, 0x33333333
         DEFAULT delsa2, 0x33333333
         TPDEFAULT delsm, 0x44444444
-        .link_fact new, 9, 0
-        .link_fact newa, 9, 1, 0
-        .link_fact nothrow, 9, 4
-        .link_fact dela, 9, 8
-        .link_fact delsa, 9, 9, 8, 1
-        .link_fact delsa2, 9, 10, 9
-        .link_fact delsm, 9, 11, 8, 2
+        .link_fact new, 9, 0, 0, 0, 0x11111111
+        .link_fact newa, 9, 1, 1, 0, 0x11111111
+        .link_fact nothrow, 9, 4, 0, 0, 0x55555555
+        .link_fact dela, 9, 8, 0, 0, 0x22222222
+        .link_fact delsa, 9, 9, 9, 1, 0x33333333
+        .link_fact delsa2, 9, 10, 10, 0, 0x33333333
+        .link_fact delsm, 9, 11, 9, 2, 0x44444444
 
 #--- main.s
         .section .drectve,"yn"
 .ifdef KEY
         .ascii " -failifmismatch:_WIN_ITANIUM_KCFI_PREFIX=1C5A06.4"
+.else
+        .ascii " -failifmismatch:_WIN_ITANIUM_KCFI_PREFIX=1C5A06.0"
 .endif
 .ifndef NONE
 .ifndef HIDDEN
@@ -254,6 +255,10 @@ main:
         bl newa
         bl delsa
         bl delsm
+        adrp x0, new
+        add x0, x0, :lo12:new
+        adrp x0, __imp_newa
+        ldr x0, [x0, :lo12:__imp_newa]
 .endif
 .endif
         ret
@@ -267,8 +272,8 @@ new:
 dela:
         ret
 .ifdef HIDDEN
-        .link_fact new, 1, 3
-        .link_fact dela, 1, 3
+        .hidden new
+        .hidden dela
 .endif
         .link_fact new, 9
         .link_fact dela, 9

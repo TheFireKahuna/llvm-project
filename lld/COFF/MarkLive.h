@@ -10,12 +10,21 @@
 #define LLD_COFF_MARKLIVE_H
 
 #include "lld/Common/LLVM.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace lld::coff {
 
 class COFFLinkerContext;
 
-void markLive(COFFLinkerContext &ctx);
+class SectionChunk;
+class Symbol;
+
+// Marks what the roots reach. With late, roots found once the image has been
+// marked, it marks what those reach beside it, and returns the sections that
+// this brought in.
+void markLive(COFFLinkerContext &ctx, ArrayRef<Symbol *> late = {},
+              SmallVector<SectionChunk *, 8> *added = nullptr);
 
 } // namespace lld::coff
 

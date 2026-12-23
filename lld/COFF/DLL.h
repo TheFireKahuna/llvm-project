@@ -35,6 +35,26 @@ public:
   std::vector<Chunk *> auxIatCopy;
 };
 
+// Where the delay-load IAT goes. Each value is the GuardFlags that tell the
+// loader about it.
+enum class DelayIatPlacement : uint32_t {
+  // Unprotected, in .data.
+  Data = 0,
+  // Write-protected, in .idata's output section.
+  Idata = uint32_t(llvm::COFF::GuardFlags::PROTECT_DELAYLOAD_IAT),
+  // Write-protected, at the start of a writable .didat of its own.
+  Didat = Idata |
+          uint32_t(llvm::COFF::GuardFlags::DELAYLOAD_IAT_IN_ITS_OWN_SECTION),
+};
+
+// Where the delay-load IAT of an image that delay-loads a DLL goes, as
+// link.exe decides it.
+DelayIatPlacement getDelayIatPlacement(COFFLinkerContext &ctx);
+
+// Makes the gate of each delay-loaded DLL that an object refers to a name of,
+// so that the names are defined before the remaining references resolve.
+void makeNamedDelayGates(COFFLinkerContext &ctx);
+
 // Windows-specific.
 // DelayLoadContents creates all chunks for the delay-load DLL import table.
 class DelayLoadContents {
@@ -44,7 +64,8 @@ public:
   bool empty() { return imports.empty(); }
   void create();
   std::vector<Chunk *> getChunks();
-  std::vector<Chunk *> getDataChunks();
+  ArrayRef<Chunk *> getModuleHandles() { return moduleHandles; }
+  ArrayRef<Chunk *> getAddresses() { return addresses; }
   ArrayRef<Chunk *> getCodeChunks() { return thunks; }
   ArrayRef<Chunk *> getCodePData() { return pdata; }
   ArrayRef<Chunk *> getCodeUnwindInfo() { return unwindinfo; }
@@ -71,6 +92,7 @@ private:
   std::vector<Chunk *> dllNames;
   std::vector<Chunk *> auxIat;
   std::vector<Chunk *> auxIatCopy;
+  std::vector<Chunk *> unloads;
 
   COFFLinkerContext &ctx;
 };

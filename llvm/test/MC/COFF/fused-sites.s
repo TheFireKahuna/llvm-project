@@ -3,6 +3,7 @@
 // RUN: %{x64} -filetype=obj %s -o %t.o
 // RUN: llvm-readobj -r --coff-link-records %t.o | FileCheck %s --check-prefix=X64
 // RUN: llvm-objdump -d -j '.text$f' %t.o | FileCheck %s --check-prefix=FLAGS
+// RUN: llvm-objdump -d -j '.text$h' %t.o | FileCheck %s --check-prefix=HELPER
 // RUN: not %{x64} -filetype=obj -defsym=ERR=1 %s -o /dev/null 2>&1 | \
 // RUN:   FileCheck %s --check-prefix=X64-ERR --implicit-check-not=error:
 // RUN: llvm-objdump -d -j '.text$b' %t.o | FileCheck %s --check-prefix=NEXT
@@ -157,6 +158,21 @@
   retq
 __imp_l:
   .quad 0
+
+// Bit 6 of the field says rcx is dead at the load, or rax where the load
+// writes rcx, which a guard that keeps the flags tests with: SiteFact 17's
+// bit 1, or bit 0 at a load into rcx.
+// HELPER:      48 8b 05 40 00 00 00   movq
+// HELPER-NEXT: 48 8b 0d 60 00 00 00   movq
+// HELPER-NEXT: 48 8b 05 00 00 00 00   movq
+  .section .text$h,"xr"
+  .site_fact 17, 0x2
+  movq __imp_v(%rip), %rax
+  .site_fact 17, 0x10001
+  movq __imp_v(%rip), %rcx
+  .site_fact 17, 0x1
+  movq __imp_v(%rip), %rax
+  retq
 // NEXT:        48 8b 05 20 00 00 00   movq
 // NEXT-NEXT:                          testq
 // PADDED:      48 8b 05 20 00 00 00   movq

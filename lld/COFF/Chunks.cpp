@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Chunks.h"
+#include "Binding.h"
 #include "COFFLinkerContext.h"
 #include "InputFiles.h"
 #include "SymbolTable.h"
@@ -16,6 +17,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFRelocField.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Endian.h"
@@ -31,9 +33,9 @@ using namespace llvm::COFF;
 using llvm::support::ulittle32_t;
 
 namespace lld::coff {
-
 SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
-    : Chunk(k), file(f), header(h), repl(this) {
+    : Chunk(k), file(f), header(h), resizable(false), keepDistinct(false),
+      repl(this) {
   // Initialize relocs.
   if (file)
     setRelocs(file->getCOFFObj()->getRelocations(header));
@@ -76,97 +78,8 @@ MachineTypes SectionChunk::getMachine() const {
 // below is the size of this class on x64 platforms.
 static_assert(sizeof(SectionChunk) <= 88, "SectionChunk grew unexpectedly");
 
-static void add16(uint8_t *p, int16_t v) { write16le(p, read16le(p) + v); }
-static void add32(uint8_t *p, int32_t v) { write32le(p, read32le(p) + v); }
-static void add64(uint8_t *p, int64_t v) { write64le(p, read64le(p) + v); }
 static void or16(uint8_t *p, uint16_t v) { write16le(p, read16le(p) | v); }
 static void or32(uint8_t *p, uint32_t v) { write32le(p, read32le(p) | v); }
-
-// Verify that given sections are appropriate targets for SECREL
-// relocations. This check is relaxed because unfortunately debug
-// sections have section-relative relocations against absolute symbols.
-static bool checkSecRel(const SectionChunk *sec, OutputSection *os) {
-  if (os)
-    return true;
-  if (sec->isCodeView())
-    return false;
-  error("SECREL relocation cannot be applied to absolute symbols");
-  return false;
-}
-
-static void applySecRel(const SectionChunk *sec, uint8_t *off,
-                        OutputSection *os, uint64_t s) {
-  if (!checkSecRel(sec, os))
-    return;
-  uint64_t secRel = s - os->getRVA();
-  if (secRel > UINT32_MAX) {
-    error("overflow in SECREL relocation in section: " + sec->getSectionName());
-    return;
-  }
-  add32(off, secRel);
-}
-
-static void applySecIdx(uint8_t *off, OutputSection *os,
-                        unsigned numOutputSections) {
-  // numOutputSections is the largest valid section index. Make sure that
-  // it fits in 16 bits.
-  assert(numOutputSections <= 0xffff && "size of outputSections is too big");
-
-  // Absolute symbol doesn't have section index, but section index relocation
-  // against absolute symbol should be resolved to one plus the last output
-  // section index. This is required for compatibility with MSVC.
-  if (os)
-    add16(off, os->sectionIndex);
-  else
-    add16(off, numOutputSections + 1);
-}
-
-void SectionChunk::applyRelX64(uint8_t *off, uint16_t type, OutputSection *os,
-                               uint64_t s, uint64_t p,
-                               uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_AMD64_ADDR32:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_AMD64_ADDR64:
-    add64(off, s + imageBase);
-    break;
-  case IMAGE_REL_AMD64_ADDR32NB: add32(off, s); break;
-  case IMAGE_REL_AMD64_REL32:    add32(off, s - p - 4); break;
-  case IMAGE_REL_AMD64_REL32_1:  add32(off, s - p - 5); break;
-  case IMAGE_REL_AMD64_REL32_2:  add32(off, s - p - 6); break;
-  case IMAGE_REL_AMD64_REL32_3:  add32(off, s - p - 7); break;
-  case IMAGE_REL_AMD64_REL32_4:  add32(off, s - p - 8); break;
-  case IMAGE_REL_AMD64_REL32_5:  add32(off, s - p - 9); break;
-  case IMAGE_REL_AMD64_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_AMD64_SECREL:   applySecRel(this, off, os, s); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
-void SectionChunk::applyRelX86(uint8_t *off, uint16_t type, OutputSection *os,
-                               uint64_t s, uint64_t p,
-                               uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_I386_ABSOLUTE: break;
-  case IMAGE_REL_I386_DIR32:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_I386_DIR32NB:  add32(off, s); break;
-  case IMAGE_REL_I386_REL32:    add32(off, s - p - 4); break;
-  case IMAGE_REL_I386_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_I386_SECREL:   applySecRel(this, off, os, s); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
 
 static void applyMOV(uint8_t *off, uint16_t v) {
   write16le(off, (read16le(off) & 0xfbf0) | ((v & 0x800) >> 1) | ((v >> 12) & 0xf));
@@ -195,16 +108,6 @@ void applyMOV32T(uint8_t *off, uint32_t v) {
   applyMOV(off + 4, v >> 16); // set MOVT operand
 }
 
-static void applyBranch20T(uint8_t *off, int32_t v) {
-  if (!isInt<21>(v))
-    error("relocation out of range");
-  uint32_t s = v < 0 ? 1 : 0;
-  uint32_t j1 = (v >> 19) & 1;
-  uint32_t j2 = (v >> 18) & 1;
-  or16(off, (s << 10) | ((v >> 12) & 0x3f));
-  or16(off + 2, (j1 << 13) | (j2 << 11) | ((v >> 1) & 0x7ff));
-}
-
 void applyBranch24T(uint8_t *off, int32_t v) {
   if (!isInt<25>(v))
     error("relocation out of range");
@@ -214,35 +117,6 @@ void applyBranch24T(uint8_t *off, int32_t v) {
   or16(off, (s << 10) | ((v >> 12) & 0x3ff));
   // Clear out the J1 and J2 bits which may be set.
   write16le(off + 2, (read16le(off + 2) & 0xd000) | (j1 << 13) | (j2 << 11) | ((v >> 1) & 0x7ff));
-}
-
-void SectionChunk::applyRelARM(uint8_t *off, uint16_t type, OutputSection *os,
-                               uint64_t s, uint64_t p,
-                               uint64_t imageBase) const {
-  // Pointer to thumb code must have the LSB set.
-  uint64_t sx = s;
-  if (os && (os->header.Characteristics & IMAGE_SCN_MEM_EXECUTE))
-    sx |= 1;
-  switch (type) {
-  case IMAGE_REL_ARM_ADDR32:
-    add32(off, sx + imageBase);
-    break;
-  case IMAGE_REL_ARM_ADDR32NB:  add32(off, sx); break;
-  case IMAGE_REL_ARM_MOV32T:
-    applyMOV32T(off, sx + imageBase);
-    break;
-  case IMAGE_REL_ARM_BRANCH20T: applyBranch20T(off, sx - p - 4); break;
-  case IMAGE_REL_ARM_BRANCH24T: applyBranch24T(off, sx - p - 4); break;
-  case IMAGE_REL_ARM_BLX23T:    applyBranch24T(off, sx - p - 4); break;
-  case IMAGE_REL_ARM_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_ARM_SECREL:    applySecRel(this, off, os, s); break;
-  case IMAGE_REL_ARM_REL32:     add32(off, sx - p - 4); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
 }
 
 // Interpret the existing immediate value as a byte offset to the
@@ -270,142 +144,20 @@ void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit) {
   write32le(off, orig | ((imm & (0xFFF >> rangeLimit)) << 10));
 }
 
-// Add the 12 bit page offset to the existing immediate.
-// Ldr/str instructions store the opcode immediate scaled
-// by the load/store size (giving a larger range for larger
-// loads/stores). The immediate is always (both before and after
-// fixing up the relocation) stored scaled similarly.
-// Even if larger loads/stores have a larger range, limit the
-// effective offset to 12 bit, since it is intended to be a
-// page offset.
-static void applyArm64Ldr(uint8_t *off, uint64_t imm) {
-  uint32_t orig = read32le(off);
-  uint32_t size = orig >> 30;
-  // 0x04000000 indicates SIMD/FP registers
-  // 0x00800000 indicates 128 bit
-  if ((orig & 0x4800000) == 0x4800000)
-    size += 4;
-  if ((imm & ((1 << size) - 1)) != 0)
-    error("misaligned ldr/str offset");
-  applyArm64Imm(off, imm >> size, size);
-}
-
-static void applySecRelLow12A(const SectionChunk *sec, uint8_t *off,
-                              OutputSection *os, uint64_t s) {
-  if (checkSecRel(sec, os))
-    applyArm64Imm(off, (s - os->getRVA()) & 0xfff, 0);
-}
-
-static void applySecRelHigh12A(const SectionChunk *sec, uint8_t *off,
-                               OutputSection *os, uint64_t s) {
-  if (!checkSecRel(sec, os))
-    return;
-  uint32_t orig = read32le(off);
-  uint64_t imm = (orig >> 10) & 0xFFF;
-  orig &= ~(0xFFF << 10);
-  imm = (s + imm - os->getRVA()) >> 12;
-  if (0xfff < imm) {
-    error("overflow in SECREL_HIGH12A relocation in section: " +
-          sec->getSectionName());
-    return;
-  }
-  write32le(off, orig | (imm << 10));
-}
-
-static void applySecRelLdr(const SectionChunk *sec, uint8_t *off,
-                           OutputSection *os, uint64_t s) {
-  if (checkSecRel(sec, os))
-    applyArm64Ldr(off, (s - os->getRVA()) & 0xfff);
-}
-
 void applyArm64Branch26(uint8_t *off, int64_t v) {
   if (!isInt<28>(v))
     error("relocation out of range");
   or32(off, (v & 0x0FFFFFFC) >> 2);
 }
 
-static void applyArm64Branch19(uint8_t *off, int64_t v) {
-  if (!isInt<21>(v))
-    error("relocation out of range");
-  or32(off, (v & 0x001FFFFC) << 3);
-}
-
-static void applyArm64Branch14(uint8_t *off, int64_t v) {
-  if (!isInt<16>(v))
-    error("relocation out of range");
-  or32(off, (v & 0x0000FFFC) << 3);
-}
-
-void SectionChunk::applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os,
-                                 uint64_t s, uint64_t p,
-                                 uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_ARM64_PAGEBASE_REL21: applyArm64Addr(off, s, p, 12); break;
-  case IMAGE_REL_ARM64_REL21:          applyArm64Addr(off, s, p, 0); break;
-  case IMAGE_REL_ARM64_PAGEOFFSET_12A: applyArm64Imm(off, s & 0xfff, 0); break;
-  case IMAGE_REL_ARM64_PAGEOFFSET_12L: applyArm64Ldr(off, s & 0xfff); break;
-  case IMAGE_REL_ARM64_BRANCH26:       applyArm64Branch26(off, s - p); break;
-  case IMAGE_REL_ARM64_BRANCH19:       applyArm64Branch19(off, s - p); break;
-  case IMAGE_REL_ARM64_BRANCH14:       applyArm64Branch14(off, s - p); break;
-  case IMAGE_REL_ARM64_ADDR32:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_ARM64_ADDR32NB:       add32(off, s); break;
-  case IMAGE_REL_ARM64_ADDR64:
-    add64(off, s + imageBase);
-    break;
-  case IMAGE_REL_ARM64_SECREL:         applySecRel(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECREL_LOW12A:  applySecRelLow12A(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECREL_HIGH12A: applySecRelHigh12A(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECREL_LOW12L:  applySecRelLdr(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_ARM64_REL32:          add32(off, s - p - 4); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
-static void applyMipsBranch(uint8_t *off, int64_t v) {
-  if (v & 3)
-    error("misaligned jmp offset");
-  add32(off, (v >> 2) & 0x03FFFFFC);
-}
-
-void SectionChunk::applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os,
-                                uint64_t s, uint64_t p,
-                                uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_MIPS_REFWORD:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_JMPADDR:
-    applyMipsBranch(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_REFHI:
-    add16(off, (s + imageBase) >> 16);
-    break;
-  case IMAGE_REL_MIPS_REFLO:
-    add16(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_PAIR:
-    // Nothing to do
-    break;
-  case IMAGE_REL_MIPS_REFWORDNB:
-    add32(off, s);
-    break;
-  case IMAGE_REL_MIPS_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_MIPS_SECREL:
-    applySecRel(this, off, os, s);
-    break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
+bool applyValue(uint16_t machine, uint8_t *loc, uint16_t type, uint64_t s,
+                uint64_t p, uint64_t imageBase) {
+  const COFF::RelocRow *row = COFF::getRelocRow(machine, type);
+  return row &&
+         COFF::applyReloc(
+             *row, type,
+             {loc, COFF::getRelocFieldSize(COFF::getRelocField(*row, type))}, s,
+             p, imageBase) == COFF::RelocFit::Fits;
 }
 
 static void maybeReportRelocationToDiscarded(const SectionChunk *fromChunk,
@@ -446,10 +198,12 @@ static void maybeReportRelocationToDiscarded(const SectionChunk *fromChunk,
 void SectionChunk::writeTo(uint8_t *buf) const {
   if (!hasData)
     return;
+  if (SectionAux *s = getAux(); s && !s->relocs.empty())
+    return writeScanned(*this, buf);
   // Copy section contents from source object file to output file.
-  ArrayRef<uint8_t> a = getContents();
+  ArrayRef<uint8_t> a = getContents().drop_front(leftOut);
   if (!a.empty())
-    memcpy(buf, a.data(), a.size());
+    memcpy(buf + leftOut, a.data(), a.size());
 
   // Apply relocations.
   size_t inputSize = getSize();
@@ -463,55 +217,245 @@ void SectionChunk::writeTo(uint8_t *buf) const {
       continue;
     }
 
-    applyRelocation(buf + rel.VirtualAddress, rel);
+    applyRelocation(buf + rel.VirtualAddress, rel, rel.VirtualAddress, nullptr);
   }
+  // A field that holds a distance in code the link resized holds it as
+  // that code now lies.
+  if (file->typed)
+    writeSpans(*this, buf);
 }
 
-void SectionChunk::applyRelocation(uint8_t *off,
-                                   const coff_relocation &rel) const {
-  auto *sym = dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
+// Returns the PAIR naming the second operand B of rel, whose value is then
+// A - B: a span and its PAIR at the same offset, or an ARM64 page offset
+// followed by a PAIR.
+const coff_relocation *SectionChunk::getPair(const coff_relocation &rel) const {
+  const coff_relocation *next = &rel + 1;
+  if (next == relocsData + relocsSize ||
+      !COFF::hasRelocFlag(getMachine(), next->Type, COFF::RelocFlag::Pair))
+    return nullptr;
+  const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
+  if (!row || !row->has(COFF::RelocFlag::Paired))
+    return nullptr;
+  return row->Expr != COFF::RelocExpr::Span ||
+                 rel.VirtualAddress == next->VirtualAddress
+             ? next
+             : nullptr;
+}
 
-  // Get the output section of the symbol for this relocation.  The output
-  // section is needed to compute SECREL and SECTION relocations used in debug
-  // info.
-  Chunk *c = sym ? sym->getChunk() : nullptr;
+int64_t SectionChunk::getAddend(const coff_relocation &rel) const {
+  if (SectionAux *s = getAux())
+    if (auto spanned = s->spanAddends.find(rel.VirtualAddress);
+        spanned != s->spanAddends.end())
+      return spanned->second;
+  const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
+  if (!row || row->has(COFF::RelocFlag::NoAddend))
+    return 0;
+  ArrayRef<uint8_t> data = getContents();
+  COFF::RelocField field = COFF::getRelocField(*row, rel.Type);
+  return field == COFF::RelocField::None ||
+                 rel.VirtualAddress + COFF::getRelocFieldSize(field) >
+                     data.size()
+             ? 0
+             : COFF::readRelocField(field, data.drop_front(rel.VirtualAddress));
+}
+
+Symbol *SectionChunk::getRelocTarget(const coff_relocation &rel) const {
+  if (isOwnEntry(rel) || relocationNamesNoSymbol(getMachine(), rel.Type) ||
+      (!file->typed &&
+       COFF::hasRelocFlag(getMachine(), rel.Type, COFF::RelocFlag::Pair)))
+    return nullptr;
+  return file->getSymbol(rel.SymbolTableIndex);
+}
+
+// A symbol is discarded if it was discarded early, when it is null, or late,
+// when its chunk has no output section, unless it is an absolute or synthetic
+// symbol.
+static bool isDiscarded(COFFLinkerContext &ctx, Defined *d) {
+  Chunk *c = d ? d->getChunk() : nullptr;
+  return !d || (!(c && ctx.getOutputSection(c)) && !isa<DefinedAbsolute>(d) &&
+                !isa<DefinedSynthetic>(d));
+}
+
+// Every type applies by its row. off is the field, at offset in the section
+// as written, and r the scan's relocation where the scan kept one, which
+// names the target, the PAIR's being the next.
+void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
+                                   uint32_t offset, const Relocation *r) const {
   COFFLinkerContext &ctx = file->symtab.ctx;
-  OutputSection *os = c ? ctx.getOutputSection(c) : nullptr;
-
-  // Skip the relocation if it refers to a discarded section, and diagnose it
-  // as an error if appropriate. If a symbol was discarded early, it may be
-  // null. If it was discarded late, the output section will be null, unless
-  // it was an absolute or synthetic symbol.
-  if (!sym ||
-      (!os && !isa<DefinedAbsolute>(sym) && !isa<DefinedSynthetic>(sym))) {
-    maybeReportRelocationToDiscarded(this, sym, rel, ctx.config.mingw);
+  const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
+  // A value that is no site's and that no field of the type states keeps
+  // what its object computed, which a section the link resizes does not.
+  if (!row || row->has(COFF::RelocFlag::Unsupported) ||
+      (row->Field == COFF::RelocField::None &&
+       row->Site == COFF::RelocSite::None && row->After && resizable)) {
+    Err(ctx) << "unsupported relocation type 0x" << Twine::utohexstr(rel.Type)
+             << " in " << file;
+    return;
+  }
+  // A PAIR is applied with the relocation before it, and a type with no field
+  // writes nothing: it marks a place or a fact.
+  if (row->has(COFF::RelocFlag::Pair)) {
+    if (&rel == relocsData || getPair(*(&rel - 1)) != &rel)
+      Err(ctx) << file << ": PAIR relocation in " << getSectionName()
+               << " follows no relocation it pairs with";
+    return;
+  }
+  // A thread-local base that no scan formed is of an object that states no
+  // site, which no form of the image reaches.
+  if (row->Field == COFF::RelocField::None) {
+    if (!r && rel.Type == IMAGE_REL_LLVM_TLS_BASE)
+      Err(ctx) << file << ": IMAGE_REL_LLVM_TLS_BASE relocation in "
+               << getSectionName()
+               << " of an object that LLVM did not make for Windows Itanium "
+                  "or NT-POSIX";
     return;
   }
 
-  uint64_t s = sym->getRVA();
-
-  // Compute the RVA of the relocation for relative relocations.
-  uint64_t p = rva + rel.VirtualAddress;
-  uint64_t imageBase = ctx.config.imageBase;
-  switch (getArch()) {
-  case Triple::x86_64:
-    applyRelX64(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::x86:
-    applyRelX86(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::thumb:
-    applyRelARM(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::aarch64:
-    applyRelARM64(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::mipsel:
-    applyRelMIPS(off, rel.Type, os, s, p, imageBase);
-    break;
-  default:
-    llvm_unreachable("unknown machine type");
+  auto *sym = dyn_cast_or_null<Defined>(
+      r ? r->sym : file->getSymbol(rel.SymbolTableIndex));
+  // Data that only describes code, which the scan does not bind, describes the
+  // image's own definition of a name whose needs part ways.
+  if (!r && sym && sym->split &&
+      (header->Characteristics & IMAGE_SCN_MEM_DISCARDABLE))
+    if (Defined *own = bind(file->symtab, sym, Need::Value).here)
+      sym = own;
+  const coff_relocation *pair = getPair(rel);
+  auto *b = pair ? dyn_cast_or_null<Defined>(
+                       r ? r[1].sym : file->getSymbol(pair->SymbolTableIndex))
+                 : nullptr;
+  if (isDiscarded(ctx, sym)) {
+    maybeReportRelocationToDiscarded(this, sym, rel, ctx.config.mingw);
+    return;
   }
+  if (pair && isDiscarded(ctx, b)) {
+    maybeReportRelocationToDiscarded(this, b, *pair, ctx.config.mingw);
+    return;
+  }
+  uint64_t p = rva + offset;
+  StringRef typeName = file->getCOFFObj()->getRelocationTypeName(rel.Type);
+  ArrayRef<uint8_t> field = getContents().drop_front(rel.VirtualAddress);
+
+  // A pair's value is A - B. It overwrites a span's field, which must hold it,
+  // a LEB128 keeping its assembled length, and is added to an ARM64 page
+  // offset's immediate, a byte offset that must stay in the page.
+  if (pair) {
+    int64_t v = sym->getRVA() - b->getRVA();
+    if (row->Expr != COFF::RelocExpr::Span)
+      v += COFF::readRelocField(row->Field, field);
+    bool aligned;
+    if (!COFF::relocFieldFits(row->Field, v, field, aligned) || !aligned)
+      Err(ctx) << file << ": " << typeName << " relocation against "
+               << toString(ctx, *sym) << " with a PAIR against "
+               << toString(ctx, *b)
+               << (aligned ? " is out of range" : " is misaligned");
+    else
+      COFF::writeRelocField(row->Field, {off, field.size()}, v);
+    return;
+  }
+  if (row->Expr == COFF::RelocExpr::Span) {
+    Err(ctx) << "unsupported relocation type 0x" << Twine::utohexstr(rel.Type)
+             << " in " << file;
+    return;
+  }
+
+  // ARM64's PC-relative page addresses cannot reach an absolute value, and its
+  // immediate forms hold nothing else.
+  bool absolute = isa<DefinedAbsolute>(sym);
+  bool immediate = row->Field == COFF::RelocField::Movw16 ||
+                   row->Field == COFF::RelocField::LogImm;
+  if (absolute ? row->Field == COFF::RelocField::Adr21 : immediate) {
+    Err(ctx) << file << ": "
+             << (absolute ? "PC-relative relocation against absolute symbol "
+                          : typeName + " relocation against ")
+             << toString(ctx, *sym)
+             << (absolute ? "" : ", which is not an absolute symbol");
+    return;
+  }
+
+  // A field's addend is an offset from its symbol in the object. Where the
+  // link resized the symbol's section, the two together reach where that
+  // point of the object now lies, as a debug record's start does that names
+  // its section's symbol and an offset, less what the field adds to it.
+  COFF::RelocField at = COFF::getRelocField(*row, rel.Type);
+  uint64_t s =
+      getPointRVA(*sym, getAddend(rel)) -
+      (row->has(COFF::RelocFlag::NoAddend) ? 0
+                                           : COFF::readRelocField(at, field));
+  // No ARM64 branch reaches absolute zero from an image, which
+  // /force:unresolved resolves an undefined symbol to too. In an object LLVM
+  // made for Windows Itanium or NT-POSIX one goes to the next instruction
+  // instead, as lld/ELF resolves a branch to an undefined weak symbol for the
+  // AArch64 ABI.
+  bool zero = isAbsoluteZero(sym);
+  bool zeroBranch =
+      zero && getArch() == Triple::aarch64 && COFF::getBranchReach(at);
+  if (zeroBranch)
+    s = p + 4;
+
+  // A section-relative value counts from the target's output section, and
+  // of a thread-local from its template, the image's or the loader's; an
+  // index is that section's, and a pointer to Thumb code has bit 0 set.
+  Chunk *c = sym->getChunk();
+  OutputSection *os = c ? ctx.getOutputSection(c) : nullptr;
+  auto *tsc = dyn_cast_or_null<SectionChunk>(c);
+  SectionAux *aux = tsc ? tsc->getAux() : nullptr;
+  bool image = aux && aux->tlsOffset, loader = !image && tsc && isTlsChunk(tsc);
+  if (row->Expr == COFF::RelocExpr::SecRel) {
+    if (!os) {
+      if (!isCodeView())
+        Err(ctx) << "SECREL relocation cannot be applied to absolute symbols";
+      return;
+    }
+    std::optional<uint64_t> start = getLoaderTlsStart(ctx, s);
+    s = image ? getConstant(ctx, sym) : s - (start ? *start : os->getRVA());
+  } else if (row->Expr == COFF::RelocExpr::SecIdx) {
+    s = os ? os->sectionIndex : ctx.outputSections.size() + 1;
+  } else if (row->Expr == COFF::RelocExpr::TpOff) {
+    // An offset from the thread pointer is the target's offset in the
+    // image's own thread-local template plus the image's place; the scan
+    // reports one that reaches the loader's template, and once those of a
+    // wide executable.
+    if (!ctx.tlsPlace || !image) {
+      if (!loader && ctx.tlsForm != TlsForm::ExeWide)
+        Err(ctx) << file << ": " << typeName << " relocation against "
+                 << toString(ctx, *sym)
+                 << (ctx.tlsPlace ? ", which is not a thread-local of the image"
+                                  : " needs an image whose thread-local place "
+                                    "the link knows");
+      return;
+    }
+    s = getConstant(ctx, sym) + *ctx.tlsPlace;
+  } else if (row->has(COFF::RelocFlag::Thumb) && os &&
+             (os->header.Characteristics & IMAGE_SCN_MEM_EXECUTE)) {
+    s |= 1;
+  }
+  // An x86-64 address in 32 bits is written truncated where it does not fit,
+  // as it always has been, and reported: code sign-extends it.
+  if (getMachine() == AMD64 && rel.Type == IMAGE_REL_AMD64_ADDR32 &&
+      !isUInt<31>(SignExtend64<32>(read32le(off)) + s + ctx.config.imageBase))
+    Warn(ctx) << file << ": ADDR32 relocation against " << toString(ctx, *sym)
+              << " is out of range";
+  COFF::RelocFit fit =
+      zeroBranch && !file->typed
+          ? COFF::RelocFit::OutOfRange
+          : COFF::applyReloc(*row, rel.Type, {off, COFF::getRelocFieldSize(at)},
+                             s, p, ctx.config.imageBase);
+  if (fit == COFF::RelocFit::Fits)
+    return;
+  bool outOfRange = fit == COFF::RelocFit::OutOfRange;
+  COFFSyncStream(ctx, outOfRange && zero && ctx.config.forceUnresolved
+                          ? DiagLevel::Warn
+                          : DiagLevel::Err)
+      << file << ": " << typeName << " relocation against "
+      << toString(ctx, *sym)
+      << (!outOfRange ? fit == COFF::RelocFit::Misaligned
+                            ? " is misaligned"
+                            : " is not on the instructions its type names"
+          : rel.Type == IMAGE_REL_LLVM_LOGIMM ? " is not a bitmask immediate"
+          : zero ? " is out of range: it resolves to address 0, as a weak "
+                   "external nothing defines does; reference it through a "
+                   "pointer, or define it"
+                 : " is out of range");
 }
 
 // Defend against unsorted relocations. This may be overly conservative.
@@ -525,7 +469,7 @@ void SectionChunk::sortRelocations() {
   MutableArrayRef<coff_relocation> newRelocs(
       bAlloc().Allocate<coff_relocation>(relocsSize), relocsSize);
   memcpy(newRelocs.data(), relocsData, relocsSize * sizeof(coff_relocation));
-  llvm::sort(newRelocs, cmpByVa);
+  llvm::stable_sort(newRelocs, cmpByVa);
   setRelocs(newRelocs);
 }
 
@@ -550,8 +494,12 @@ void SectionChunk::writeAndRelocateSubsection(ArrayRef<uint8_t> sec,
       continue;
     if (rel.VirtualAddress + 1 >= vaEnd)
       break;
-    applyRelocation(&buf[rel.VirtualAddress - vaBegin], rel);
+    applyRelocation(&buf[rel.VirtualAddress - vaBegin], rel, rel.VirtualAddress,
+                    nullptr);
   }
+  // A debug record's distance in code the link resized is that code's now.
+  if (file->typed)
+    writeSpans(*this, buf, vaBegin, vaEnd);
 }
 
 void SectionChunk::addAssociative(SectionChunk *child) {
@@ -607,14 +555,48 @@ static uint8_t getBaserelType(const coff_relocation &rel,
 // fixed by the loader if load-time relocation is needed.
 // Only called when base relocation is enabled.
 void SectionChunk::getBaserels(std::vector<Baserel> *res) {
-  for (const coff_relocation &rel : getRelocs()) {
+  ArrayRef<coff_relocation> rels = getRelocs();
+  const SectionAux *s = getAux();
+  s = s && !s->relocs.empty() ? s : nullptr;
+  for (size_t i = 0, e = rels.size(); i != e; ++i) {
+    const coff_relocation &rel = rels[i];
     uint8_t ty = getBaserelType(rel, getArch());
+    // An instruction that holds a whole address has the loader adjust it as
+    // it does a word, where the site kept that code.
+    const COFF::RelocRow *row = COFF::getRelocRow(getMachine(), rel.Type);
+    if (ty == IMAGE_REL_BASED_ABSOLUTE && s && row &&
+        row->has(COFF::RelocFlag::Based) && s->relocs[i].is(Mode::Apply))
+      ty = row->Field == COFF::RelocField::S64 ? IMAGE_REL_BASED_DIR64
+                                               : IMAGE_REL_BASED_HIGHLOW;
+    // So does a site that took the code its object states for reaching its
+    // target, where that holds the address in a field of 32 bits, as only
+    // an image all of whose addresses fit one has.
+    const SiteForm *form = ty == IMAGE_REL_BASED_ABSOLUTE && s && row &&
+                                   row->has(COFF::RelocFlag::Forms) &&
+                                   s->relocs[i].is(Mode::Direct) &&
+                                   !file->symtab.ctx.config.largeAddressAware
+                               ? file->getSiteForm(*this, i, true)
+                               : nullptr;
+    if (form && form->absolute >= 0)
+      res->emplace_back(
+          rva + rel.VirtualAddress -
+              (s->resize && i ? s->resize->relocDeltas[i - 1] : 0) +
+              form->absolute,
+          IMAGE_REL_BASED_HIGHLOW);
     if (ty == IMAGE_REL_BASED_ABSOLUTE)
       continue;
-    Symbol *target = file->getSymbol(rel.SymbolTableIndex);
-    if (!isa_and_nonnull<Defined>(target) || isa<DefinedAbsolute>(target))
+    // A word that a writer fills once the image is mapped holds no address
+    // for the loader to adjust, but for one that a DLL loaded at its first
+    // call binds, which holds its stub's until then; nor does a site that
+    // has become the call of its guard.
+    Symbol *target =
+        s ? s->relocs[i].sym : file->getSymbol(rel.SymbolTableIndex);
+    if (!isa_and_nonnull<Defined>(target) || isa<DefinedAbsolute>(target) ||
+        (s && (s->relocs[i].gates ||
+               (s->relocs[i].is(Mode::Word) &&
+                WordWriter(s->relocs[i].rung) != WordWriter::Delay))))
       continue;
-    res->emplace_back(rva + rel.VirtualAddress, ty);
+    res->emplace_back(rva + mapOffset(*this, rel.VirtualAddress), ty);
   }
 
   // Insert a 64-bit relocation for CHPEMetadataPointer in the native load
@@ -719,10 +701,19 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
 // imported from another DLL).
 void SectionChunk::getRuntimePseudoRelocs(
     std::vector<RuntimePseudoReloc> &res) {
-  for (const coff_relocation &rel : getRelocs()) {
-    auto *target =
-        dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
-    if (!target || !target->isRuntimePseudoReloc)
+  // A typed object takes none: the scan binds or refuses each of its sites.
+  if (file->typed)
+    return;
+  ArrayRef<coff_relocation> rels = getRelocs();
+  const SectionAux *s = getAux();
+  s = s && !s->relocs.empty() ? s : nullptr;
+  for (size_t i = 0, e = rels.size(); i != e; ++i) {
+    const coff_relocation &rel = rels[i];
+    auto *target = dyn_cast_or_null<Defined>(getRelocTarget(rel));
+    // A word its writer fills, and code that the scan made load the address,
+    // take none.
+    if (!target || !target->isRuntimePseudoReloc ||
+        (s && (s->relocs[i].is(Mode::Word) || s->relocs[i].is(Mode::Indirect))))
       continue;
     // If the target doesn't have a chunk allocated, it may be a
     // DefinedImportData symbol which ended up unnecessary after GC.
@@ -880,11 +871,27 @@ void ImportThunkChunkARM::writeTo(uint8_t *buf) const {
   applyMOV32T(buf, impSymbol->getRVA() + ctx.config.imageBase);
 }
 
+bool ImportThunkChunkARM64::near() const {
+  return !far && machine == ARM64 && ctx.typedImage;
+}
+
+size_t ImportThunkChunkARM64::getSize() const {
+  return near() ? 8 : sizeof(importThunkARM64);
+}
+
 void ImportThunkChunkARM64::writeTo(uint8_t *buf) const {
+  if (near()) {
+    write32le(buf, 0x58000010); // ldr x16, literal
+    memcpy(buf + 4, importThunkARM64 + 8, 4);
+    // The layout gave the thunk this form only where the load reaches.
+    applyValue(ARM64, buf, IMAGE_REL_LLVM_LDR_LITERAL, impSymbol->getRVA(),
+               rva);
+    return;
+  }
   int64_t off = impSymbol->getRVA() & 0xfff;
   memcpy(buf, importThunkARM64, sizeof(importThunkARM64));
   applyArm64Addr(buf, impSymbol->getRVA(), rva, 12);
-  applyArm64Ldr(buf + 4, off);
+  COFF::writeRelocField(COFF::RelocField::Imm12Ldr, {buf + 4, 4}, off);
 }
 
 // A Thumb2, PIC, non-interworking range extension thunk.
@@ -919,8 +926,9 @@ size_t RangeExtensionThunkARM64::getSize() const { return sizeof(arm64Thunk); }
 
 void RangeExtensionThunkARM64::writeTo(uint8_t *buf) const {
   memcpy(buf, arm64Thunk, sizeof(arm64Thunk));
-  applyArm64Addr(buf + 0, target->getRVA(), rva, 12);
-  applyArm64Imm(buf + 4, target->getRVA() & 0xfff, 0);
+  uint64_t to = getPointRVA(*target, addend);
+  applyArm64Addr(buf + 0, to, rva, 12);
+  applyArm64Imm(buf + 4, to & 0xfff, 0);
 }
 
 void SameAddressThunkARM64EC::setDynamicRelocs(COFFLinkerContext &ctx) const {
@@ -942,7 +950,10 @@ LocalImportChunk::LocalImportChunk(COFFLinkerContext &c, Defined *s)
 }
 
 void LocalImportChunk::getBaserels(std::vector<Baserel> *res) {
-  res->emplace_back(getRVA(), ctx.config.machine);
+  // A pointer to an absolute symbol holds a value that does not move with
+  // the image.
+  if (!isa<DefinedAbsolute>(sym))
+    res->emplace_back(getRVA(), ctx.config.machine);
 }
 
 size_t LocalImportChunk::getSize() const { return ctx.config.wordsize; }
@@ -962,35 +973,44 @@ void LocalImportChunk::writeTo(uint8_t *buf) const {
   }
 }
 
-void RVATableChunk::writeTo(uint8_t *buf) const {
-  ulittle32_t *begin = reinterpret_cast<ulittle32_t *>(buf);
-  size_t cnt = 0;
-  for (const ChunkAndOffset &co : syms)
-    begin[cnt++] = co.inputChunk->getRVA() + co.offset;
-  llvm::sort(begin, begin + cnt);
-  assert(std::unique(begin, begin + cnt) == begin + cnt &&
-         "RVA tables should be de-duplicated");
+size_t RVATableChunk::settle() {
+  for (const ChunkAndOffset &co : syms) {
+    auto *sc = dyn_cast<SectionChunk>(co.inputChunk);
+    uint32_t rva =
+        co.inputChunk->getRVA() + (sc ? mapOffset(*sc, co.offset) : co.offset);
+    uint8_t flag = flags.lookup(co);
+    // Windows suppresses an export only where it begins a 16-byte block.
+    if (flag == uint8_t(GuardFidFlags::EXPORT_SUPPRESSED) && rva % 16)
+      flag = 0;
+    entries.push_back(uint64_t(rva) << 8 | flag);
+  }
+  llvm::sort(entries);
+  // Code that the layout resized may bring two symbols to one address. It is
+  // a target where any of them is, and else takes the greatest flag, the
+  // first in order having the least: an export's, which the loader may
+  // still make a target, over a suppressed function's.
+  size_t n = 0;
+  for (uint64_t e : entries) {
+    if (n && entries[n - 1] >> 8 == e >> 8) {
+      if (entries[n - 1] & 0xff)
+        entries[n - 1] = e;
+      continue;
+    }
+    entries[n++] = e;
+  }
+  entries.resize(n);
+  return n;
 }
 
-void RVAFlagTableChunk::writeTo(uint8_t *buf) const {
-  struct RVAFlag {
-    ulittle32_t rva;
-    uint8_t flag;
-  };
-  auto flags =
-      MutableArrayRef(reinterpret_cast<RVAFlag *>(buf), syms.size());
-  for (auto t : zip(syms, flags)) {
-    const auto &sym = std::get<0>(t);
-    auto &flag = std::get<1>(t);
-    flag.rva = sym.inputChunk->getRVA() + sym.offset;
-    flag.flag = 0;
+void RVATableChunk::writeTo(uint8_t *buf) const {
+  size_t stride = hasFlag ? 5 : 4;
+  for (size_t i = 0; i != entries.size(); ++i) {
+    write32le(buf + i * stride, entries[i] >> 8);
+    if (hasFlag)
+      buf[i * stride + 4] = entries[i];
   }
-  llvm::sort(flags,
-             [](const RVAFlag &a, const RVAFlag &b) { return a.rva < b.rva; });
-  assert(llvm::unique(flags, [](const RVAFlag &a,
-                                const RVAFlag &b) { return a.rva == b.rva; }) ==
-             flags.end() &&
-         "RVA tables should be de-duplicated");
+  // The count stops short of what the table holds room for.
+  memset(buf + entries.size() * stride, 0, getSize() - entries.size() * stride);
 }
 
 size_t ECCodeMapChunk::getSize() const {
@@ -1204,7 +1224,8 @@ size_t ImportThunkChunkARM64EC::getSize() const {
 void ImportThunkChunkARM64EC::writeTo(uint8_t *buf) const {
   memcpy(buf, importThunkARM64EC, sizeof(importThunkARM64EC));
   applyArm64Addr(buf, file->impSym->getRVA(), rva, 12);
-  applyArm64Ldr(buf + 4, file->impSym->getRVA() & 0xfff);
+  COFF::writeRelocField(COFF::RelocField::Imm12Ldr, {buf + 4, 4},
+                        file->impSym->getRVA() & 0xfff);
 
   // The exit thunk may be missing. This can happen if the application only
   // references a function by its address (in which case the thunk is never
@@ -1227,6 +1248,17 @@ void ImportThunkChunkARM64EC::writeTo(uint8_t *buf) const {
   }
 }
 
+bool ImportThunkChunkARM64::verifyRanges() {
+  return !near() || isInt<21>(int64_t(impSymbol->getRVA() - rva));
+}
+
+uint32_t ImportThunkChunkARM64::extendRanges() {
+  if (verifyRanges())
+    return 0;
+  far = true;
+  return sizeof(importThunkARM64) - 8;
+}
+
 bool ImportThunkChunkARM64EC::verifyRanges() {
   if (extended)
     return true;
@@ -1240,6 +1272,72 @@ uint32_t ImportThunkChunkARM64EC::extendRanges() {
   extended = true;
   // The last instruction is replaced with an inline range extension thunk.
   return sizeof(arm64Thunk) - sizeof(uint32_t);
+}
+
+// An ARM64 blob that ends in a b to a function reaches one beyond the b's
+// range through an inline range extension thunk in its place, as a call may
+// clobber x16. A b that Windows rewrites stays one. A guard's bl, which
+// follows its save of x30 and of the site's register R, reaches beyond its
+// range through a veneer after the blob's end, the adrp, add and br of R,
+// which no unwind record covers and which touches neither x16 nor x17.
+static bool isGuardCall(ArrayRef<uint8_t> data, const Fixup &f) {
+  return f.offset >= 4 && read32le(&data[f.offset]) >> 26 == 0x25 &&
+         (read32le(&data[f.offset - 4]) & ~(31u << 10)) == 0xa9bf03fe;
+}
+
+bool Blob::verifyRanges() {
+  if (!isAnyArm64(getMachine()))
+    return true;
+  for (const Fixup &f : fixups)
+    if (f.type == IMAGE_REL_ARM64_BRANCH26 && f.sym &&
+        (f.offset + 4 == data.size() || isGuardCall(data, f)) &&
+        !isInt<28>(int64_t(getFixupRVA(f)) - int64_t(getRVA() + f.offset)))
+      return false;
+  return true;
+}
+
+uint32_t Blob::extendRanges() {
+  if (verifyRanges())
+    return 0;
+  uint32_t size = data.size();
+  bool rewritten = false;
+  for (const Word &w : ctx.words[size_t(WordWriter::Kernel)])
+    rewritten |= w.chunk == this;
+  // The b at the end first, in its place; then each guard call's veneer
+  // after the end.
+  for (size_t i = 0; i != fixups.size(); ++i) {
+    Fixup f = fixups[i];
+    if (f.type != IMAGE_REL_ARM64_BRANCH26 || !f.sym ||
+        f.offset + 4 != data.size() || rewritten ||
+        isInt<28>(int64_t(getFixupRVA(f)) - int64_t(getRVA() + f.offset)))
+      continue;
+    fixups.erase(fixups.begin() + i);
+    data.resize(f.offset);
+    data.append(std::begin(arm64Thunk), std::end(arm64Thunk));
+    fixups.push_back(
+        {f.offset, IMAGE_REL_ARM64_PAGEBASE_REL21, f.sym, f.chunk, f.addend});
+    fixups.push_back({f.offset + 4, IMAGE_REL_ARM64_PAGEOFFSET_12A, f.sym,
+                      f.chunk, f.addend});
+    break;
+  }
+  for (size_t i = 0, e = fixups.size(); i != e; ++i) {
+    Fixup f = fixups[i];
+    if (f.type != IMAGE_REL_ARM64_BRANCH26 || !f.sym || !isGuardCall(data, f) ||
+        isInt<28>(int64_t(getFixupRVA(f)) - int64_t(getRVA() + f.offset)))
+      continue;
+    uint32_t r = read32le(&data[f.offset - 4]) >> 10 & 31, at = data.size();
+    data.resize(at + 12);
+    // adrp r, target; add r, r, :lo12:target; br r
+    write32le(&data[at], 0x90000000 | r);
+    write32le(&data[at + 4], 0x91000000 | r << 5 | r);
+    write32le(&data[at + 8], 0xd61f0000 | r << 5);
+    fixups[i] = {f.offset, IMAGE_REL_ARM64_BRANCH26, nullptr, this, at};
+    fixups.push_back(
+        {at, IMAGE_REL_ARM64_PAGEBASE_REL21, f.sym, f.chunk, f.addend});
+    fixups.push_back(
+        {at + 4, IMAGE_REL_ARM64_PAGEOFFSET_12A, f.sym, f.chunk, f.addend});
+  }
+  return data.size() - size;
 }
 
 uint64_t Arm64XRelocVal::get() const {
@@ -1309,7 +1407,11 @@ void DynamicRelocsChunk::finalize() {
     return a.offset.get() < b.offset.get();
   });
 
-  size = sizeof(coff_dynamic_reloc_table) + sizeof(coff_dynamic_relocation64);
+  size = sizeof(coff_dynamic_reloc_table) +
+         (arm64xRelocs.empty() ? 0 : sizeof(coff_dynamic_relocation64)) +
+         (functionOverrides.empty()
+              ? 0
+              : sizeof(coff_dynamic_relocation64) + functionOverrides.size());
   uint32_t prevPage = 0xfff;
 
   for (const Arm64XDynamicRelocEntry &entry : arm64xRelocs) {
@@ -1340,8 +1442,21 @@ void DynamicRelocsChunk::set(Arm64XRelocVal offset, Arm64XRelocVal value) {
 void DynamicRelocsChunk::writeTo(uint8_t *buf) const {
   auto table = reinterpret_cast<coff_dynamic_reloc_table *>(buf);
   table->Version = 1;
-  table->Size = sizeof(coff_dynamic_relocation64);
+  table->Size = size - sizeof(*table);
   buf += sizeof(*table);
+
+  // The function-override record follows the ARM64X record, where there is
+  // one.
+  if (!functionOverrides.empty()) {
+    auto header = reinterpret_cast<coff_dynamic_relocation64 *>(
+        buf + size - sizeof(*table) - sizeof(coff_dynamic_relocation64) -
+        functionOverrides.size());
+    header->Symbol = IMAGE_DYNAMIC_RELOCATION_FUNCTION_OVERRIDE;
+    header->BaseRelocSize = functionOverrides.size();
+    memcpy(header + 1, functionOverrides.data(), functionOverrides.size());
+  }
+  if (arm64xRelocs.empty())
+    return;
 
   auto header = reinterpret_cast<coff_dynamic_relocation64 *>(buf);
   header->Symbol = IMAGE_DYNAMIC_RELOCATION_ARM64X;
@@ -1370,8 +1485,6 @@ void DynamicRelocsChunk::writeTo(uint8_t *buf) const {
       buf + relocSize - reinterpret_cast<uint8_t *>(pageHeader);
 
   header->BaseRelocSize = relocSize;
-  table->Size += relocSize;
-  assert(size == sizeof(*table) + sizeof(*header) + relocSize);
 }
 
 } // namespace lld::coff

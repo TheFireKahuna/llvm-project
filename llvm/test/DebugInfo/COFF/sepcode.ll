@@ -5,15 +5,17 @@
 
 ; The cleanup lies in the cold section, which an S_SEPCODE record after the
 ; function's names, with no scope of its own. The inlined call there counts
-; its code from the first separated code, the variable's range lies in that
-; section, and the section has its own lines.
+; its code from the first separated code, in which the linker may resize the
+; calls, so each code offset is its own annotation; the variable's range lies
+; in that section, and the section has its own lines.
 
 ; CHECK:      GlobalProcIdSym {
 ; CHECK:        DisplayName: f
 ; CHECK:      InlineSiteSym {
 ; CHECK:        BinaryAnnotations [
 ; CHECK-NEXT:     ChangeCodeOffsetBase: 1
-; CHECK-NEXT:     ChangeCodeOffsetAndLineOffset: {CodeOffset: 0x{{[0-9A-F]+}}, LineOffset: 1}
+; CHECK-NEXT:     ChangeLineOffset: 1
+; CHECK-NEXT:     ChangeCodeOffset: 0x{{[0-9A-F]+}}
 ; CHECK-NEXT:     ChangeCodeLength: 0x{{[0-9A-F]+}}
 ; CHECK:        VarName: t
 ; CHECK:      DefRangeRegisterSym {

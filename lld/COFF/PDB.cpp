@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "PDB.h"
+#include "Binding.h"
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
 #include "Config.h"
@@ -58,9 +59,19 @@ using namespace lld::coff;
 
 using llvm::object::coff_section;
 using llvm::pdb::StringTableFixup;
+using namespace llvm::support::endian;
 
 namespace {
 class DebugSHandler;
+
+// A point of code from which CodeView counts code offsets: its section, its
+// offset there in the object, and the offset in the debug section of the
+// relocation that names it.
+struct CodeBase {
+  const SectionChunk *chunk = nullptr;
+  uint32_t offset = 0;
+  uint32_t reloc = 0;
+};
 
 class PDBLinker {
   friend DebugSHandler;
@@ -127,7 +138,7 @@ public:
                          std::vector<uint8_t> &storage);
 
   /// Add the section map and section contributions to the PDB.
-  void addSections(ArrayRef<uint8_t> sectionTable);
+  void addSections(ArrayRef<uint8_t> sectionTable, ArrayRef<uint8_t> fixups);
 
   /// Write the PDB to disk and store the Guid generated for it in *Guid.
   void commit(codeview::GUID *guid);
@@ -535,6 +546,149 @@ static void replaceWithSkipRecord(MutableArrayRef<uint8_t> recordBytes) {
   prefix->RecordLen = recordBytes.size() - 2;
 }
 
+static uint32_t getSecrelReloc(Triple::ArchType arch);
+
+// Returns the point of code that the first section-relative relocation of
+// debugChunk in [begin, end) names, or none where it names no section.
+static CodeBase getCodeBase(const SectionChunk &debugChunk, uint32_t begin,
+                            uint32_t end) {
+  ArrayRef<coff_relocation> rels = debugChunk.getRelocs();
+  uint32_t secRel = getSecrelReloc(debugChunk.getArch());
+  for (const coff_relocation *rel = partition_point(
+           rels,
+           [=](const coff_relocation &r) { return r.VirtualAddress < begin; });
+       rel != rels.end() && rel->VirtualAddress < end; ++rel) {
+    if (rel->Type != secRel)
+      continue;
+    auto *d = dyn_cast_or_null<DefinedRegular>(debugChunk.getRelocTarget(*rel));
+    if (!d || !d->data)
+      break;
+    uint32_t offset = d->getValue() + debugChunk.getAddend(*rel);
+    return {d->getChunk(), offset, rel->VirtualAddress};
+  }
+  return {};
+}
+
+// Gives rec, the copy of sym from debugChunk, the code offsets that its code
+// has as laid out, where the link resized it: those of a variable's range and
+// its gaps, and those of an inline site's line table, each of which MC writes
+// in the four-byte form there so that it keeps its length. Every other
+// distance in code is a span. An inline site counts from the code of the
+// procedure that sym opened last, or from that of the S_SEPCODE after its
+// end, before end in debugChunk, that a change of base selects: code holds
+// them in that order.
+static void remapCodeOffsets(COFFLinkerContext &ctx,
+                             const SectionChunk &debugChunk, CVSymbol sym,
+                             uint32_t end, SmallVectorImpl<CodeBase> &code,
+                             MutableArrayRef<uint8_t> rec) {
+  ArrayRef<uint8_t> contents = debugChunk.getContents();
+  uint32_t va = sym.data().data() - contents.data();
+  switch (sym.kind()) {
+  case S_GPROC32:
+  case S_LPROC32:
+  case S_GPROC32_ID:
+  case S_LPROC32_ID:
+    code.assign(1, getCodeBase(debugChunk, va, va + sym.length()));
+    for (uint32_t at = va + sym.length(), depth = 1, len; at + 4 <= end;
+         at += len) {
+      len = 2 + read16le(&contents[at]);
+      SymbolKind k = SymbolKind(uint16_t(read16le(&contents[at + 2])));
+      if (depth == 0 && k != S_SEPCODE)
+        break;
+      if (depth == 0)
+        code.push_back(getCodeBase(debugChunk, at, at + len));
+      if (symbolOpensScope(k))
+        ++depth;
+      else if (symbolEndsScope(k))
+        --depth;
+    }
+    break;
+  // A range ends where its last byte does, before any padding that follows
+  // it, and a gap begins there. A call ends where it returns to, past which
+  // the span of its size measures: the size is the object's.
+  case S_HEAPALLOCSITE:
+  case S_DEFRANGE:
+  case S_DEFRANGE_SUBFIELD:
+  case S_DEFRANGE_REGISTER:
+  case S_DEFRANGE_FRAMEPOINTER_REL:
+  case S_DEFRANGE_SUBFIELD_REGISTER:
+  case S_DEFRANGE_REGISTER_REL:
+  case S_DEFRANGE_REGISTER_REL_INDIR: {
+    CodeBase base = getCodeBase(debugChunk, va, va + sym.length());
+    if (!base.chunk)
+      break;
+    const SectionChunk &c = *base.chunk;
+    uint8_t *range = rec.data() + (base.reloc - va);
+    uint32_t start = mapOffset(c, base.offset);
+    uint32_t size =
+        mapOffset(c, base.offset + read16le(range + 6), /*end=*/true) - start;
+    for (uint8_t *gap = range + sizeof(LocalVariableAddrRange);
+         sym.kind() != S_HEAPALLOCSITE &&
+         gap + sizeof(LocalVariableAddrGap) <= rec.data() + sym.length();
+         gap += sizeof(LocalVariableAddrGap)) {
+      uint32_t from = base.offset + read16le(gap);
+      uint32_t at = mapOffset(c, from, /*end=*/true);
+      write16le(gap + 2, mapOffset(c, from + read16le(gap + 2)) - at);
+      write16le(gap, at - start);
+    }
+    if (!isUInt<16>(size))
+      Warn(ctx) << debugChunk.file << ": a variable's range in code that the "
+                << "link resized is longer than its record holds";
+    write16le(range + 6, std::min<uint32_t>(size, UINT16_MAX));
+    break;
+  }
+  // The annotations follow the parent, end and inlinee fields, and in an
+  // S_INLINESITE2 the invocation count. The code offset goes on from the end
+  // of a length.
+  case S_INLINESITE:
+  case S_INLINESITE2: {
+    if (code.empty() || !code[0].chunk)
+      break;
+    CodeBase base = code[0];
+    uint32_t laidOut = mapOffset(*base.chunk, base.offset);
+    size_t fixed = sym.kind() == S_INLINESITE ? 16 : 20;
+    for (BinaryAnnotationIterator it(rec.drop_front(fixed)), e; !(it == e);
+         ++it) {
+      const DecodedAnnotation &a = *it;
+      BinaryAnnotationsOpCode op = a.OpCode;
+      bool length = op == BinaryAnnotationsOpCode::ChangeCodeLength;
+      bool lost = false;
+      if (op == BinaryAnnotationsOpCode::ChangeCodeOffsetBase &&
+          a.U1 < code.size() && code[a.U1].chunk) {
+        base = code[a.U1];
+        laidOut = mapOffset(*base.chunk, base.offset);
+      } else if (op == BinaryAnnotationsOpCode::ChangeCodeOffsetBase ||
+                 op == BinaryAnnotationsOpCode::CodeOffset ||
+                 op == BinaryAnnotationsOpCode::ChangeCodeLengthAndCodeOffset) {
+        // MC sets no offset outright, nor counts from code that no record
+        // names; where such code moved, what follows is lost.
+        const SectionAux *aux = base.chunk->getAux();
+        lost = aux && aux->resize;
+      } else if (length || op == BinaryAnnotationsOpCode::ChangeCodeOffset ||
+                 op == BinaryAnnotationsOpCode::ChangeCodeOffsetAndLineOffset) {
+        base.offset += a.U1;
+        uint32_t at = mapOffset(*base.chunk, base.offset, length);
+        if (a.Bytes.size() == 5 &&
+            op != BinaryAnnotationsOpCode::ChangeCodeOffsetAndLineOffset)
+          write32be(const_cast<uint8_t *>(a.Bytes.data()) + 1,
+                    0xC0000000 | (at - laidOut));
+        else
+          lost = at - laidOut != a.U1;
+        laidOut = at;
+      }
+      if (lost) {
+        Warn(ctx) << debugChunk.file << ": the line table of an inline site "
+                  << "is not remapped to the code that the link resized";
+        break;
+      }
+    }
+    break;
+  }
+  default:
+    break;
+  }
+}
+
 // Copy the symbol record, relocate it, and fix the alignment if necessary.
 // Rewrite type indices in the record. Replace unrecognized symbol records with
 // S_SKIP records.
@@ -661,6 +815,10 @@ Error PDBLinker::writeAllModuleSymbolRecords(ObjFile *file,
       ArrayRef<uint8_t> symsBuffer;
       BinaryStreamRef sr = ss.getRecordData();
       cantFail(sr.readBytes(0, sr.getLength(), symsBuffer));
+      // Where the subsection's records end in their section, and the code
+      // from which its inline sites count code offsets.
+      uint32_t end = symsBuffer.end() - sectionContents.begin();
+      SmallVector<CodeBase, 2> code;
       auto ec = forEachCodeViewRecord<CVSymbol>(
           symsBuffer, [&](CVSymbol sym) -> llvm::Error {
             // Track the current scope. Only update records in the postmerge
@@ -676,6 +834,10 @@ Error PDBLinker::writeAllModuleSymbolRecords(ObjFile *file,
                   alignTo(sym.length(), alignOf(CodeViewContainer::Pdb));
               writeSymbolRecord(debugChunk, sectionContents, sym, alignedSize,
                                 nextRelocIndex, storage);
+              if (!ctx.resized.empty())
+                remapCodeOffsets(
+                    ctx, *debugChunk, sym, end, code,
+                    MutableArrayRef<uint8_t>(storage).take_back(alignedSize));
             }
             return Error::success();
           });
@@ -711,8 +873,8 @@ static pdb::SectionContrib createSectionContrib(COFFLinkerContext &ctx,
   pdb::SectionContrib sc;
   memset(&sc, 0, sizeof(sc));
   sc.ISect = os ? os->sectionIndex : llvm::pdb::kInvalidStreamIndex;
-  sc.Off = c && os ? c->getRVA() - os->getRVA() : 0;
-  sc.Size = c ? c->getSize() : -1;
+  sc.Off = c && os ? c->getRVA() + c->leftOut - os->getRVA() : 0;
+  sc.Size = c ? c->getSize() - c->leftOut : -1;
   if (auto *secChunk = dyn_cast_or_null<SectionChunk>(c)) {
     sc.Characteristics = secChunk->header->Characteristics;
     sc.Imod = secChunk->file->moduleDBI->getModuleIndex();
@@ -1126,7 +1288,11 @@ static pdb::BulkPublic createPublic(COFFLinkerContext &ctx, Defined *def) {
   if (auto *d = dyn_cast<DefinedCOFF>(def)) {
     if (d->getCOFFSymbol().isFunctionDefinition())
       flags = PublicSymFlags::Function;
-  } else if (isa<DefinedImportThunk>(def)) {
+  } else if (isa<DefinedImportThunk>(def) ||
+             (isa<DefinedSynthetic>(def) && def->getChunk() &&
+              def->getChunk()->getOutputCharacteristics() &
+                  llvm::COFF::IMAGE_SCN_MEM_EXECUTE)) {
+    // Code that the link made in place of a function is the function.
     flags = PublicSymFlags::Function;
   }
   pub.setFlags(flags);
@@ -1207,6 +1373,10 @@ void PDBLinker::addPublicsToPDB() {
     // non-external symbols do not appear in the symbol table.
     auto *def = dyn_cast<Defined>(s);
     if (def && def->isLive() && def->getChunk()) {
+      // A section /coffsecttopdbstrm moves out of the image has no publics.
+      if (auto *sc = dyn_cast<SectionChunk>(def->getChunk()))
+        if (ctx.config.sectionStreams.contains(sc->getSectionName()))
+          return;
       // Don't emit a public symbol for coverage data symbols. LLVM code
       // coverage (and PGO) create a __profd_ and __profc_ symbol for every
       // function. C++ mangled names are long, and tend to dominate symbol size.
@@ -1218,8 +1388,10 @@ void PDBLinker::addPublicsToPDB() {
         // Drop the '_' prefix for x86.
         if (ctx.config.machine == I386)
           name = name.drop_front(1);
+        // Nor for an overridable default's body, which the default names.
         if (name.starts_with("__profd_") || name.starts_with("__profc_") ||
-            name.starts_with("__covrec_")) {
+            name.starts_with("__covrec_") ||
+            name.starts_with(COFF::LinkOverrideBodyPrefix)) {
           return;
         }
       }
@@ -1335,6 +1507,18 @@ void PDBLinker::addNamedStreams() {
     exitOnErr(builder.addNamedStream(stream, data->getBuffer()));
     ctx.driver.takeBuffer(std::move(data));
   }
+
+  // The sections /coffsecttopdbstrm moves out of the image, file by file in
+  // reverse, each file's in order, as link.exe writes them.
+  MapVector<StringRef, std::string> sectionStreams;
+  for (ObjFile *file : llvm::reverse(ctx.objFileInstances))
+    for (Chunk *c : file->getChunks())
+      if (auto *sc = dyn_cast_or_null<SectionChunk>(c))
+        if (auto it = ctx.config.sectionStreams.find(sc->getSectionName());
+            it != ctx.config.sectionStreams.end())
+          sectionStreams[it->second] += toStringRef(sc->getContents());
+  for (auto &[stream, data] : sectionStreams)
+    exitOnErr(builder.addNamedStream(stream, data));
 }
 
 static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
@@ -1464,8 +1648,9 @@ static void addLinkerModuleCoffGroup(PartialSection *sec,
   CoffGroupSym cgs(SymbolRecordKind::CoffGroupSym);
   cgs.Name = sec->name;
   cgs.Segment = os.sectionIndex;
-  cgs.Offset = firstChunk->getRVA() - os.getRVA();
-  cgs.Size = lastChunk->getRVA() + lastChunk->getSize() - firstChunk->getRVA();
+  cgs.Offset = firstChunk->getRVA() + firstChunk->leftOut - os.getRVA();
+  cgs.Size =
+      lastChunk->getRVA() + lastChunk->getSize() - os.getRVA() - cgs.Offset;
   cgs.Characteristics = sec->characteristics;
 
   // Somehow .idata sections & sections groups in the debug symbol stream have
@@ -1499,6 +1684,40 @@ static void addLinkerModuleSectionSymbol(pdb::DbiModuleDescriptorBuilder &mod,
   for (PartialSection *sec : os.contribSections) {
     addLinkerModuleCoffGroup(sec, mod, os);
   }
+}
+
+// Adds to mod the record of a thunk by its name: the code of chunk from
+// offset on.
+static void addThunkSymbol(COFFLinkerContext &ctx,
+                           pdb::DbiModuleDescriptorBuilder &mod, StringRef name,
+                           Chunk *chunk, uint32_t offset) {
+  OutputSection *os = ctx.getOutputSection(chunk);
+  Thunk32Sym ts(SymbolRecordKind::Thunk32Sym);
+  ScopeEndSym es(SymbolRecordKind::ScopeEndSym);
+  ts.Name = name;
+  ts.Parent = 0;
+  ts.End = 0;
+  ts.Next = 0;
+  ts.Thunk = ThunkOrdinal::Standard;
+  ts.Length = chunk->getSize() - offset;
+  ts.Segment = os->sectionIndex;
+  ts.Offset = chunk->getRVA() + offset - os->getRVA();
+
+  llvm::BumpPtrAllocator &bAlloc = lld::bAlloc();
+  CVSymbol newSym = codeview::SymbolSerializer::writeOneSymbol(
+      ts, bAlloc, CodeViewContainer::Pdb);
+
+  // Write ptrEnd for the S_THUNK32.
+  ScopeRecord *thunkSymScope =
+      getSymbolScopeFields(const_cast<uint8_t *>(newSym.data().data()));
+
+  mod.addSymbol(newSym);
+
+  newSym = codeview::SymbolSerializer::writeOneSymbol(es, bAlloc,
+                                                      CodeViewContainer::Pdb);
+  thunkSymScope->ptrEnd = mod.getNextSymbolOffset();
+
+  mod.addSymbol(newSym);
 }
 
 // Add all import files as modules to the PDB.
@@ -1543,48 +1762,21 @@ void PDBLinker::addImportFilesToPDB() {
     }
 
     DefinedImportThunk *thunk = cast<DefinedImportThunk>(file->thunkSym);
-    Chunk *thunkChunk = thunk->getChunk();
-    OutputSection *thunkOS = ctx.getOutputSection(thunkChunk);
 
     ObjNameSym ons(SymbolRecordKind::ObjNameSym);
     Compile3Sym cs(SymbolRecordKind::Compile3Sym);
-    Thunk32Sym ts(SymbolRecordKind::Thunk32Sym);
-    ScopeEndSym es(SymbolRecordKind::ScopeEndSym);
 
     ons.Name = file->dllName;
     ons.Signature = 0;
 
     fillLinkerVerRecord(cs, ctx.config.machine);
 
-    ts.Name = thunk->getName();
-    ts.Parent = 0;
-    ts.End = 0;
-    ts.Next = 0;
-    ts.Thunk = ThunkOrdinal::Standard;
-    ts.Length = thunkChunk->getSize();
-    ts.Segment = thunkOS->sectionIndex;
-    ts.Offset = thunkChunk->getRVA() - thunkOS->getRVA();
-
     llvm::BumpPtrAllocator &bAlloc = lld::bAlloc();
     mod->addSymbol(codeview::SymbolSerializer::writeOneSymbol(
         ons, bAlloc, CodeViewContainer::Pdb));
     mod->addSymbol(codeview::SymbolSerializer::writeOneSymbol(
         cs, bAlloc, CodeViewContainer::Pdb));
-
-    CVSymbol newSym = codeview::SymbolSerializer::writeOneSymbol(
-        ts, bAlloc, CodeViewContainer::Pdb);
-
-    // Write ptrEnd for the S_THUNK32.
-    ScopeRecord *thunkSymScope =
-        getSymbolScopeFields(const_cast<uint8_t *>(newSym.data().data()));
-
-    mod->addSymbol(newSym);
-
-    newSym = codeview::SymbolSerializer::writeOneSymbol(es, bAlloc,
-                                                        CodeViewContainer::Pdb);
-    thunkSymScope->ptrEnd = mod->getNextSymbolOffset();
-
-    mod->addSymbol(newSym);
+    addThunkSymbol(ctx, *mod, thunk->getName(), thunk->getChunk(), 0);
 
     pdb::SectionContrib sc =
         createSectionContrib(ctx, thunk->getChunk(), mod->getModuleIndex());
@@ -1595,6 +1787,7 @@ void PDBLinker::addImportFilesToPDB() {
 // Creates a PDB file.
 void lld::coff::createPDB(COFFLinkerContext &ctx,
                           ArrayRef<uint8_t> sectionTable,
+                          ArrayRef<uint8_t> fixups,
                           llvm::codeview::DebugInfo *buildId) {
   llvm::TimeTraceScope timeScope("PDB file");
   ScopedTimer t1(ctx.totalPdbLinkTimer);
@@ -1607,7 +1800,7 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
     pdb.initialize(buildId);
     pdb.addObjectsToPDB();
     pdb.addImportFilesToPDB();
-    pdb.addSections(sectionTable);
+    pdb.addSections(sectionTable, fixups);
     pdb.addNatvisFiles();
     pdb.addNamedStreams();
     pdb.addPublicsToPDB();
@@ -1663,7 +1856,8 @@ void PDBLinker::initialize(llvm::codeview::DebugInfo *buildId) {
   dbiBuilder.setBuildNumber(14, 11);
 }
 
-void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable) {
+void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable,
+                            ArrayRef<uint8_t> fixups) {
   llvm::TimeTraceScope timeScope("PDB output sections");
   ExitOnError exitOnErr;
   // It's not entirely clear what this is, but the * Linker * module uses it.
@@ -1685,6 +1879,18 @@ void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable) {
     }
   }
 
+  // A stub that the link made for a function whose body Windows selects is
+  // named as the function, and covers its code past the copied type prefix.
+  for (const Selection &sel : ctx.selections)
+    if (Defined *stub = sel.stub; stub && stub->isLive())
+      addThunkSymbol(ctx, linkerModule, stub->getName(), stub->getChunk(),
+                     stub->getRVA() - stub->getChunk()->getRVA());
+  // And the code that the link made for KCFI types.
+  for (auto [s, t] : ctx.typeNames)
+    if (auto *thunk = dyn_cast<DefinedSynthetic>(s);
+        thunk && thunk->getName().starts_with("__llvm_kcfi_"))
+      addThunkSymbol(ctx, linkerModule, thunk->getName(), thunk->getChunk(), 0);
+
   // The * Linker * first section contrib is only used along with /INCREMENTAL,
   // to provide trampolines thunks for incremental function patching. Set this
   // as "unused" because LLD doesn't support /INCREMENTAL link.
@@ -1701,6 +1907,9 @@ void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable) {
   // Add COFF section header stream.
   exitOnErr(
       dbiBuilder.addDbgStream(pdb::DbgHeaderType::SectionHdr, sectionTable));
+  // Add the relocations' records, /debugtype:fixup.
+  if (!fixups.empty())
+    exitOnErr(dbiBuilder.addDbgStream(pdb::DbgHeaderType::Fixup, fixups));
 }
 
 void PDBLinker::commit(codeview::GUID *guid) {

@@ -2635,6 +2635,7 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
   QualType DestTy = CE->getType();
   CastKind Kind = CE->getCastKind();
   CodeGenFunction::CGFPOptionsRAII FPOptions(CGF, CE);
+  CGF.CGM.noteKCFICast(CE);
 
   // These cases are generally not written to ignore the result of
   // evaluating their sub-expressions, so we clear this now.
@@ -2981,6 +2982,7 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
   case CK_LValueToRValue:
     assert(CGF.getContext().hasSameUnqualifiedType(E->getType(), DestTy));
     assert(E->isGLValue() && "lvalue-to-rvalue applied to r-value!");
+    CGF.CGM.noteKCFIRead(E);
     return Visit(E);
 
   case CK_IntegralToPointer: {
@@ -5461,6 +5463,7 @@ llvm::Value *CodeGenFunction::EmitWithOriginalRHSBitfieldAssignment(
 Value *ScalarExprEmitter::VisitBinAssign(const BinaryOperator *E) {
   ApplyAtomGroup Grp(CGF.getDebugInfo());
   bool Ignore = TestAndClearIgnoreResultAssign();
+  CGF.CGM.noteKCFIAssignment(E->getLHS(), E->getRHS());
 
   Value *RHS;
   LValue LHS;

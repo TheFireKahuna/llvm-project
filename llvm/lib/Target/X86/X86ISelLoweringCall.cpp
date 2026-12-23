@@ -2339,7 +2339,9 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     SDValue Arg = OutVals[OutIndex];
     bool isByVal = Flags.isByVal();
     if (Flags.isCFGuardTarget())
-      CFGuardTargetInRAX = VA.isRegLoc() && VA.getLocReg() == X86::RAX;
+      CFGuardTargetInRAX =
+          VA.isRegLoc() && (VA.getLocReg() == X86::RAX ||
+                            (isVarArg && VA.getLocReg() == X86::R11));
 
     // Promote the value if needed.
     switch (VA.getLocInfo()) {
@@ -2570,7 +2572,8 @@ X86TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   }
 
   // The guard dispatch function takes its target in RAX, and the CFGuard pass
-  // guards a call whose convention passes something else there with a check.
+  // guards a call whose convention passes something else there with a check;
+  // a KCFI type's variadic dispatch thunk takes it in R11, beside AL.
   if (Is64Bit && CFGuardTargetInRAX &&
       (!*CFGuardTargetInRAX || count_if(RegsToPass, [&](const auto &R) {
                                  return RegInfo->regsOverlap(R.first, X86::RAX);

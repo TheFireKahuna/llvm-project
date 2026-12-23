@@ -85,6 +85,14 @@ std::vector<StringRef> lld::args::getLines(MemoryBufferRef mb) {
   return ret;
 }
 
+DenseSet<StringRef> lld::args::getExcludeLibs(opt::InputArgList &args,
+                                             int id) {
+  SmallVector<StringRef, 0> libs;
+  for (auto *arg : args.filtered(id))
+    SplitString(arg->getValue(), libs, ",:");
+  return DenseSet<StringRef>(libs.begin(), libs.end());
+}
+
 StringRef lld::args::getFilenameWithoutExe(StringRef path) {
   if (path.ends_with_insensitive(".exe"))
     return sys::path::stem(path);

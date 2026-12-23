@@ -149,7 +149,7 @@
 ## A word of the loader's thread-local template, an object's that states no
 ## model, that holds a default's address would be the fill's, which no thread
 ## that copied the template before it ran sees.
-# TL: error: tl.obj: .tls$+0x0: holds an address inside del, for which rt.dll exports no name, in the loader's thread-local template, which threads copy before the image's fill runs
+# TL: error: tl.obj: .tls$+0x0: the word, which holds the address of {{.*}}, lies in the loader's thread-local template, which threads copy before the image's fill runs
 # STATIC-x64:      <inner>:
 # STATIC-x64-NEXT: callq
 # STATIC-x64-NEXT: callq
@@ -218,10 +218,10 @@ __ovr_own$\name:
         DEFAULT newa, 0x11111111
         DEFAULT del, 0x22222222
         DEFAULT delsz, 0x33333333
-        .link_fact new, 9, 0
-        .link_fact newa, 9, 1, 0
-        .link_fact del, 9, 2
-        .link_fact delsz, 9, 3, 2, 1
+        .link_fact new, 9, 0, 0, 0, 0x11111111
+        .link_fact newa, 9, 1, 1, 0, 0x11111111
+        .link_fact del, 9, 2, 0, 0, 0x22222222
+        .link_fact delsz, 9, 3, 3, 1, 0x33333333
 
         .section .text,"xr",one_only,inner
         .globl inner
@@ -255,7 +255,7 @@ table:  .quad newa
         .globl new
 new:
         ret
-        .link_fact new, 1, 3
+        .hidden new
         .link_fact new, 9
 
 #--- user.s

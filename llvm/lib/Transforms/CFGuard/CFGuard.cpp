@@ -17,6 +17,11 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/BlockFrequencyInfo.h"
+#include "llvm/Analysis/LazyBlockFrequencyInfo.h"
+#include "llvm/Analysis/ProfileSummaryInfo.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/ConstantRange.h"
@@ -94,7 +99,9 @@ public:
   /// \endcode
   ///
   /// \param CB indirect call to instrument.
-  void insertCFGuardCheck(CallBase *CB);
+  /// \param Check the function that checks the target. One that returns a
+  /// value returns the target the call then takes.
+  void insertCFGuardCheck(CallBase *CB, FunctionCallee Check);
 
   /// Inserts a Control Flow Guard (CFG) check on an indirect call using the CFG
   /// dispatch mechanism. When the image is loaded, the loader puts the
@@ -139,10 +146,19 @@ public:
   ///
   /// \param CB indirect call to instrument.
   /// \param Dispatch the function the call goes to instead.
-  void insertCFGuardDispatch(CallBase *CB, Value *Dispatch);
+  /// \param Typed whether that function checks the call's KCFI type, which
+  /// the call then no longer checks.
+  void insertCFGuardDispatch(CallBase *CB, Value *Dispatch, bool Typed = false);
 
   bool doInitialization(Module &M);
-  bool runOnFunction(Function &F);
+  /// \param PSI and \param BFI, given where a call that KCFI checks goes to
+  /// its type's thunk, say which form each call takes.
+  bool runOnFunction(Function &F, ProfileSummaryInfo *PSI = nullptr,
+                     BlockFrequencyInfo *BFI = nullptr);
+
+  // Whether a call that KCFI checks goes to its type's thunk, which the link
+  // makes from what the image holds.
+  bool TypedCalls = false;
 
 private:
   Constant *getGuardFnGlobal(Module &M, StringRef Name);
@@ -150,6 +166,8 @@ private:
   // Only add checks if the module has them enabled.
   ControlFlowGuardMode CFGuardModuleFlag = ControlFlowGuardMode::Disabled;
   Mechanism GuardMechanism = Mechanism::Check;
+  // Whether the module sets the mechanism, which every call then takes.
+  bool MechanismSet = false;
   FunctionType *GuardFnType = nullptr;
   PointerType *GuardFnPtrType = nullptr;
 };
@@ -163,13 +181,22 @@ public:
   // Default constructor required for the INITIALIZE_PASS macro.
   CFGuard() : FunctionPass(ID) {}
 
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    LazyBlockFrequencyInfoPass::getLazyBFIAnalysisUsage(AU);
+    AU.addRequired<ProfileSummaryInfoWrapperPass>();
+  }
   bool doInitialization(Module &M) override { return Impl.doInitialization(M); }
-  bool runOnFunction(Function &F) override { return Impl.runOnFunction(F); }
+  bool runOnFunction(Function &F) override {
+    return Impl.runOnFunction(
+        F, &getAnalysis<ProfileSummaryInfoWrapperPass>().getPSI(),
+        Impl.TypedCalls ? &getAnalysis<LazyBlockFrequencyInfoPass>().getBFI()
+                        : nullptr);
+  }
 };
 
 } // end anonymous namespace
 
-void CFGuardImpl::insertCFGuardCheck(CallBase *CB) {
+void CFGuardImpl::insertCFGuardCheck(CallBase *CB, FunctionCallee Check) {
   assert(CB->getModule()->getTargetTriple().isOSWindows() &&
          "Only applicable for Windows targets");
   assert(CB->isIndirectCall() &&
@@ -184,22 +211,19 @@ void CFGuardImpl::insertCFGuardCheck(CallBase *CB) {
   if (auto Bundle = CB->getOperandBundle(LLVMContext::OB_funclet))
     Bundles.push_back(OperandBundleDef(*Bundle));
 
-  // Load the global symbol as a pointer to the check function.
-  LoadInst *GuardCheckLoad =
-      B.CreateLoad(GuardFnPtrType,
-                   getGuardFnGlobal(*CB->getModule(), GuardCheckFunctionName));
-
   // Create new call instruction. The CFGuard check should always be a call,
   // even if the original CallBase is an Invoke or CallBr instruction.
-  CallInst *GuardCheck =
-      B.CreateCall(GuardFnType, GuardCheckLoad, {CalledOperand}, Bundles);
+  CallInst *GuardCheck = B.CreateCall(Check, {CalledOperand}, Bundles);
 
   // Ensure that the first argument is passed in the correct register
   // (e.g. ECX on 32-bit X86 targets).
   GuardCheck->setCallingConv(CallingConv::CFGuard_Check);
+  if (!GuardCheck->getType()->isVoidTy())
+    CB->setCalledOperand(GuardCheck);
 }
 
-void CFGuardImpl::insertCFGuardDispatch(CallBase *CB, Value *Dispatch) {
+void CFGuardImpl::insertCFGuardDispatch(CallBase *CB, Value *Dispatch,
+                                        bool Typed) {
   assert(CB->getModule()->getTargetTriple().isOSWindows() &&
          "Only applicable for Windows targets");
   assert(CB->isIndirectCall() &&
@@ -209,7 +233,9 @@ void CFGuardImpl::insertCFGuardDispatch(CallBase *CB, Value *Dispatch) {
 
   // Add the original call target as a cfguardtarget operand bundle.
   SmallVector<llvm::OperandBundleDef, 1> Bundles;
-  CB->getOperandBundlesAsDefs(Bundles);
+  for (unsigned I = 0, E = CB->getNumOperandBundles(); I != E; ++I)
+    if (!Typed || CB->getOperandBundleAt(I).getTagID() != LLVMContext::OB_kcfi)
+      Bundles.emplace_back(CB->getOperandBundleAt(I));
   Bundles.emplace_back("cfguardtarget", CalledOperand);
 
   // Create a copy of the call/invoke instruction and add the new bundle.
@@ -231,8 +257,15 @@ bool CFGuardImpl::doInitialization(Module &M) {
   // Check if this module has the cfguard flag and read its value.
   CFGuardModuleFlag = M.getControlFlowGuardMode();
 
+  // Where functions carry type prefixes, on COFF x86-64 and AArch64, a call
+  // that KCFI checks goes to its type's thunk with or without CFG checks.
+  const Triple &TT = M.getTargetTriple();
+  TypedCalls = M.getModuleFlag("function-type-prefix") &&
+               TT.isOSBinFormatCOFF() &&
+               (TT.isX86_64() || (TT.isAArch64() && !TT.isWindowsArm64EC()));
+
   // Skip modules for which CFGuard checks have been disabled.
-  if (CFGuardModuleFlag != ControlFlowGuardMode::Enabled)
+  if (CFGuardModuleFlag != ControlFlowGuardMode::Enabled && !TypedCalls)
     return false;
 
   // Determine the guard mechanism to use.
@@ -242,6 +275,7 @@ bool CFGuardImpl::doInitialization(Module &M) {
           M.getModuleFlag("cfguard-mechanism")))
     MechanismOverride =
         static_cast<ControlFlowGuardMechanism>(CI->getZExtValue());
+  MechanismSet = MechanismOverride != ControlFlowGuardMechanism::Automatic;
   switch (MechanismOverride) {
   case ControlFlowGuardMechanism::Check:
     GuardMechanism = Mechanism::Check;
@@ -537,9 +571,11 @@ static LoadInst *proveTarget(CallBase &CB) {
              : nullptr;
 }
 
-bool CFGuardImpl::runOnFunction(Function &F) {
+bool CFGuardImpl::runOnFunction(Function &F, ProfileSummaryInfo *PSI,
+                                BlockFrequencyInfo *BFI) {
   // Skip modules for which CFGuard checks have been disabled.
-  if (CFGuardModuleFlag != ControlFlowGuardMode::Enabled)
+  bool Checks = CFGuardModuleFlag == ControlFlowGuardMode::Enabled;
+  if (!Checks && !TypedCalls)
     return false;
 
   // A proven call is guarded like any other. The backend alone can drop the
@@ -555,7 +591,9 @@ bool CFGuardImpl::runOnFunction(Function &F) {
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
       auto *CB = dyn_cast<CallBase>(&I);
-      if (CB && CB->isIndirectCall() && !CB->hasFnAttr("guard_nocf")) {
+      if (CB && CB->isIndirectCall() && !CB->hasFnAttr("guard_nocf") &&
+          (Checks ||
+           (TypedCalls && CB->getOperandBundle(LLVMContext::OB_kcfi)))) {
         IndirectCalls.push_back(CB);
         CFGuardCounter++;
         if (LoadInst *Load = MarkProven ? proveTarget(*CB) : nullptr) {
@@ -574,18 +612,92 @@ bool CFGuardImpl::runOnFunction(Function &F) {
   // For each indirect call/invoke, add the appropriate dispatch or check.
   Module &M = *F.getParent();
   for (CallBase *CB : IndirectCalls) {
-    if (GuardMechanism == Mechanism::Dispatch && canUseDispatch(*CB)) {
+    // A call that KCFI checks goes to its type's thunk in place of the
+    // dispatch or check function, which the thunk reaches for a target it
+    // cannot vouch for: the local thunk for a type only this image
+    // implements, and the thread-pointer thunk for a call that passes the
+    // thread pointer, which the check thunk then gives the target the call
+    // takes. A variadic x86-64 call that passes AL, which the dispatch
+    // cannot take, takes the variadic dispatch thunk, which takes the target
+    // in R11. An AArch64 tail call keeps the thunk that checks it. The form
+    // follows the block: a hot one checks inline, unless the call may be a
+    // tail call, passes the thread pointer or a static chain, which a
+    // register of the check holds, or has a type only this image implements;
+    // a cold one, or one the function optimizes for size, takes the
+    // dispatch, which on AArch64 branches to the target with the target in
+    // X9; any other takes the module's mechanism on x86-64 and the check on
+    // AArch64. A mechanism the module sets is taken everywhere.
+    const Triple &TT = M.getTargetTriple();
+    bool Tail = CB->isMustTailCall() && TT.isAArch64();
+    std::optional<OperandBundleUse> KCFI =
+        TypedCalls && !Tail ? CB->getOperandBundle(LLVMContext::OB_kcfi)
+                            : std::nullopt;
+    if (!KCFI && !Checks)
+      continue;
+    BasicBlock *BB = CB->getParent();
+    bool Cold = KCFI && (F.hasOptSize() || (PSI && PSI->isColdBlock(BB, BFI)));
+    bool Hot = KCFI && !Cold && !MechanismSet &&
+               !(isa<CallInst>(CB) && cast<CallInst>(CB)->isTailCall()) &&
+               !CB->getOperandBundle(LLVMContext::OB_threadpointer) &&
+               !CB->hasMetadata("kcfi_local") &&
+               (PSI && PSI->hasProfileSummary()
+                    ? PSI->isHotBlock(BB, BFI)
+                    : BFI->getBlockFreq(BB) > BFI->getEntryFreq());
+    for (unsigned I = 0, E = CB->arg_size(); Hot && I != E; ++I)
+      Hot = !CB->paramHasAttr(I, Attribute::Nest);
+    if (Hot)
+      continue;
+    bool VarArg = KCFI && TT.isX86_64() && !canUseDispatch(*CB) &&
+                  CB->getFunctionType()->isVarArg();
+    bool Dispatch = (KCFI && TT.isAArch64() && !MechanismSet
+                         ? Cold
+                         : GuardMechanism == Mechanism::Dispatch) &&
+                    (canUseDispatch(*CB) || VarArg);
+    FunctionCallee TypeThunk;
+    if (KCFI) {
+      bool TP = CB->getOperandBundle(LLVMContext::OB_threadpointer).has_value();
+      Type *Ptr = PointerType::getUnqual(M.getContext());
+      TypeThunk = M.getOrInsertFunction(
+          COFF::KCFITypeName{
+              !Dispatch ? COFF::KCFITypeName::Check
+              : VarArg  ? COFF::KCFITypeName::DispatchVa
+                        : COFF::KCFITypeName::Dispatch,
+              CB->hasMetadata("kcfi_local"), TP,
+              uint32_t(cast<ConstantInt>(KCFI->Inputs[0])->getZExtValue())}
+              .str(),
+          FunctionType::get(TP && !Dispatch ? Ptr
+                                            : Type::getVoidTy(M.getContext()),
+                            Ptr, false));
+      cast<Function>(TypeThunk.getCallee())->setDSOLocal(true);
+      if (!Dispatch) {
+        CallBase *Call = CallBase::removeOperandBundle(CB, LLVMContext::OB_kcfi,
+                                                       CB->getIterator());
+        CB->replaceAllUsesWith(Call);
+        CB->eraseFromParent();
+        CB = Call;
+      }
+    }
+    if (Dispatch) {
       insertCFGuardDispatch(
-          CB, IRBuilder<>(CB).CreateLoad(
-                  CB->getCalledOperand()->getType(),
-                  getGuardFnGlobal(M, GuardDispatchFunctionName)));
-    } else if (CB->isMustTailCall() && M.getTargetTriple().isAArch64()) {
+          CB,
+          KCFI ? TypeThunk.getCallee()
+               : IRBuilder<>(CB).CreateLoad(
+                     CB->getCalledOperand()->getType(),
+                     getGuardFnGlobal(M, GuardDispatchFunctionName)),
+          KCFI.has_value());
+    } else if (Tail) {
       FunctionCallee Thunk = M.getOrInsertFunction(
           GuardTailCallThunkName, Type::getVoidTy(M.getContext()));
       cast<Function>(Thunk.getCallee())->setDSOLocal(true);
       insertCFGuardDispatch(CB, Thunk.getCallee());
     } else {
-      insertCFGuardCheck(CB);
+      insertCFGuardCheck(
+          CB, KCFI ? TypeThunk
+                   : FunctionCallee(
+                         GuardFnType,
+                         IRBuilder<>(CB).CreateLoad(
+                             GuardFnPtrType,
+                             getGuardFnGlobal(M, GuardCheckFunctionName))));
     }
   }
 
@@ -595,7 +707,11 @@ bool CFGuardImpl::runOnFunction(Function &F) {
 PreservedAnalyses CFGuardPass::run(Function &F, FunctionAnalysisManager &FAM) {
   CFGuardImpl Impl;
   bool Changed = Impl.doInitialization(*F.getParent());
-  Changed |= Impl.runOnFunction(F);
+  Changed |= Impl.runOnFunction(
+      F,
+      FAM.getResult<ModuleAnalysisManagerFunctionProxy>(F)
+          .getCachedResult<ProfileSummaryAnalysis>(*F.getParent()),
+      Impl.TypedCalls ? &FAM.getResult<BlockFrequencyAnalysis>(F) : nullptr);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

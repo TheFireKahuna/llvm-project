@@ -400,6 +400,12 @@ void AArch64MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
       OutMI.addOperand(MCOp);
   }
 
+  // A step of a record chain is its instruction, without the record.
+  if (const AArch64::TlsStepInfo *Step = AArch64::getTlsStep(MI->getOpcode())) {
+    OutMI.setOpcode(Step->Real);
+    OutMI.erase(std::prev(OutMI.end()));
+  }
+
   switch (OutMI.getOpcode()) {
   case AArch64::CATCHRET:
     OutMI = MCInst();

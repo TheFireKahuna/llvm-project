@@ -16,7 +16,6 @@
 #include "lld/Common/VersionScript.h"
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Object/Archive.h"
@@ -107,6 +106,23 @@ public:
 
   MemoryBufferRef takeBuffer(std::unique_ptr<MemoryBuffer> mb);
 
+  // The version that the version scripts give a symbol, by ELF's precedence:
+  // VER_NDX_LOCAL, the index of a version node, or VER_NDX_GLOBAL, which is
+  // also the answer for a name that no script has.
+  uint16_t versionOf(StringRef name);
+  // Whether a dynamic list names a symbol, or a version script's global:
+  // does with no wildcard: the image then exports its definition.
+  bool isListed(StringRef name);
+  // Decides by the version scripts an export that no option states: false
+  // where a script makes the name local. Under a version node V it is
+  // exported as name@V, which the import library imports for the plain name,
+  // and privately under the plain name, as a definition named name@@V is.
+  bool admitExport(SymbolTable &symtab, Export &e);
+  // Exports sym under name, as code or as data by where it is defined, and
+  // returns the export; null where a version script keeps the name out.
+  Export *addExport(SymbolTable &symtab, StringRef name, Symbol *sym,
+                    ExportSource source = ExportSource::Symbol);
+
   void enqueuePath(StringRef path, bool lazy,
                    InputOpt inputOpt = InputOpt::None);
 
@@ -116,6 +132,17 @@ public:
   std::unique_ptr<llvm::TarWriter> tar; // for /linkrepro
 
   void pullArm64ECIcallHelper();
+
+  std::string getImplibPath();
+
+  // The import name is calculated as follows:
+  //
+  //        | LIBRARY w/ ext |   LIBRARY w/o ext   | no LIBRARY
+  //   -----+----------------+---------------------+------------------
+  //   LINK | {value}        | {value}.{.dll/.exe} | {output name}
+  //    LIB | {value}        | {value}.dll         | {output name}.dll
+  //
+  std::string getImportName(bool asLib);
 
 private:
   // Searches a file from search paths.
@@ -127,11 +154,6 @@ private:
 
   // Determines the location of the sysroot based on `args`, environment, etc.
   void detectWinSysRoot(const llvm::opt::InputArgList &args);
-
-  // Detects the MSVC and Windows SDK library directories if that waits for a
-  // search to miss and the machine type is known, and appends them to the
-  // search paths. Returns whether it added any.
-  bool addPendingWinSysRootLibSearchPaths();
 
   // Adds various search paths based on the sysroot.  Must only be called once
   // config.machine has been set.
@@ -151,17 +173,6 @@ private:
   std::string getMapFile(const llvm::opt::InputArgList &args,
                          llvm::opt::OptSpecifier os,
                          llvm::opt::OptSpecifier osFile);
-
-  std::string getImplibPath();
-
-  // The import name is calculated as follows:
-  //
-  //        | LIBRARY w/ ext |   LIBRARY w/o ext   | no LIBRARY
-  //   -----+----------------+---------------------+------------------
-  //   LINK | {value}        | {value}.{.dll/.exe} | {output name}
-  //    LIB | {value}        | {value}.dll         | {output name}.dll
-  //
-  std::string getImportName(bool asLib);
 
   // Write fullly resolved path to repro file if /linkreprofullpathrsp
   // is specified.
@@ -190,7 +201,7 @@ private:
   // trees into one resource tree.
   void convertResources();
 
-  void maybeExportMinGWSymbols(const llvm::opt::InputArgList &args);
+  void exportSymbols(const llvm::opt::InputArgList &args);
 
   // We don't want to add the same file more than once.
   // Files are uniquified by their filesystem and file number.
@@ -202,18 +213,6 @@ private:
   // names of those queued that a directive loads whole.
   std::vector<std::pair<ArchiveFile *, bool>> archives;
   llvm::StringSet<> wholeArchiveNames;
-  // The images that an import library's link records state, and the entities
-  // each keeps by the image's index and the entity's name.
-  struct LinkImages {
-    std::vector<llvm::object::COFFLinkImage> images;
-    llvm::DenseMap<std::pair<uint32_t, StringRef>,
-                   const llvm::object::COFFLinkImage::Entity *>
-        kept;
-  };
-  // The link records of the import library at path, read once, which enters
-  // the overridable defaults that they state.
-  const LinkImages &getLinkImages(StringRef path);
-  llvm::StringMap<LinkImages> linkImages;
 
   void addBuffer(std::unique_ptr<MemoryBuffer> mb, InputOpt inputOpt,
                  bool lazy);
@@ -229,6 +228,26 @@ private:
   std::vector<MemoryBufferRef> resourceManifests;
 
   llvm::DenseSet<StringRef> excludedSymbols;
+
+  // A version script's pattern with no wildcard: its place among them in
+  // ELF's order of assignment, its version, and whether an export has its
+  // name.
+  struct ScriptName {
+    uint32_t order;
+    uint16_t id;
+    bool exported = false;
+  };
+  ScriptName *findScriptName(StringRef &name);
+
+  // The version nodes of the version scripts, behind VER_NDX_LOCAL and
+  // VER_NDX_GLOBAL; empty where the link has no script.
+  SmallVector<VersionDefinition, 0> versionDefinitions;
+  // Their patterns with no wildcard, plain and extern "C++", and the others.
+  llvm::DenseMap<llvm::CachedHashStringRef, ScriptName> scriptNames[2];
+  VersionPatternMatcher scriptWildcards;
+  // The patterns of the dynamic lists: plain names, and the others.
+  llvm::DenseSet<llvm::CachedHashStringRef> listedNames;
+  VersionPatternMatcher listedPatterns;
 
   COFFLinkerContext &ctx;
 
@@ -255,6 +274,9 @@ private:
   void parseNumbers(StringRef arg, uint64_t *addr, uint64_t *size = nullptr);
 
   void parseGuard(StringRef arg);
+  void addGuardSym(StringRef arg, InputFile *file);
+  // The /guardsym directives, read once every input defines what it does.
+  std::vector<std::pair<StringRef, InputFile *>> guardSyms;
 
   // Parses a string in the form of "<integer>[.<integer>]".
   // Minor's default value is 0.
@@ -267,7 +289,7 @@ private:
   void parseMerge(StringRef);
   void parsePDBPageSize(StringRef);
   void parseSection(StringRef);
-  void parseSectionStream(StringRef);
+  void parseSectionOption(const llvm::opt::Arg *arg);
   void parseSectionLayout(StringRef);
 
   void parseSameAddress(StringRef);
@@ -292,7 +314,6 @@ private:
 
   // Create a resource file containing a manifest XML.
   std::unique_ptr<MemoryBuffer> createManifestRes();
-  void takeManifestResources();
   void createSideBySideManifest();
   std::string createDefaultXml();
   std::string createManifestXmlWithInternalMt(StringRef defaultXml);

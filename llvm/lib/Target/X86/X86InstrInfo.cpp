@@ -745,6 +745,8 @@ static bool regIsPICBase(Register BaseReg, const MachineRegisterInfo &MRI) {
 
 bool X86InstrInfo::isReMaterializableImpl(
     const MachineInstr &MI) const {
+  if (X86::getTlsStep(MI.getOpcode()))
+    return TargetInstrInfo::isReMaterializableImpl(MI);
   switch (MI.getOpcode()) {
   default:
     // This function should only be called for opcodes with the ReMaterializable
@@ -3213,6 +3215,11 @@ int X86::getCCMPCondFlagsFromCondCode(X86::CondCode CC) {
 #define GET_X86_NF_TRANSFORM_TABLE
 #define GET_X86_ND2NONND_TABLE
 #include "X86GenInstrMapping.inc"
+
+namespace llvm::X86 {
+#define GET_TlsSteps_IMPL
+#include "X86GenSearchableTables.inc"
+} // namespace llvm::X86
 
 static unsigned getNewOpcFromTable(ArrayRef<X86TableEntry> Table,
                                    unsigned Opc) {

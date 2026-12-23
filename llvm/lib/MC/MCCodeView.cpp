@@ -403,6 +403,43 @@ void CodeViewContext::emitLineTableForFunction(MCObjectStreamer &OS,
   OS.emitLabel(LineEnd);
 }
 
+// A code offset or length in code that the linker may resize takes the
+// four-byte form, Wide, which holds any value the linker gives it in place.
+static bool compressAnnotation(uint32_t Data, SmallVectorImpl<char> &Buffer,
+                               bool Wide = false) {
+  if (isUInt<7>(Data) && !Wide) {
+    Buffer.push_back(Data);
+    return true;
+  }
+
+  if (isUInt<14>(Data) && !Wide) {
+    Buffer.push_back((Data >> 8) | 0x80);
+    Buffer.push_back(Data & 0xff);
+    return true;
+  }
+
+  if (isUInt<29>(Data)) {
+    Buffer.push_back((Data >> 24) | 0xC0);
+    Buffer.push_back((Data >> 16) & 0xff);
+    Buffer.push_back((Data >> 8) & 0xff);
+    Buffer.push_back(Data & 0xff);
+    return true;
+  }
+
+  return false;
+}
+
+static bool compressAnnotation(BinaryAnnotationsOpCode Annotation,
+                               SmallVectorImpl<char> &Buffer) {
+  return compressAnnotation(static_cast<uint32_t>(Annotation), Buffer);
+}
+
+static uint32_t encodeSignedNumber(uint32_t Data) {
+  if (Data >> 31)
+    return ((-Data) << 1) | 1;
+  return Data << 1;
+}
+
 void CodeViewContext::emitInlineLineTableForFunction(MCObjectStreamer &OS,
                                                      unsigned PrimaryFunctionId,
                                                      unsigned SourceFileId,
@@ -467,6 +504,7 @@ void CodeViewContext::encodeInlineLineTable(const MCAssembler &Asm,
 
   const MCSymbol *LastLabel = Frag.getFnStartSym();
   const MCSymbol *ChunkEnd = Frag.getFnEndSym();
+  bool Wide = LastLabel->getSection().isLinkerRelaxable();
   MCCVFunctionInfo::LineInfo LastSourceLoc, CurSourceLoc;
   LastSourceLoc.File = Frag.StartFileId;
   LastSourceLoc.Line = Frag.StartLineNum;
@@ -500,12 +538,14 @@ void CodeViewContext::encodeInlineLineTable(const MCAssembler &Asm,
         break;
       if (HaveOpenRange) {
         compressAnnotation(BinaryAnnotationsOpCode::ChangeCodeLength, Buffer);
-        compressAnnotation(computeLabelDiff(Asm, LastLabel, ChunkEnd), Buffer);
+        compressAnnotation(computeLabelDiff(Asm, LastLabel, ChunkEnd), Buffer,
+                           Wide);
       }
       HaveOpenRange = false;
       compressAnnotation(BinaryAnnotationsOpCode::ChangeCodeOffsetBase, Buffer);
       compressAnnotation(Chunk - FnInfo->Chunks.begin(), Buffer);
       std::tie(LastLabel, ChunkEnd) = *Chunk;
+      Wide = LastLabel->getSection().isLinkerRelaxable();
     }
 
     if (Loc.getFunctionId() == Frag.SiteFuncId) {
@@ -524,7 +564,7 @@ void CodeViewContext::encodeInlineLineTable(const MCAssembler &Asm,
         if (HaveOpenRange) {
           unsigned Length = computeLabelDiff(Asm, LastLabel, Loc.getLabel());
           compressAnnotation(BinaryAnnotationsOpCode::ChangeCodeLength, Buffer);
-          compressAnnotation(Length, Buffer);
+          compressAnnotation(Length, Buffer, Wide);
           LastLabel = Loc.getLabel();
         }
         HaveOpenRange = false;
@@ -550,9 +590,26 @@ void CodeViewContext::encodeInlineLineTable(const MCAssembler &Asm,
       compressAnnotation(FileOffset, Buffer);
     }
 
-    compressLineAndCodeDelta(CurSourceLoc.Line - LastSourceLoc.Line,
-                             computeLabelDiff(Asm, LastLabel, Loc.getLabel()),
-                             Buffer);
+    int LineDelta = CurSourceLoc.Line - LastSourceLoc.Line;
+    unsigned EncodedLineDelta = encodeSignedNumber(LineDelta);
+    unsigned CodeDelta = computeLabelDiff(Asm, LastLabel, Loc.getLabel());
+    if (EncodedLineDelta < 0x8 && CodeDelta <= 0xf && !Wide) {
+      // The ChangeCodeOffsetAndLineOffset combination opcode is used when the
+      // encoded line delta uses 3 or fewer set bits and the code offset fits
+      // in one nibble.
+      unsigned Operand = (EncodedLineDelta << 4) | CodeDelta;
+      compressAnnotation(BinaryAnnotationsOpCode::ChangeCodeOffsetAndLineOffset,
+                         Buffer);
+      compressAnnotation(Operand, Buffer);
+    } else {
+      // Otherwise use the separate line and code deltas.
+      if (LineDelta != 0) {
+        compressAnnotation(BinaryAnnotationsOpCode::ChangeLineOffset, Buffer);
+        compressAnnotation(EncodedLineDelta, Buffer);
+      }
+      compressAnnotation(BinaryAnnotationsOpCode::ChangeCodeOffset, Buffer);
+      compressAnnotation(CodeDelta, Buffer, Wide);
+    }
 
     LastLabel = Loc.getLabel();
     LastSourceLoc = CurSourceLoc;
@@ -573,7 +630,7 @@ void CodeViewContext::encodeInlineLineTable(const MCAssembler &Asm,
   }
 
   compressAnnotation(BinaryAnnotationsOpCode::ChangeCodeLength, Buffer);
-  compressAnnotation(std::min(EndSymLength, LocAfterLength), Buffer);
+  compressAnnotation(std::min(EndSymLength, LocAfterLength), Buffer, Wide);
   Frag.setVarContents(Buffer);
 }
 
@@ -584,9 +641,13 @@ void CodeViewContext::encodeDefRange(const MCAssembler &Asm,
   SmallVector<MCFixup, 0> Fixups;
   raw_svector_ostream OS(Contents);
 
-  // Compute all the sizes up front.
+  // Compute all the sizes up front. The linker gives a record in code that
+  // it may resize the extent that the code then has, in place: such a record
+  // covers at most half what the format allows, which leaves the code room
+  // to grow.
   SmallVector<std::pair<unsigned, unsigned>, 4> GapAndRangeSizes;
   const MCSymbol *LastLabel = nullptr;
+  unsigned MaxRange = MaxDefRange;
   for (std::pair<const MCSymbol *, const MCSymbol *> Range : Frag.getRanges()) {
     // A range in another section than the last begins a record of its own.
     unsigned GapSize =
@@ -597,49 +658,76 @@ void CodeViewContext::encodeDefRange(const MCAssembler &Asm,
     unsigned RangeSize = computeLabelDiff(Asm, Range.first, Range.second);
     GapAndRangeSizes.push_back({GapSize, RangeSize});
     LastLabel = Range.second;
+    if (Range.first->getSection().isLinkerRelaxable())
+      MaxRange = MaxDefRange / 2;
   }
 
   // Write down each range where the variable is defined.
-  support::endian::Writer LEWriter(OS, llvm::endianness::little);
-  packDefRange(GapAndRangeSizes, [&](size_t I, size_t J, unsigned Bias,
-                                     uint16_t Chunk) {
+  for (size_t I = 0, E = Frag.getRanges().size(); I != E;) {
+    // If the range size of multiple consecutive ranges is under the max,
+    // combine the ranges and emit some gaps.
+    const MCSymbol *RangeBegin = Frag.getRanges()[I].first;
+    unsigned RangeSize = GapAndRangeSizes[I].second;
+    size_t J = I + 1;
+    for (; J != E; ++J) {
+      unsigned GapAndRangeSize = GapAndRangeSizes[J].first + GapAndRangeSizes[J].second;
+      if (RangeSize + GapAndRangeSize > MaxRange)
+        break;
+      RangeSize += GapAndRangeSize;
+    }
     unsigned NumGaps = J - I - 1;
-    const MCSymbolRefExpr *SRE =
-        MCSymbolRefExpr::create(Frag.getRanges()[I].first, Ctx);
-    const MCBinaryExpr *BE =
-        MCBinaryExpr::createAdd(SRE, MCConstantExpr::create(Bias, Ctx), Ctx);
 
-    // Each record begins with a 2-byte number indicating how large the record
-    // is.
-    StringRef FixedSizePortion = Frag.getFixedSizePortion();
-    // Our record is a fixed sized prefix and a LocalVariableAddrRange that we
-    // are artificially constructing.
-    size_t RecordSize =
-        FixedSizePortion.size() + sizeof(LocalVariableAddrRange) + 4 * NumGaps;
-    // Write out the record size.
-    LEWriter.write<uint16_t>(RecordSize);
-    // Write out the fixed size prefix.
-    OS << FixedSizePortion;
-    // Make space for a fixup that will eventually have a section relative
-    // relocation pointing at the offset where the variable becomes live.
-    Fixups.push_back(MCFixup::create(Contents.size(), BE, FK_SecRel_4));
-    LEWriter.write<uint32_t>(0); // Fixup for code start.
-    // Make space for a fixup that will record the section index for the code.
-    Fixups.push_back(MCFixup::create(Contents.size(), BE, FK_SecRel_2));
-    LEWriter.write<uint16_t>(0); // Fixup for section index.
-    // Write down the range's extent.
-    LEWriter.write<uint16_t>(Chunk);
+    support::endian::Writer LEWriter(OS, llvm::endianness::little);
+
+    unsigned Bias = 0;
+    // We must split the range into chunks of MaxDefRange, this is a fundamental
+    // limitation of the file format.
+    do {
+      uint16_t Chunk = std::min((uint32_t)MaxRange, RangeSize);
+
+      const MCSymbolRefExpr *SRE = MCSymbolRefExpr::create(RangeBegin, Ctx);
+      const MCBinaryExpr *BE =
+          MCBinaryExpr::createAdd(SRE, MCConstantExpr::create(Bias, Ctx), Ctx);
+
+      // Each record begins with a 2-byte number indicating how large the record
+      // is.
+      StringRef FixedSizePortion = Frag.getFixedSizePortion();
+      // Our record is a fixed sized prefix and a LocalVariableAddrRange that we
+      // are artificially constructing.
+      size_t RecordSize = FixedSizePortion.size() +
+                          sizeof(LocalVariableAddrRange) + 4 * NumGaps;
+      // Write out the record size.
+      LEWriter.write<uint16_t>(RecordSize);
+      // Write out the fixed size prefix.
+      OS << FixedSizePortion;
+      // Make space for a fixup that will eventually have a section relative
+      // relocation pointing at the offset where the variable becomes live.
+      Fixups.push_back(MCFixup::create(Contents.size(), BE, FK_SecRel_4));
+      LEWriter.write<uint32_t>(0); // Fixup for code start.
+      // Make space for a fixup that will record the section index for the code.
+      Fixups.push_back(MCFixup::create(Contents.size(), BE, FK_SecRel_2));
+      LEWriter.write<uint16_t>(0); // Fixup for section index.
+      // Write down the range's extent.
+      LEWriter.write<uint16_t>(Chunk);
+
+      // Move on to the next range.
+      Bias += Chunk;
+      RangeSize -= Chunk;
+    } while (RangeSize > 0);
 
     // Emit the gaps afterwards.
+    assert((NumGaps == 0 || Bias <= MaxRange) &&
+           "large ranges should not have gaps");
     unsigned GapStartOffset = GapAndRangeSizes[I].second;
     for (++I; I != J; ++I) {
       unsigned GapSize, RangeSize;
+      assert(I < GapAndRangeSizes.size());
       std::tie(GapSize, RangeSize) = GapAndRangeSizes[I];
       LEWriter.write<uint16_t>(GapStartOffset);
       LEWriter.write<uint16_t>(GapSize);
       GapStartOffset += GapSize + RangeSize;
     }
-  });
+  }
 
   Frag.setVarContents(Contents);
   assert(Fixups.size() < 256 && "Store fixups outside of MCFragment's VarFixup "

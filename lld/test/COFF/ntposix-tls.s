@@ -283,6 +283,9 @@
 # A64-EXE-NEXT: ldr x0, [x1, #0x100]
 
 # A64-DIRECT:      nop
+# A64-DIRECT-NEXT: nop
+# A64-DIRECT-NEXT: nop
+# A64-DIRECT-NEXT: nop
 # A64-DIRECT-NEXT: ldr x9, 0x180003008
 # A64-DIRECT-NEXT: add x9, x28, x9
 # A64-DIRECT-NEXT: nop

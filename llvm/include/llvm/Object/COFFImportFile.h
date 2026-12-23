@@ -141,13 +141,14 @@ struct COFFShortExport {
 /// the exports relevant to the target platform. For non-hybrid targets,
 /// the NativeExports parameter should not be used.
 ///
-/// Each of ExtraMembers becomes a member after the others, under the name of
-/// its buffer.
+/// Where LinkRecords is not empty, the library holds them last, in a member
+/// that no link loads: an object of one section, .llvm_link_records, and one
+/// absolute symbol, COFF::LinkRecordsMemberSymbol, which its index lists.
 LLVM_ABI Error writeImportLibrary(StringRef ImportName, StringRef Path,
                                   ArrayRef<COFFShortExport> Exports,
                                   COFF::MachineTypes Machine, bool MinGW,
                                   ArrayRef<COFFShortExport> NativeExports = {},
-                                  ArrayRef<MemoryBufferRef> ExtraMembers = {});
+                                  StringRef LinkRecords = {});
 
 } // namespace object
 } // namespace llvm

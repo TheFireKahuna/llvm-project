@@ -254,6 +254,12 @@ public:
                                      StringRef ExportName, MachineTypes Machine,
                                      StringRef DLL = {});
 
+  // Creates the member that holds an image's link records, which no link
+  // loads: an object of one section, which holds them, and one absolute
+  // symbol, which the library's index lists.
+  NewArchiveMember createLinkRecords(std::vector<uint8_t> &Buffer,
+                                     StringRef Records);
+
   // Create a weak external file which is described in PE/COFF Aux Format 3.
   NewArchiveMember createWeakExternal(StringRef Sym, StringRef Weak, bool Imp,
                                       MachineTypes Machine);
@@ -543,6 +549,46 @@ NewArchiveMember ObjectFactory::createNullThunk(std::vector<uint8_t> &Buffer) {
   return {MemoryBufferRef{F, ImportName}};
 }
 
+NewArchiveMember ObjectFactory::createLinkRecords(std::vector<uint8_t> &Buffer,
+                                                  StringRef Records) {
+  StringRef Section = ".llvm_link_records";
+  coff_file_header Header{
+      u16(NativeMachine),
+      u16(1),
+      u32(0),
+      u32(sizeof(Header) + sizeof(coff_section) + Records.size()),
+      u32(1),
+      u16(0),
+      u16(0)};
+  append(Buffer, Header);
+  // The section's name is longer than a header holds, so the header names
+  // its place in the string table.
+  coff_section Table{{'/', '4'},
+                     u32(0),
+                     u32(0),
+                     u32(Records.size()),
+                     u32(sizeof(Header) + sizeof(coff_section)),
+                     u32(0),
+                     u32(0),
+                     u16(0),
+                     u16(0),
+                     u32(IMAGE_SCN_LNK_INFO | IMAGE_SCN_ALIGN_1BYTES)};
+  append(Buffer, Table);
+  llvm::append_range(Buffer, Records.bytes());
+  coff_symbol16 Symbol{{{0}},
+                       u32(0),
+                       u16(uint16_t(IMAGE_SYM_ABSOLUTE)),
+                       u16(0),
+                       IMAGE_SYM_CLASS_EXTERNAL,
+                       0};
+  Symbol.Name.Offset.Offset = sizeof(uint32_t) + Section.size() + 1;
+  append(Buffer, Symbol);
+  writeStringTable(Buffer, {Section, LinkRecordsMemberSymbol});
+
+  StringRef F{reinterpret_cast<const char *>(Buffer.data()), Buffer.size()};
+  return {MemoryBufferRef{F, ImportName}};
+}
+
 NewArchiveMember
 ObjectFactory::createShortImport(StringRef Sym, uint16_t Ordinal,
                                  ImportType ImportType, ImportNameType NameType,
@@ -666,7 +712,7 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
                          ArrayRef<COFFShortExport> Exports,
                          MachineTypes Machine, bool MinGW,
                          ArrayRef<COFFShortExport> NativeExports,
-                         ArrayRef<MemoryBufferRef> ExtraMembers) {
+                         StringRef LinkRecords) {
 
   MachineTypes NativeMachine = Machine;
   if (isArm64EC(Machine)) {
@@ -801,8 +847,9 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
     return e;
   if (Error e = addExports(NativeExports, NativeMachine))
     return e;
-  for (MemoryBufferRef Member : ExtraMembers)
-    Members.emplace_back(Member);
+  std::vector<uint8_t> Records;
+  if (!LinkRecords.empty())
+    Members.push_back(OF.createLinkRecords(Records, LinkRecords));
 
   return writeArchive(Path, Members, SymtabWritingMode::NormalSymtab,
                       object::Archive::K_COFF,

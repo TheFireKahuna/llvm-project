@@ -132,16 +132,12 @@ protected:
 
   /// What a target states of the instruction at a fused marker: the marker's
   /// type, what a type that names no symbol holds in its index, and the bits
-  /// of its COFF::SiteFactIndex and COFF::SiteFactThreadPointer values beyond
-  /// what assembly states. SecondStep says that a record chain's instruction
-  /// is the second of the two steps that read one value; FormFacts are the
-  /// marker's COFF::SiteFactForm values.
+  /// of its COFF::SiteFactThreadPointer value beyond what assembly states.
+  /// FormFacts are the marker's COFF::SiteFactForm values.
   struct FusedSiteForm {
     uint16_t Type;
     uint32_t Number = 0;
-    uint64_t IndexBits = 0;
     uint64_t ThreadPointerBits = 0;
-    bool SecondStep = false;
     SmallVector<uint64_t, 1> FormFacts;
   };
   /// Returns what \p Inst, which is emitted next for \p STI and reads the
@@ -182,6 +178,9 @@ protected:
   } Prev;
   /// Assembly stated COFF::SiteFactJumpOver of the next instruction.
   bool JumpsOver = false;
+  /// What a guard's test leaves for the branch that must directly follow it
+  /// (COFF::SiteFactGuardTest): the flags, or the register the byte is in.
+  MCRegister GuardTested;
   /// The JUMP number of the conditional that the jmp or b emitted next is one
   /// jump with, as assembly stated, or 0.
   unsigned takeJumpOver();
@@ -212,7 +211,7 @@ protected:
   unsigned checkFused(const MCInst &Inst, const MCSubtargetInfo &STI,
                       COFF::FusedUse Use, unsigned RegOp);
   /// The marker of the next instruction's own site, if it has one: a fused
-  /// one whose fact names no value a record chain derived.
+  /// one that is no step of a record chain.
   const PendingMarker *getFusedSite() const;
   /// Before checkFused: a fused index of the TLS index's address is the
   /// access through it, and any other reads the register of the two that

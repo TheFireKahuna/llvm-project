@@ -13,6 +13,7 @@
 
 #include "llvm/CodeGen/PreISelIntrinsicLowering.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/ObjCARCInstKind.h"
 #include "llvm/Analysis/ObjCARCUtil.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -116,9 +117,17 @@ template <class T> static bool forEachCall(Function &Intrin, T Callback) {
 static bool expandKCFICheck(Function &Intr) {
   Module &M = *Intr.getParent();
   LLVMContext &Ctx = M.getContext();
+  // Where functions carry type prefixes, on COFF x86-64 and AArch64, a check
+  // goes to its type's thunk, which the link makes: the check thunk for the
+  // type at the entry, the __vfn check thunk for the word before the marker,
+  // each taking the target as the guard check function does.
+  const Triple &TT = M.getTargetTriple();
+  bool Thunks = M.getModuleFlag("function-type-prefix") &&
+                TT.isOSBinFormatCOFF() &&
+                (TT.isX86_64() || (TT.isAArch64() && !TT.isWindowsArm64EC()));
   // The size of a patchable-function prefix between the type and the entry
   // is not known here.
-  if (!Intr.use_empty() && M.getModuleFlag("kcfi-offset"))
+  if (!Thunks && !Intr.use_empty() && M.getModuleFlag("kcfi-offset"))
     Ctx.emitError("a patchable-function prefix is not compatible with "
                   "llvm.kcfi.check on this target");
 
@@ -127,9 +136,23 @@ static bool expandKCFICheck(Function &Intr) {
     auto *Call = cast<CallInst>(U);
     IRBuilder<> B(Call);
     uint64_t Type = cast<ConstantInt>(Call->getArgOperand(1))->getZExtValue();
-    if (M.getTargetTriple().isX86())
-      Type = getX86KCFIType(Type);
     int64_t Offset = cast<ConstantInt>(Call->getArgOperand(2))->getSExtValue();
+    if (Thunks) {
+      Value *Target = Call->getArgOperand(0);
+      FunctionCallee Thunk = M.getOrInsertFunction(
+          COFF::KCFITypeName{Offset == 4 ? COFF::KCFITypeName::Check
+                                         : COFF::KCFITypeName::VfnCheck,
+                             false, false, uint32_t(Type)}
+              .str(),
+          B.getVoidTy(), Target->getType());
+      cast<Function>(Thunk.getCallee())->setDSOLocal(true);
+      B.CreateCall(Thunk, Target)->setCallingConv(CallingConv::CFGuard_Check);
+      Call->eraseFromParent();
+      Changed = true;
+      continue;
+    }
+    if (TT.isX86())
+      Type = getX86KCFIType(Type);
     auto Load = [&](IntegerType *Ty, int64_t At) {
       return B.CreateAlignedLoad(
           Ty, B.CreatePtrAdd(Call->getArgOperand(0), B.getInt64(-At)),

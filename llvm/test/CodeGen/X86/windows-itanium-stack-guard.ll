@@ -17,6 +17,7 @@
 ; GLOBAL:         callq use
 ; GLOBAL-NEXT:    movq [[SLOT]](%rsp), %[[S:[a-z]+]]
 ; GLOBAL-NEXT:    xorq %rsp, %[[S]]
+; GLOBAL-NEXT:    .site_fact 17, {{[0-9]+}}
 ; GLOBAL-NEXT:    cmpq __stack_chk_guard(%rip), %[[S]]
 ; GLOBAL-NEXT:    jne
 ; GLOBAL:         movq __imp___stack_chk_fail@LOAD_CALL(%rip), %rax

@@ -943,7 +943,10 @@ bool X86AsmBackend::keepLoop(MCFragment &F, bool Moves, unsigned &Size) {
   unsigned Loop = getLoopSize(F);
   if (!Loop)
     return false;
+  // The pass decides the padding anew: a loop that an earlier pass padded
+  // may now lie within a kept one.
   Size = 0;
+  W.Paddings.erase(&F);
   // A loop's last alignment places it; a loop within a kept one is kept.
   uint64_t At = Asm->getFragmentOffset(F) + F.getFixedSize();
   const MCFragment *Next = F.getNext();

@@ -2960,6 +2960,7 @@ void CodeGenFunction::EmitKCFIOperandBundle(
     FnType = CGM.ReconstructCallGraphPrototype(FNPT, ArgTypes);
   }
 
+  CGM.noteKCFICall(FnType, nullptr, nullptr);
   Bundles.emplace_back("kcfi", CGM.CreateKCFITypeId(FnType, Salt));
 }
 

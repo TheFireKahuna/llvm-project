@@ -37,6 +37,7 @@
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinterAnalysis.h"
@@ -61,6 +62,7 @@
 #include "llvm/CodeGen/MachineModuleInfoImpls.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineOptimizationRemarkEmitter.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/ReachingDefAnalysis.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
@@ -2974,7 +2976,14 @@ void AsmPrinter::emitGlobalIFunc(Module &M, const GlobalIFunc &GI) {
       Nodes += Candidate.second.size() + 1;
     OutStreamer->switchSection(
         GetSection("_$fo_bdd$", COFF::IMAGE_COMDAT_SELECT_ANY));
-    OutStreamer->emitLabel(GetSymbol("_$fo$"));
+    MCSymbol *Diagram = GetSymbol("_$fo$");
+    OutStreamer->emitLabel(Diagram);
+    // The stub states the body it branches to and the diagram, so that the
+    // linker finds neither by a name nor by the stub's instruction.
+    OutStreamer->emitCOFFLinkFact(
+        Stub, COFF::LinkFactSelected,
+        {MCSymbolRefExpr::create(X, OutContext),
+         MCSymbolRefExpr::create(Diagram, OutContext)});
     OutStreamer->emitInt32(1);
     OutStreamer->emitInt32(Nodes * 8);
     for (size_t Node = 0, I = 0, E = FO.Candidates.size(); I != E; ++I) {
@@ -5659,6 +5668,7 @@ void AsmPrinter::findFusedSites(
         GetUse,
     bool AccessNeedsRead, bool SharesSites,
     function_ref<int(const MachineInstr &, const MachineInstr &)> GetWord,
+    function_ref<int(const MachineInstr &)> GetStep,
     function_ref<bool(MachineInstr &, const FusedSiteList &)> Place) {
   // The linker may make a call or a tail call through an import pointer
   // direct, an access through one an access to what it names, and the jump
@@ -5670,7 +5680,7 @@ void AsmPrinter::findFusedSites(
   // writes it, which an epilogue before a tail call may, and an exception may
   // leave a block at any of its calls.
   FusedSites.clear();
-  DerivedReads.clear();
+  TlsSteps.clear();
   if (!mayFuseSites())
     return;
   const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
@@ -5843,202 +5853,181 @@ void AsmPrinter::findFusedSites(
       }
     }
   }
-  findDerivedReads(GetWord);
+  findRecordChains(GetWord, GetStep);
 #ifdef EXPENSIVE_CHECKS
   MF->verify(nullptr, "After finding fused sites", &errs());
 #endif
 }
 
-// A record chain derives, from the place word's address, the place and on
-// ARM64 the form, the thread pointer plus the place, the wide word and the
-// steps decoding it with the key, and the select of the base that the
-// accesses read: each instruction that reads one of those values carries its
-// marker, so that the linker may rewrite the chain whole. A copy holds what
-// it copies; a load from a value is the wide word; an instruction that also
-// reads the flags is the select, whose base only indexes of the variable's
-// offset or its guard's read. A chain that something else reads is stated
-// no further than its record's words.
-void AsmPrinter::findDerivedReads(
-    function_ref<int(const MachineInstr &, const MachineInstr &)> GetWord) {
-  const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
-  enum : uint8_t {
-    Place = COFF::SiteFactIndexPlace,
-    Base = COFF::SiteFactIndexBase,
-    Wide = COFF::SiteFactIndexWide,
-    Key = COFF::SiteFactIndexKey,
-    Form = COFF::SiteFactIndexForm,
-    End = 0
-  };
-  struct Value {
-    MachineInstr *Def;
-    unsigned DefOp;
-    uint8_t Code;
-    const MachineInstr *Load;
-  };
-  // Loads of one pointer give one record's chains.
-  auto SamePointer = [](const MachineInstr *A, const MachineInstr *B) {
-    return A == B || (A && B && A->isIdenticalTo(*B, MachineInstr::IgnoreDefs));
-  };
-  auto IsKey = [](const MachineInstr &Load) {
-    return any_of(Load.operands(), [](const MachineOperand &MO) {
-      return MO.isGlobal() && MO.getGlobal()->getName() == COFF::TP::Key;
-    });
-  };
-  // The heads: an index of the place word's address, which loads the 64-bit
-  // place, where the loader's record has a 32-bit TLS index; and a load of
-  // the key.
-  SmallVector<std::pair<MachineInstr *, Value>, 8> Heads;
-  for (auto &[MI, Fused] : FusedSites) {
-    auto *Head = const_cast<MachineInstr *>(MI);
-    unsigned Defs = Head->getDesc().getNumDefs();
-    if (Fused.Use == COFF::FusedUse::Index && !Fused.Index &&
-        any_of(Head->memoperands(), [&](const MachineMemOperand *MMO) {
-          return MMO->getSize().hasValue() && MMO->getSize().getValue() >= 8;
-        }))
-      for (unsigned Op = 0; Op != Defs && Op != 2; ++Op)
-        Heads.push_back({Head, {Head, Op, Op ? Form : Place, Fused.Load}});
-    if (Fused.Use == COFF::FusedUse::Access && Defs == 1 && Head->mayLoad() &&
-        IsKey(*Fused.Load) &&
-        count_if(Head->explicit_uses(), [](const MachineOperand &MO) {
-          return MO.isReg() && MO.getReg();
-        }) == 1)
-      Heads.push_back({Head, {Head, 0, Key, Fused.Load}});
-  }
-  // Whether Reg holds at Use what it held before From, through which every
-  // path to Use passes, but for what Chain's instructions write, which the
-  // chain's relaxation to $tpoff words deletes or makes the thread pointer.
-  auto HoldsSince = [&](Register Reg, const MachineInstr &From,
-                        const MachineInstr &Use, const auto &Chain) {
-    SmallVector<const MachineBasicBlock *, 8> Work;
-    SmallPtrSet<const MachineBasicBlock *, 8> Seen;
-    const MachineBasicBlock *Block = Use.getParent();
-    for (MachineBasicBlock::const_reverse_iterator I =
-             std::next(Use.getReverseIterator());
-         ; I = Block->rbegin()) {
-      for (; I != Block->rend() && &*I != &From; ++I)
-        if (!Chain.contains(&*I) && I->modifiesRegister(Reg, TRI))
-          return false;
-      if (I == Block->rend()) {
-        if (Block->pred_empty())
-          return false;
-        for (const MachineBasicBlock *Pred : Block->predecessors())
-          if (Seen.insert(Pred).second)
-            Work.push_back(Pred);
-      }
-      if (Work.empty())
-        return true;
-      Block = Work.pop_back_val();
-    }
-  };
-  // A key is stated where it meets a chain that is.
-  std::stable_partition(Heads.begin(), Heads.end(),
-                        [&](const auto &H) { return H.second.Code != Key; });
-  SmallPtrSet<const MachineInstr *, 4> Dropped;
-  for (auto &[Head, First] : Heads) {
-    if (Dropped.contains(Head))
-      continue;
-    DenseMap<const MachineInstr *, SmallVector<DerivedRead, 2>> Reads;
-    SmallVector<Value, 8> Work{First};
-    SmallPtrSet<const MachineInstr *, 8> Seen;
-    SmallVector<MachineInstr *, 4> DebugValues;
-    // The thread pointer that the direct arm adds the place to, and the
-    // accesses.
-    Register Tp;
-    const MachineInstr *Direct = nullptr;
-    SmallVector<const MachineInstr *, 4> Accesses;
-    bool Whole = true;
-    while (!Work.empty() && Whole) {
-      Value V = Work.pop_back_val();
-      Register Reg = V.Def->getOperand(V.DefOp).getReg();
-      forEachReader(
-          *V.Def, DebugValues,
-          [&](MachineInstr &I) {
-            // The base is read by indexes of the variable's offset or of its
-            // guard's, as their registers' second addend or their first.
-            if (V.Code == End) {
-              FusedSite Fused = FusedSites.lookup(&I);
-              Whole &= Fused.Use == COFF::FusedUse::Index &&
-                       SamePointer(Fused.Load, V.Load) &&
-                       COFF::getTlsRecordWordSize(Fused.Index &
-                                                  ~COFF::SiteFactViaFirst) == 4;
-              Accesses.push_back(&I);
-              return;
-            }
-            SmallVector<Register, 3> Sources;
-            for (const MachineOperand &MO : I.explicit_uses())
-              if (MO.isReg() && MO.getReg())
-                Sources.push_back(MO.getReg());
-            bool ViaFirst =
-                Sources.size() > 1 && TRI->regsOverlap(Sources.front(), Reg);
-            if (V.Code == Place && !I.mayLoad() && Sources.size() == 2 && !Tp) {
-              Tp = Sources[ViaFirst];
-              Direct = &I;
-            }
-            if (I.mayStore() || I.isCall() || I.isInlineAsm() ||
-                Sources.empty()) {
-              Whole = false;
-              return;
-            }
-            Reads[&I].push_back(
-                {V.Load,
-                 uint8_t(V.Code | (ViaFirst ? COFF::SiteFactViaFirst : 0))});
-            if (V.Code == Form || V.Code == Key || !Seen.insert(&I).second ||
-                !I.getDesc().getNumDefs())
-              return;
-            bool Select =
-                any_of(I.implicit_operands(), [](const MachineOperand &MO) {
-                  return MO.isReg() && MO.isUse();
-                });
-            uint8_t Out = I.isCopy() || I.isMoveReg() ? V.Code
-                          : Select                    ? End
-                          : V.Code == Place ? (I.mayLoad() ? Wide : Base)
-                          : V.Code == Base  ? (I.mayLoad() ? Wide : End)
-                                            : Wide;
-            // The base is formed apart from its addends.
-            Whole &= Out != Base || !I.getOperand(0).isTied();
-            Work.push_back({&I, 0, Out, V.Load});
-          },
-          V.DefOp);
-    }
-    if (!Whole) {
-      if (First.Code != Key) {
-        Dropped.insert(Head);
-        FusedSites.erase(Head);
-        for (auto &[MI, Fused] : FusedSites)
-          if (SamePointer(Fused.Load, First.Load) &&
-              Fused.Use == COFF::FusedUse::Access &&
-              GetWord(*Fused.Load, *MI) == 0)
-            Fused.IndexedRead = false;
-      }
-      continue;
-    }
-    for (auto &[I, R] : Reads)
-      if (First.Code != Key || DerivedReads.contains(I))
-        append_range(DerivedReads[I], R);
-    // An access where the thread pointer the base was formed from is still
-    // in its register names that register.
-    for (const MachineInstr *I : Accesses)
-      if (Tp && HoldsSince(Tp, *Direct, *I, Reads))
-        FusedSites[I].ThreadPointer = TRI->getEncodingValue(Tp);
-  }
+// The global that an instruction names: a step's record, or the record whose
+// import pointer a load loads.
+static const GlobalValue *getNamedGlobal(const MachineInstr &MI) {
+  for (const MachineOperand &MO : MI.operands())
+    if (MO.isGlobal())
+      return MO.getGlobal();
+  return nullptr;
 }
 
-void AsmPrinter::emitDerivedReads(
-    const MachineInstr &MI,
-    function_ref<const MCSymbol *(const MachineInstr &)> GetPointer) {
-  for (const DerivedRead &Read : DerivedReads.lookup(&MI)) {
-    MCSymbol *Dot = OutContext.createTempSymbol();
-    OutStreamer->emitLabel(Dot);
-    uint16_t Machine = TM.getTargetTriple().isX86_64()
-                           ? COFF::IMAGE_FILE_MACHINE_AMD64
-                           : COFF::IMAGE_FILE_MACHINE_ARM64;
-    OutStreamer->emitRelocDirective(
-        *MCSymbolRefExpr::create(Dot, OutContext),
-        COFF::getLLVMRelocName(Machine,
-                               COFF::getFusedMarker(COFF::FusedUse::Index)),
-        MCSymbolRefExpr::create(GetPointer(*Read.Load), OutContext), SMLoc());
-    OutStreamer->emitCOFFSiteFact(COFF::SiteFactIndex, Read.Code);
+// A record chain's steps state themselves, so that the linker may rewrite
+// the chain whole, where only the chain's own steps read what a step wrote,
+// through copies, and only indexes of the variable's offset or its guard's
+// read the base that its select chose. A spill of a value before the base
+// copies it where only reloads read its slot: the linker gives each value
+// its readers as compiled or rewrites them all. Any other chain stays as
+// compiled, as does every load of its record's place word.
+void AsmPrinter::findRecordChains(
+    function_ref<int(const MachineInstr &, const MachineInstr &)> GetWord,
+    function_ref<int(const MachineInstr &)> GetStep) {
+  if (!optimizesFusedSites())
+    return;
+  const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+  const TargetInstrInfo *TII = MF->getSubtarget().getInstrInfo();
+  constexpr int Base = int(COFF::ChainStep::Base) - 1,
+                Select = int(COFF::ChainStep::Select) - 1;
+  // A chain is what the registers of its steps join. It leaks, and is joined
+  // to null, where one of them reaches anything else.
+  struct Holder {
+    MachineInstr *MI;
+    const GlobalValue *Record;
+    bool HoldsBase;
+  };
+  EquivalenceClasses<const MachineInstr *> Chains;
+  SmallVector<MachineInstr *, 8> Steps;
+  SmallVector<Holder, 16> Work;
+  for (MachineBasicBlock &MBB : *MF)
+    for (MachineInstr &MI : MBB)
+      if (int Step = GetStep(MI); Step >= 0) {
+        Steps.push_back(&MI);
+        Chains.insert(&MI);
+        Work.push_back({&MI, getNamedGlobal(MI), Step == Select});
+      }
+  SmallVector<std::pair<const MachineInstr *, MachineInstr *>, 4> Accesses;
+  SmallPtrSet<const MachineInstr *, 4> Copies;
+  SmallVector<MachineInstr *, 4> DebugValues;
+  for (size_t N = 0; N != Work.size(); ++N) {
+    Holder H = Work[N];
+    for (const MachineOperand &Def : H.MI->all_defs()) {
+      if (Def.isDead())
+        continue;
+      forEachReader(
+          *H.MI, DebugValues,
+          [&](MachineInstr &I) {
+            bool Joins = true;
+            int Slot;
+            if (I.isCopy() || I.isMoveReg()) {
+              if (Copies.insert(&I).second)
+                Work.push_back({&I, H.Record, H.HoldsBase});
+            } else if (!H.HoldsBase && TII->isStoreToStackSlotPostFE(I, Slot) &&
+                       MF->getFrameInfo().isSpillSlotObjectIndex(Slot)) {
+              for (MachineBasicBlock &MBB : *MF)
+                for (MachineInstr &Reload : MBB) {
+                  int From;
+                  if (TII->isStoreToStackSlotPostFE(Reload, From) ||
+                      none_of(
+                          Reload.memoperands(),
+                          [&](const MachineMemOperand *MMO) {
+                            auto *Fixed =
+                                dyn_cast_or_null<FixedStackPseudoSourceValue>(
+                                    MMO->getPseudoValue());
+                            return Fixed && Fixed->getFrameIndex() == Slot;
+                          }))
+                    continue;
+                  Joins &= TII->isLoadFromStackSlotPostFE(Reload, From) &&
+                           From == Slot;
+                  Chains.unionSets(&I, &Reload);
+                  if (Copies.insert(&Reload).second)
+                    Work.push_back({&Reload, H.Record, false});
+                }
+            } else if (H.HoldsBase) {
+              FusedSite Fused = FusedSites.lookup(&I);
+              Joins = Fused.Use == COFF::FusedUse::Index && Fused.Load &&
+                      getNamedGlobal(*Fused.Load) == H.Record &&
+                      COFF::getTlsRecordWordSize(Fused.Index &
+                                                 ~COFF::SiteFactViaFirst) == 4;
+              if (Joins)
+                Accesses.push_back({H.MI, &I});
+            } else {
+              Joins = GetStep(I) >= 0 && getNamedGlobal(I) == H.Record;
+            }
+            Chains.unionSets(H.MI, Joins ? &I : nullptr);
+          },
+          Def.getOperandNo());
+    }
   }
+  // A step states itself in the place of a fused index of the place word.
+  SmallPtrSet<const GlobalValue *, 4> Leaks;
+  for (MachineInstr *Step : Steps) {
+    if (FusedSites.lookup(Step).Use == COFF::FusedUse::Index)
+      FusedSites.erase(Step);
+    if (Chains.isEquivalent(Step, nullptr))
+      Leaks.insert(getNamedGlobal(*Step));
+    else
+      TlsSteps[Step] = getNamedGlobal(*Step);
+  }
+  for (auto &[MI, Fused] : FusedSites)
+    if (Fused.IndexedRead && Leaks.contains(getNamedGlobal(*Fused.Load)) &&
+        GetWord(*Fused.Load, *MI) == 0)
+      Fused.IndexedRead = false;
+
+  // An access where the thread pointer that its chain's base step read is
+  // still in its register names that register: every path to the access
+  // passes the base step, and nothing but the chain's steps, which the
+  // linker deletes or makes the thread pointer, writes the register after.
+  for (auto [From, Access] : Accesses)
+    for (MachineInstr *Step : Steps) {
+      if (GetStep(*Step) != Base || !TlsSteps.count(Step) ||
+          !Chains.isEquivalent(Step, From))
+        continue;
+      Register Tp;
+      for (const MachineOperand &MO : Step->explicit_uses())
+        if (!Tp && MO.isReg())
+          Tp = MO.getReg();
+      SmallVector<const MachineBasicBlock *, 8> Blocks;
+      SmallPtrSet<const MachineBasicBlock *, 8> Seen;
+      const MachineBasicBlock *Block = Access->getParent();
+      bool Holds = true;
+      for (MachineBasicBlock::const_reverse_iterator I =
+               std::next(MachineBasicBlock::const_reverse_iterator(Access));
+           Holds; I = Block->rbegin()) {
+        for (; I != Block->rend() && &*I != Step && Holds; ++I)
+          Holds =
+              Chains.isEquivalent(&*I, Step) || !I->modifiesRegister(Tp, TRI);
+        if (Holds && I == Block->rend()) {
+          Holds = !Block->pred_empty();
+          for (const MachineBasicBlock *Pred : Block->predecessors())
+            if (Seen.insert(Pred).second)
+              Blocks.push_back(Pred);
+        }
+        if (Blocks.empty())
+          break;
+        Block = Blocks.pop_back_val();
+      }
+      if (Holds) {
+        FusedSites[Access].ThreadPointer = TRI->getEncodingValue(Tp);
+        break;
+      }
+    }
+}
+
+void AsmPrinter::emitTlsStepMarker(const MachineInstr &MI, unsigned Step,
+                                   unsigned Arm) {
+  const GlobalValue *Record = TlsSteps.lookup(&MI);
+  if (!Record)
+    return;
+  MCSymbol *Dot = OutContext.createTempSymbol();
+  OutStreamer->emitLabel(Dot);
+  uint16_t Machine = TM.getTargetTriple().isX86_64()
+                         ? COFF::IMAGE_FILE_MACHINE_AMD64
+                         : COFF::IMAGE_FILE_MACHINE_ARM64;
+  OutStreamer->emitRelocDirective(
+      *MCSymbolRefExpr::create(Dot, OutContext),
+      COFF::getLLVMRelocName(Machine, COFF::IMAGE_REL_LLVM_TLS_STEP),
+      MCBinaryExpr::createAdd(
+          MCSymbolRefExpr::create(OutContext.getOrCreateSymbol(
+                                      "__imp_" + getSymbol(Record)->getName()),
+                                  OutContext),
+          MCConstantExpr::create(Step << 4 | Arm, OutContext), OutContext),
+      SMLoc());
 }
 
 void AsmPrinter::findValueOnlySites(
@@ -6169,20 +6158,19 @@ static bool isSameLoad(const MachineInstr *A, const MachineInstr *B) {
 }
 
 // The linker rewrites a fused site as though the register it reads held only
-// what its load gave it, and may drop a fused read, a word of a record that
-// fused indexes alone read, and the values of a record chain. Reaching
-// definitions computed afresh once every edit is made, in which a call defines
-// what it clobbers and an exception leaves from a call, check both on every
-// path. A call, a jump, a test or an add reads a register that only its load
-// or one identical to it wrote; any other site, and an instruction that reads
-// a chain's value, reads one that only such a load, an access or a chain of
-// the same pointer wrote, through copies, and never what the register held on
-// entry. An access that names the thread pointer's register holds there what
-// its chain read, but for the chain's own writes. What the linker may drop
-// reaches, through copies, only instructions it rewrites with the same
-// pointer. A kill changes no bit of a register.
+// what its load gave it, and may drop a fused read and a word of a record that
+// fused indexes alone read. Reaching definitions computed afresh once every
+// edit is made, in which a call defines what it clobbers and an exception
+// leaves from a call, check both on every path. A call, a jump, a test or an
+// add reads a register that only its load or one identical to it wrote; any
+// other site reads one that only such a load or an access of the same
+// pointer wrote, through copies, and never what the register held on entry. An
+// access that names the thread pointer's register holds there what its chain's
+// steps read, but for their own writes. What the linker may drop reaches,
+// through copies, only instructions it rewrites with the same pointer. A kill
+// changes no bit of a register.
 void AsmPrinter::verifyFusedSites() {
-  if (FusedSites.empty() && DerivedReads.empty())
+  if (FusedSites.empty())
     return;
   const TargetInstrInfo *TII = MF->getSubtarget().getInstrInfo();
   const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
@@ -6216,13 +6204,6 @@ void AsmPrinter::verifyFusedSites() {
                              Site.Use == COFF::FusedUse::Jump ||
                              Site.Use == COFF::FusedUse::Test ||
                              Site.Use == COFF::FusedUse::Add});
-  }
-  for (auto &[MI, Reads] : DerivedReads) {
-    Drops[MI] = Reads.front().Load;
-    for (const DerivedRead &Read : Reads) {
-      Rewritten[MI].push_back(Read.Load);
-      Readers.push_back({const_cast<MachineInstr *>(MI), Read.Load, false});
-    }
   }
 
   for (const Reader &R : Readers) {
@@ -6270,10 +6251,8 @@ void AsmPrinter::verifyFusedSites() {
       continue;
     const MachineInstr *Load = Site.Load;
     bool Holds = false;
-    for (auto &[Read, Reads] : DerivedReads) {
-      if (none_of(Reads, [&](const DerivedRead &R) {
-            return isSameLoad(R.Load, Load);
-          }))
+    for (auto &[Read, Record] : TlsSteps) {
+      if (Record != getNamedGlobal(*Load))
         continue;
       for (const MachineOperand &MO : Read->operands()) {
         if (Holds || !MO.isReg() || !MO.readsReg() || !MO.getReg() ||

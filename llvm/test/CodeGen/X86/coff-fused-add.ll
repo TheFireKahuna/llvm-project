@@ -168,6 +168,7 @@ define void @thrice(ptr %o) {
 define void @either(ptr %o, i32 %x) {
 ; CHECK-LABEL: either:
 ; FUSED:         callq throwing
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_chosen(%rip), %rax
 ; FUSED-NEXT:  [[SITE:.Ltmp[0-9]+]]:
 ; FUSED-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ADD

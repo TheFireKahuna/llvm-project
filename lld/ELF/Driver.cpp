@@ -1382,16 +1382,8 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.armBe8 = args.hasArg(OPT_be8);
   if (opt::Arg *arg = args.getLastArg(
           OPT_Bno_symbolic, OPT_Bsymbolic_non_weak_functions,
-          OPT_Bsymbolic_functions, OPT_Bsymbolic_non_weak, OPT_Bsymbolic)) {
-    if (arg->getOption().matches(OPT_Bsymbolic_non_weak_functions))
-      ctx.arg.bsymbolic = BsymbolicKind::NonWeakFunctions;
-    else if (arg->getOption().matches(OPT_Bsymbolic_functions))
-      ctx.arg.bsymbolic = BsymbolicKind::Functions;
-    else if (arg->getOption().matches(OPT_Bsymbolic_non_weak))
-      ctx.arg.bsymbolic = BsymbolicKind::NonWeak;
-    else if (arg->getOption().matches(OPT_Bsymbolic))
-      ctx.arg.bsymbolic = BsymbolicKind::All;
-  }
+          OPT_Bsymbolic_functions, OPT_Bsymbolic_non_weak, OPT_Bsymbolic))
+    ctx.arg.bsymbolic = getBsymbolicKind(arg->getOption().getName());
   ctx.arg.callGraphProfileSort = getCGProfileSortKind(ctx, args);
   parseBPOrdererOptions(ctx, args);
   ctx.arg.checkSections =
@@ -2401,24 +2393,6 @@ static std::optional<uint64_t> getImageBase(Ctx &ctx, opt::InputArgList &args) {
   return v;
 }
 
-// Parses `--exclude-libs=lib,lib,...`.
-// The library names may be delimited by commas or colons.
-static DenseSet<StringRef> getExcludeLibs(opt::InputArgList &args) {
-  DenseSet<StringRef> ret;
-  for (auto *arg : args.filtered(OPT_exclude_libs)) {
-    StringRef s = arg->getValue();
-    for (;;) {
-      size_t pos = s.find_first_of(",:");
-      if (pos == StringRef::npos)
-        break;
-      ret.insert(s.substr(0, pos));
-      s = s.substr(pos + 1);
-    }
-    ret.insert(s);
-  }
-  return ret;
-}
-
 // Handles the --exclude-libs option. If a static library file is specified
 // by the --exclude-libs option, all public symbols from the archive become
 // private unless otherwise specified by version scripts or something.
@@ -2426,7 +2400,7 @@ static DenseSet<StringRef> getExcludeLibs(opt::InputArgList &args) {
 //
 // This is not a popular option, but some programs such as bionic libc use it.
 static void excludeLibs(Ctx &ctx, opt::InputArgList &args) {
-  DenseSet<StringRef> libs = getExcludeLibs(args);
+  DenseSet<StringRef> libs = args::getExcludeLibs(args, OPT_exclude_libs);
   bool all = libs.contains("ALL");
 
   auto visit = [&](InputFile *file) {

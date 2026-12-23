@@ -28006,6 +28006,27 @@ the linker writes in the image's form. `llvm.threadlocal.offset` returns the
 offset of the thread-local variable `%var` from that base, or, where `%var` is
 `localexec`, from the thread pointer.
 
+#### '`llvm.threadlocal.record.base`' Intrinsic
+
+##### Syntax:
+
+```
+declare ptr @llvm.threadlocal.record.base(ptr %tp, ptr %record, ptr %key) nounwind willreturn memory(none)
+```
+
+##### Arguments:
+
+`%tp` is the thread pointer; `%record` and `%key` are global variables, the
+imported record of a thread-local variable and the importer's key.
+
+##### Semantics:
+
+Under the owned thread-local model of Windows Itanium and NT-POSIX,
+`llvm.threadlocal.record.base` returns the base of the thread-local storage
+that the thread-local record `%record` describes, for the thread whose pointer
+is `%tp`, decoding a wide image's place with the key `%key`. Every word it
+reads is fixed for the life of the thread.
+
 (int_vscale)=
 
 #### '`llvm.vscale`' Intrinsic

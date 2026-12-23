@@ -3,6 +3,8 @@
 ## The CodeView a PDB receives has the image's code offsets and lengths where
 ## the link resized code: line tables, procedures, blocks, thunks, heap sites,
 ## ranges and inline-site annotations; forms it does not remap are reported.
+## The object's spans give every field but a range, a call's size and an
+## inline site's offsets, which keep their length in the object.
 
 # RUN: rm -rf %t && split-file %s %t && cd %t
 # RUN: llvm-mc -filetype=obj -triple=x86_64-windows-itanium x64.s -o x64.obj
@@ -40,13 +42,14 @@
 # A64-DIS-NEXT: 180001010: nop
 # A64-DIS-NEXT: 180001014: ret
 
-## f: line 2 is the deleted read's or add's, line 4 that of the padding, which
-## line 5 follows, and line 6 the deleted jump's.
+## f: line 2 is the deleted read's or add's, line 4 that of the padding, and
+## line 6 the deleted jump's: each covers no byte, at the offset of what
+## follows it.
 # LINES:           Lines
-# X64-LINES:       0001:00000000-00000011, line/addr entries = 3
-# X64-LINES-NEXT:  1 00000000 ! 3 00000002 ! 5 00000010 !
-# A64-LINES:       0001:00000000-00000014, line/addr entries = 3
-# A64-LINES-NEXT:  1 00000000 ! 3 00000004 ! 5 00000010 !
+# X64-LINES:       0001:00000000-00000011, line/addr entries = 6
+# X64-LINES-NEXT:  1 00000000 ! 2 00000002 ! 3 00000002 ! 4 00000010 ! 5 00000010 ! 6 00000011 !
+# A64-LINES:       0001:00000000-00000014, line/addr entries = 6
+# A64-LINES-NEXT:  1 00000000 ! 2 00000004 ! 3 00000004 ! 4 00000010 ! 5 00000010 ! 6 00000014 !
 ## i.
 # X64-LINES:       0001:00000020-00000052, line/addr entries = 2
 # X64-LINES-NEXT:  20 00000020 ! 21 00000051 !
@@ -61,9 +64,9 @@
 # A64-LINES-NEXT:  50 0000F05C ! 51 0000F068 !
 # A64-LINES:       0001:0000F06C-0000F078, line/addr entries = 2
 # A64-LINES-NEXT:  50 0000F06C ! 52 0000F074 !
-## j: line 41 is the jmp's.
-# X64-LINES:       0001:0000F077-0000F07B, line/addr entries = 3
-# X64-LINES-NEXT:  40 0000F077 ! 42 0000F079 ! 43 0000F07A !
+## j: line 41 is the deleted jmp's.
+# X64-LINES:       0001:0000F077-0000F07B, line/addr entries = 4
+# X64-LINES-NEXT:  40 0000F077 ! 41 0000F079 ! 42 0000F079 ! 43 0000F07A !
 
 # SYMS:      Symbols
 # SYMS:      S_GPROC32 [size = 44] `f`
@@ -89,34 +92,41 @@
 # SYMS:      S_GPROC32 [size = 44] `i`
 # X64-NEXT:  addr = 0001:0032, code size = 50
 # A64-NEXT:  addr = 0001:0032, code size = 40
-## On x86-64 the record is four bytes shorter than in the object.
-# SYMS:      S_INLINESITE [size = 28]
-# SYMS-NEXT: inlinee = 0x1000 (inl), parent = 128, end = 200
-# X64-NEXT:  0B01 code 0x1 (+0x1) line 0 (-0)
-# X64-NEXT:  0B2D code 0xE (+0xD) line 1 (+1)
-# X64-NEXT:  0B2D code 0x1B (+0xD) line 2 (+1)
+## Each code offset and length has the four-byte form, which the link writes
+## in its place.
+# SYMS:      S_INLINESITE [size = 48]
+# SYMS-NEXT: inlinee = 0x1000 (inl), parent = 128, end = 220
+# X64-NEXT:  03C0000001 code 0x1 (+0x1)
+# X64-NEXT:  0602 line 1 (+1)
+# X64-NEXT:  03C000000D code 0xE (+0xD)
+# X64-NEXT:  0602 line 2 (+1)
+# X64-NEXT:  03C000000D code 0x1B (+0xD)
 # X64-NEXT:  0602 line 3 (+1)
-# X64-NEXT:  0315 code 0x30 (+0x15)
-# X64-NEXT:  0401 code end 0x31 (+0x1)
-# A64-NEXT:  0B04 code 0x4 (+0x4) line 0 (-0)
-# A64-NEXT:  0B2C code 0x10 (+0xC) line 1 (+1)
-# A64-NEXT:  0B24 code 0x14 (+0x4) line 2 (+1)
-# A64-NEXT:  0B2C code 0x20 (+0xC) line 3 (+1)
-# A64-NEXT:  0404 code end 0x24 (+0x4)
+# X64-NEXT:  03C0000015 code 0x30 (+0x15)
+# X64-NEXT:  04C0000001 code end 0x31 (+0x1)
+# A64-NEXT:  03C0000004 code 0x4 (+0x4)
+# A64-NEXT:  0602 line 1 (+1)
+# A64-NEXT:  03C000000C code 0x10 (+0xC)
+# A64-NEXT:  0602 line 2 (+1)
+# A64-NEXT:  03C0000004 code 0x14 (+0x4)
+# A64-NEXT:  0602 line 3 (+1)
+# A64-NEXT:  03C000000C code 0x20 (+0xC)
+# A64-NEXT:  04C0000004 code end 0x24 (+0x4)
 # SYMS:      S_INLINESITE_END
 
-## big: the range was 61440 bytes long, and on x86-64 a record of that length
-## and one of 16 bytes, and is four bytes longer.
+## big: in code the link may resize, MC splits the range at half the format's
+## greatest length, and each record covers its part as laid out: the first is
+## four bytes longer, as the padding in it grew.
 # SYMS:      S_GPROC32 [size = 44] `big`
 # X64-NEXT:  addr = 0001:0096, code size = 61463
 # A64-NEXT:  addr = 0001:0080, code size = 61452
 # SYMS:      S_DEFRANGE_REGISTER [size = 16]
-# X64-NEXT:  range start = 0001:0098, length = 61440
-# A64-NEXT:  range start = 0001:0084, length = 61440
+# X64-NEXT:  range start = 0001:0098, length = 30724
+# A64-NEXT:  range start = 0001:0084, length = 30724
 # SYMS-NEXT: gaps = []
 # SYMS-NEXT: S_DEFRANGE_REGISTER [size = 16]
-# X64-NEXT:  range start = 0001:61538, length = 4
-# A64-NEXT:  range start = 0001:61524, length = 4
+# X64-NEXT:  range start = 0001:30822, length = 30720
+# A64-NEXT:  range start = 0001:30808, length = 30720
 # SYMS-NEXT: gaps = []
 # X64-NEXT:  S_DEFRANGE_REGISTER [size = 16]
 # X64-NEXT:  range start = 0001:61542, length = 16
@@ -128,7 +138,7 @@
 # SYMS:      S_GPROC32 [size = 44] `c`
 # X64-NEXT:  addr = 0001:61563, code size = 6
 # A64-NEXT:  addr = 0001:61532, code size = 16
-# SYMS:      S_INLINESITE [size = 32]
+# X64:       S_INLINESITE [size = 32]
 # X64:       0B02 code 0x2 (+0x2) line 0 (-0)
 # X64-NEXT:  0B21 code 0x3 (+0x1) line 1 (+1)
 # X64-NEXT:  0402 code end 0x5 (+0x2)
@@ -136,13 +146,17 @@
 # X64-NEXT:  0B20 code 0x0 (+0x0) line 2 (+1)
 # X64-NEXT:  0B22 code 0x2 (+0x2) line 3 (+1)
 # X64-NEXT:  0401 code end 0x3 (+0x1)
-# A64:       0B04 code 0x4 (+0x4) line 0 (-0)
-# A64-NEXT:  0B24 code 0x8 (+0x4) line 1 (+1)
-# A64-NEXT:  0404 code end 0xC (+0x4)
+# A64:       S_INLINESITE [size = 56]
+# A64:       03C0000004 code 0x4 (+0x4)
+# A64-NEXT:  0602 line 1 (+1)
+# A64-NEXT:  03C0000004 code 0x8 (+0x4)
+# A64-NEXT:  04C0000004 code end 0xC (+0x4)
 # A64-NEXT:  0201 code base 1
-# A64-NEXT:  0B20 code 0x0 (+0x0) line 2 (+1)
-# A64-NEXT:  0B24 code 0x4 (+0x4) line 3 (+1)
-# A64-NEXT:  0404 code end 0x8 (+0x4)
+# A64-NEXT:  0602 line 2 (+1)
+# A64-NEXT:  03C0000000 code 0x0 (+0x0)
+# A64-NEXT:  0602 line 3 (+1)
+# A64-NEXT:  03C0000004 code 0x4 (+0x4)
+# A64-NEXT:  04C0000004 code end 0x8 (+0x4)
 # SYMS:      S_SEPCODE [size = 32]
 # SYMS-NEXT: parent = 0, end =
 # X64-NEXT:  code size = 4, addr = 0001:61569, parent addr = 0001:61563
@@ -151,7 +165,7 @@
 # SYMS-NEXT: S_END
 
 # X64:       S_THUNK32 [size = 28] `k`
-# X64-NEXT:  parent = 0, end = 464, next = 0
+# X64-NEXT:  parent = 0, end = 484, next = 0
 # X64-NEXT:  kind = thunk, size = 3, addr = 0001:0018
 
 ## The Fixup stream has each jump where the symbols have its function: at
@@ -162,10 +176,10 @@
 # X64-FIXUP-NEXT: 8022 | 0000 | 00001061 | 00001011
 # X64-FIXUP-NEXT: 8022 | 4000 | 00010078 | 0001007A
 
-# WARN:      warning: warn.obj: a symbol record of kind 0x112C is not remapped to the code that the link resized
-# WARN-NEXT: warning: warn.obj: an S_INLINESITE2 record is not remapped to the code that the link resized
-# WARN-NEXT: warning: warn.obj: the line table of an inline site is not remapped to the code that the link resized
-# WARN-NEXT: warning: warn.obj: frame data is not remapped to the code that the link resized
+## The trampoline's size is a span, and the S_INLINESITE2's offsets lie before
+## anything the link resized; the change of base names no code.
+# WARN:      warning: warn.obj: the line table of an inline site is not remapped to the code that the link resized
+# WARN-NOT:  warning:
 #--- types.inc
 .macro proc name, end, dbgstart=0, dbgend=0
   .short .L\name\()p1-.L\name\()p0

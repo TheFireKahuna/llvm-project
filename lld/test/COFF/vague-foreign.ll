@@ -2,7 +2,9 @@
 
 ;; Beside a fork object, a foreign object's vague entities are what its COMDATs
 ;; show (variables; functions its address-significance table lists): offered,
-;; yielding to a DLL's, and their address-takes load from the import's entry.
+;; and yielding to a DLL's where only its words of data hold their addresses.
+;; Its code's address-take of a function that another image gives may take
+;; that address, an error unless -ignore-function-address-equality names it.
 
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-mc -filetype=obj -triple=x86_64-windows-itanium %S/Inputs/fill-entry.s -o fill-x86_64.obj
@@ -21,8 +23,6 @@
 ; DEFINE:   lld-link -dll -noentry fill-%{t}.obj dll.obj -out:a.dll -implib:a.lib && \
 ; DEFINE:   lld-link -dll -noentry fill-%{t}.obj bare.obj -out:b.dll -implib:b.lib && \
 ; DEFINE:   %{link} main.obj gnu.obj a.lib && %{imports} --check-prefix=ALL && \
-; DEFINE:   llvm-objdump -d --no-show-raw-insn exe.exe | \
-; DEFINE:     FileCheck --check-prefix=%{t} %s && \
 ; DEFINE:   FileCheck --check-prefix=GONE --input-file=exe.map %s \
 ; DEFINE:     --implicit-check-not='$iv' --implicit-check-not='$_ZGV2iv' && \
 ; DEFINE:   %{link} main.obj gnu.obj direct.obj a.lib && \
@@ -93,34 +93,13 @@
 
 ; OWN: Symbol: iv (
 
-; REFUSED: error: refused.obj: the reference to f at .text+0x3 is not classified: no proven path reaches it, decoded from proven starts
+; REFUSED: error: refused.obj: .text+0x3: {{.*}} may take the address of f, which the program provides, and its object states nothing that shows it does not; {{.*}} -ignore-function-address-equality:refused.obj
 
 ;; So is one in a DLL that reaches its own f through a cell.
 ; WORD: 00400000 08300000
 ; KEPT-NOT: 00400000 08300000
 
-; REFUSED-CELL: error: refused.obj: the reference to f at .text+0x3 is not classified: {{.*}}; it may take the address of f, which is the program's; -ignore-function-address-equality:refused.obj keeps this image's own
-
-;; addr calls the image's f and called and loads the DLL's f's address; ivaddr
-;; and guardaddr load theirs.
-; x86_64:      pushq %rsi
-; x86_64:      callq
-; x86_64-NEXT: movq {{.*}}(%rip), %rsi
-; x86_64-NEXT: callq
-; x86_64:      movq {{.*}}(%rip), %rax
-; x86_64-NEXT: retq
-; x86_64:      movq {{.*}}(%rip), %rax
-; x86_64-NEXT: retq
-
-; aarch64:      stp x19, x30
-; aarch64-NEXT: bl
-; aarch64-NEXT: adrp x19,
-; aarch64-NEXT: ldr x19, [x19
-; aarch64-NEXT: bl
-; aarch64:      adrp x0,
-; aarch64-NEXT: ldr x0, [x0
-; aarch64:      adrp x0,
-; aarch64-NEXT: ldr x0, [x0
+; REFUSED-CELL: error: refused.obj: .text+0x3: {{.*}} may take the address of f, which the program provides,
 
 ;; The variable's and the guard's sections left the image.
 ; GONE: gnu.obj:(.text$f)
@@ -138,9 +117,9 @@
 ; IGNORED: Symbol: iv (
 
 ;; A copy and the instance that stands for it have one shape.
-; SIZE: error: [[OBJ]]: iv is [[N]] bytes aligned to 4{{.*}}, and [[M]] bytes aligned to 4{{.*}} in [[DLL]], which provides it; the two are not one definition
+; SIZE: error: iv is [[N]] bytes aligned to 4{{.*}} in [[OBJ]] and [[M]] bytes aligned to 4{{.*}} in [[DLL]], whose copy the program shares, or has other bytes; the two are not one definition
 
-; GUARD: error: gnu.obj: iv is 8 bytes aligned to 4 under a guard, and 8 bytes aligned to 4 in b.dll, which provides it; the two are not one definition
+; GUARD: error: iv is 8 bytes aligned to 4 under a guard in gnu.obj and 8 bytes aligned to 4 in b.dll, whose copy the program shares, or has other bytes; the two are not one definition
 
 ;--- dll.ll
 $iv = comdat any
@@ -192,6 +171,7 @@ $called = comdat any
 @_ZGV2iv = linkonce_odr dso_local global i64 0, comdat
 @fword = dso_local global ptr @f
 @ivword = dso_local global ptr @iv
+@gword = dso_local global ptr @_ZGV2iv
 
 define linkonce_odr dso_local void @f() comdat {
   ret void
@@ -204,15 +184,18 @@ define linkonce_odr dso_local void @called() local_unnamed_addr comdat {
 define dso_local ptr @addr() {
   call void @f()
   call void @called()
-  ret ptr @f
+  %p = load ptr, ptr @fword
+  ret ptr %p
 }
 
 define dso_local ptr @ivaddr() {
-  ret ptr @iv
+  %p = load ptr, ptr @ivword
+  ret ptr %p
 }
 
 define dso_local ptr @guardaddr() {
-  ret ptr @_ZGV2iv
+  %p = load ptr, ptr @gword
+  ret ptr %p
 }
 
 ;--- guard.ll
@@ -265,9 +248,11 @@ define dso_local i32 @read() {
 $iv = comdat any
 
 @iv = linkonce_odr dso_local global [3 x i32] zeroinitializer, comdat
+@ivword = dso_local global ptr @iv
 
 define dso_local ptr @addr() {
-  ret ptr @iv
+  %p = load ptr, ptr @ivword
+  ret ptr %p
 }
 
 ;--- main.ll

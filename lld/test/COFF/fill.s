@@ -222,8 +222,8 @@
 # RUN:   FileCheck --check-prefix=NP-REG %s
 # RUN: not %{nplink} -dll -entry:start npo.obj -out:bad.dll 2>&1 | \
 # RUN:   FileCheck --check-prefix=NP-ODD %s
-# NP-REG: error: np.obj: .tls$+0x0: holds an address inside obj, for which imp.dll exports no name, in the thread-local template of an executable, which its fill registers again through __imp___tp_register$init, which the image does not have
-# NP-ODD: error: npo.obj: .tls$+0x4: holds an address inside obj, for which imp.dll exports no name, at an offset from the start of the thread-local template that is not a multiple of 8 bytes
+# NP-REG: error: the image's thread-locals need the thread-local runtime's __tp_register, which places and registers them; link the runtime's import library
+# NP-ODD: error: npo.obj: .tls$+0x4: the word, which holds the address of {{.*}}, lies at an offset from the start of the thread-local template that is not a multiple of 8 bytes
 
 ## Under -static the register function is the image's own, which the fill
 ## calls through a pointer of the image's.
@@ -249,10 +249,10 @@
 ## word of thread-local data reaches no thread that copied it first.
 # RUN: not lld-link -machine:arm64 -dll -noentry imp.lib ntdll.lib data.obj \
 # RUN:   -out:bad.dll 2>&1 | FileCheck --check-prefix=NORT %s
-# NORT: error: data.obj: .data+0x0: holds an address inside obj, for which imp.dll exports no name: the image computes it as it starts, which needs __llvm_fill_dll; link the builtins library
+# NORT: error: the image binds or computes words as it starts, which needs the runtime's __llvm_fill_dll; link the builtins library
 # RUN: not lld-link -machine:arm64 -dll -noentry val.lib ntdll.lib val.obj \
 # RUN:   -out:bad.dll 2>&1 | FileCheck --check-prefix=VAL-NORT %s
-# VAL-NORT: error: the image reads a word that it writes from attach: the image computes it as it starts, which needs __llvm_fill_dll; link the builtins library
+# VAL-NORT: error: the image binds or computes words as it starts, which needs the runtime's __llvm_fill_dll; link the builtins library
 
 ## An image that names a value for an import that it lacks is in error.
 # RUN: not %{link} -dll -noentry val.obj -out:bad.dll 2>&1 | \
@@ -329,12 +329,12 @@
 # RUN: not %{link} -dll -noentry data.obj bad.obj -merge:.rgrp=.text \
 # RUN:   -merge:.sealed=.rdata -section:.sealed,rw -align:512 -out:bad.dll \
 # RUN:   2>&1 | FileCheck --check-prefix=BAD %s
-# BAD: error: bad.obj: .tls$+0x0: holds an address inside obj, for which imp.dll exports no name, in the loader's thread-local template, which threads copy before the image's fill runs
-# BAD: error: bad.obj: .tls$r+0x0: holds an address inside obj, for which imp.dll exports no name, in the loader's thread-local template, which threads copy before the image's fill runs
+# BAD: error: bad.obj: .tls$+0x0: the word, which holds the address of {{.*}}, lies in the loader's thread-local template, which threads copy before the image's fill runs
+# BAD: error: bad.obj: .tls$r+0x0: the word, which holds the address of {{.*}}, lies in the loader's thread-local template, which threads copy before the image's fill runs
 # BAD: error: bad.obj: refers to __llvm_fill_dll, which the loader calls, and nothing else may name
 # BAD: error: /merge: cannot merge '.sealed' with any section: it holds what the image writes as it starts and nothing else
-# BAD: error: data.obj: .rgrp$m+0x8: holds an address inside obj, for which imp.dll exports no name, in the executable section .text, where the image cannot write it as it starts; keep its section apart from /merge and /section
-# BAD: error: /section: .sealed is read-only data, which the image writes as it starts and no later
+# BAD: error: data.obj: .rgrp$m+0x8: the word, which holds the address of {{.*}}, lies in a section that is code or is discarded, where nothing can write it
+# BAD: error: /section: cannot change '.sealed': it holds what the image writes as it starts and nothing else
 # BAD: error: /align:512: the image writes read-only data as it starts, a page at a time, so its sections are aligned to 4096 bytes or more
 
 ## A hybrid image has no fill.

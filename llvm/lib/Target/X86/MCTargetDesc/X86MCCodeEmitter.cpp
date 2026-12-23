@@ -2210,6 +2210,15 @@ void X86MCCodeEmitter::encodeInstruction(const MCInst &MI,
                        Site.getOffset(), Site.getValue(),
                        COFF::withSiteField(Type, COFF::SiteField::FlagsDead, 1),
                        Site.isPCRel());
+    if ((Family == COFF::IMAGE_REL_LLVM_MEM_LOAD ||
+         Family == COFF::IMAGE_REL_LLVM_FUSED_READ) &&
+        (MI.getFlags() & X86::IP_HELPER_DEAD))
+      Site = MCFixup::create(
+          Site.getOffset(),
+          MCBinaryExpr::createAdd(
+              Site.getValue(),
+              MCConstantExpr::create(COFF::LoadHelperDead, Ctx), Ctx),
+          Type, Site.isPCRel());
     // A direct jmp or jcc states its jump: a jcc's condition, and of a jmp
     // the jcc rel8 that jumps over it or that the linker may delete it; and
     // its width.

@@ -4,7 +4,7 @@
 
 ; An imported variable's guard is a declaration that names the variable: its
 ; address is the variable's record chain with the guard's offset, word 12, and
-; each value the chain derives carries its marker.
+; each step of the chain carries its marker.
 
 @v = external thread_local global i32
 @"v$guard" = external thread_local global i8, !tls_record !0
@@ -13,9 +13,9 @@ declare ptr @llvm.threadlocal.address.p0(ptr)
 ; CHECK-LABEL: guarded$tp:
 ; X64:         movq __imp_v$tls@FUSED(%rip)
 ; A64:         ldr x{{[0-9]+}}, [x{{[0-9]+}}, :fused_lo12:__imp_v$tls]
-; CHECK:       .site_fact 8, 0
-; CHECK:       .site_fact 8, 1
-; CHECK:       .site_fact 8, 2
+; CHECK:       IMAGE_REL_LLVM_TLS_STEP, __imp_v$tls+0
+; CHECK:       IMAGE_REL_LLVM_TLS_STEP, __imp_v$tls+16
+; CHECK:       IMAGE_REL_LLVM_TLS_STEP, __imp_v$tls+{{9[68]}}
 ; CHECK:       .site_fact 8, 12
 ; X64-NEXT:    .site_fact 14, 14
 ; A64-NEXT:    .site_fact 14, 28
@@ -45,9 +45,11 @@ define i8 @final() "thread-pointer-argument" {
 }
 
 ; Two chains of one record around its guard's cold call share the load of
-; the place word's address and the key's, which the cold part leaves in place
-; or copies back, and the record's pointer, which it loads again: each chain
-; is stated, so that the linker relaxes them all.
+; the place word's address, the place and the key, which the cold part leaves
+; in place, rematerializes or spills and reloads, and the record's pointer,
+; which it loads again: each chain is stated, so that the linker relaxes them
+; all. The guard's compare with zero, or its ldrb, which the je or cbz
+; directly after it alone reads, is the guard's test (12 | 32).
 
 @y = external thread_local global i32
 @"y$guard" = external thread_local global i8, !tls_record !2
@@ -56,15 +58,15 @@ declare ptr @get()
 declare void @put(ptr, ...)
 
 ; CHECK-LABEL: twice$tp:
-; CHECK:       .site_fact 8, 12
+; CHECK:       .site_fact 8, 44
+; X64-NEXT:    .site_fact 14,
+; X64-NEXT:    cmpb $0,
+; X64-NEXT:    je
+; A64:         ldrb [[B:w[0-9]+]],
+; A64-NEXT:    cbz [[B]],
 ; CHECK:       {{#|//}} %done
-; CHECK-NEXT:  .Ltmp{{[0-9]+}}:
-; CHECK-NEXT:  .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_INDEX, __imp_y$tls
-; CHECK-NEXT:  .site_fact 8, 0
-; X64-NEXT:    movq (%r{{[a-z0-9]+}}), %r
-; A64-NEXT:    ldp x{{[0-9]+}}, x{{[0-9]+}}, [x{{[0-9]+}}]
-; CHECK:       .site_fact 8, 1
-; CHECK:       .site_fact 8, 2
+; CHECK:       IMAGE_REL_LLVM_TLS_STEP, __imp_y$tls+16
+; CHECK:       IMAGE_REL_LLVM_TLS_STEP, __imp_y$tls+{{9[6-8]}}
 ; CHECK:       .site_fact 8, 8
 ; CHECK-NEXT:  .site_fact 14,
 ; CHECK:       twice.cold:

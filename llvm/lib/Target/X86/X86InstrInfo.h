@@ -126,6 +126,17 @@ int getFirstAddrOperandIdx(const MachineInstr &MI);
 /// Find any constant pool entry associated with a specific instruction operand.
 const Constant *getConstantFromPool(const MachineInstr &MI, unsigned OpNo);
 
+/// A step of a record chain: the instruction it is, with the record after
+/// that instruction's operands, and its step as IMAGE_REL_LLVM_TLS_STEP
+/// numbers it.
+struct TlsStepInfo {
+  uint16_t Pseudo;
+  uint16_t Real;
+  uint8_t Step;
+};
+#define GET_TlsSteps_DECL
+#include "X86GenSearchableTables.inc"
+
 } // namespace X86
 
 /// isGlobalStubReference - Return true if the specified TargetFlag operand is

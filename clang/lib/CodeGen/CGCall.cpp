@@ -5150,6 +5150,9 @@ void CodeGenFunction::EmitCallArgs(
 #endif
   }
 
+  CGM.noteKCFICallArgs(dyn_cast_if_present<FunctionDecl>(AC.getDecl()),
+                       ArgRange, ArgTypes);
+
   // If we still have any arguments, emit them using the type of the argument.
   for (auto *A : llvm::drop_begin(ArgRange, ArgTypes.size()))
     ArgTypes.push_back(IsVariadic ? getVarArgType(A) : A->getType());
@@ -6440,6 +6443,10 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
                               BundleList);
     EmitBlock(Cont);
   }
+  // A call of a type only this image implements goes to the local thunk.
+  if (ConcreteCallee.isOrdinary() && ConcreteCallee.isKCFILocal() &&
+      CI->getOperandBundle(llvm::LLVMContext::OB_kcfi))
+    CI->setMetadata("kcfi_local", llvm::MDNode::get(getLLVMContext(), {}));
   if (CI->getCalledFunction() && CI->getCalledFunction()->hasName() &&
       CI->getCalledFunction()->getName().starts_with("_Z4sqrt")) {
     SetSqrtFPAccuracy(CI);
@@ -6925,6 +6932,7 @@ RValue CodeGenFunction::EmitVAArg(VAArgExpr *VE, Address &VAListAddr,
   QualType Ty = VE->getType();
   if (Ty->isVariablyModifiedType())
     EmitVariablyModifiedType(Ty);
+  CGM.noteKCFIRead(VE);
   if (VE->isMicrosoftABI())
     return CGM.getABIInfo().EmitMSVAArg(*this, VAListAddr, Ty, Slot);
   if (VE->isZOSABI())

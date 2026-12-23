@@ -10,6 +10,7 @@
 #define LLD_ARGS_H
 
 #include "lld/Common/LLVM.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <vector>
@@ -37,6 +38,11 @@ uint64_t getZOptionValue(llvm::opt::InputArgList &args, int id, StringRef key,
                          uint64_t Default);
 
 std::vector<StringRef> getLines(MemoryBufferRef mb);
+
+// Returns the archives that the values of the option, lists delimited by
+// commas or colons, name, as --exclude-libs does.
+llvm::DenseSet<StringRef> getExcludeLibs(llvm::opt::InputArgList &args,
+                                         int id);
 
 StringRef getFilenameWithoutExe(StringRef path);
 

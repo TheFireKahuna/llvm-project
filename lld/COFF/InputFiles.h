@@ -10,15 +10,18 @@
 #define LLD_COFF_INPUT_FILES_H
 
 #include "Config.h"
+#include "Target.h"
 #include "lld/Common/LLVM.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Object/Archive.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/StringSaver.h"
+#include <deque>
 #include <memory>
 #include <set>
 #include <vector>
@@ -104,13 +107,28 @@ public:
   // object holds is classified from what its producer left in it.
   bool typed = false;
 
+  // Whether the file's _TLS_MODEL key states the owned thread-local model:
+  // its thread-locals are the image's template, not the loader's.
+  bool tlsModel = false;
+  // Whether the file holds a TLS callback, which the loader runs as each
+  // thread starts and ends.
+  bool callbacks = false;
+  // Whether a function of the file states a type prefix. Code and data of a
+  // file with none are another producer's to the image's type checks.
+  bool prefixed = false;
+
 protected:
   InputFile(SymbolTable &s, Kind k, MemoryBufferRef m, bool lazy = false)
       : mb(m), symtab(s), fileKind(k), lazy(lazy) {}
 
-  // Checks the facts that a Symbols group or bitcode states of symbols,
-  // which it names by index.
+  // Enters into the symbol table the facts that a Symbols group or bitcode
+  // states of symbols, which it names by index, up to the first that is not
+  // valid.
   llvm::Error readLinkFacts(StringRef facts, ArrayRef<Symbol *> symbols);
+
+  // Marks the file typed, and with it the image, whose objects of other
+  // producers then take part in vague linkage.
+  void setTyped();
 
   StringRef directives;
 
@@ -134,11 +152,13 @@ public:
   // enqueued a load for the same archive member, this function does nothing,
   // which ensures that we don't load the same member more than once.
   void addMember(const Archive::Symbol &sym);
+  // Keeps the member that offers sym out of the link.
+  void dropMember(const Archive::Symbol &sym);
   // Adds every member not enqueued or added yet, lazily if lazy.
   void addAllMembers(bool lazy);
-
-  // The member that defines name, read but not added to the link.
-  std::optional<MemoryBufferRef> findMember(StringRef name);
+  // Adds at once the member that defines name, where the archive has one not
+  // added yet; returns whether it did.
+  bool load(StringRef name);
 
 private:
   std::unique_ptr<Archive> file;
@@ -219,11 +239,62 @@ public:
   llvm::pdb::DbiModuleDescriptorBuilder *moduleDBI = nullptr;
 
   const coff_section *addrsigSec = nullptr;
+  // The symbols that the address-significance table lists, and those that
+  // the guard tables in sections list by their indices.
+  SmallVector<Symbol *, 0> getAddrsigSymbols();
+  SmallVector<Symbol *, 0> getListedSymbols(ArrayRef<SectionChunk *> lists);
 
   const coff_section *callgraphSec = nullptr;
 
   // The section that holds the object's link records.
   const coff_section *linkRecordsSec = nullptr;
+
+  // The value of the llvm::COFF::SiteFact fact that the object's link
+  // records state of the site of relocation reloc of sc, if they state it:
+  // the first such, or the one after which others.
+  std::optional<uint64_t> getSiteFact(const SectionChunk &sc, uint32_t reloc,
+                                      uint32_t fact, unsigned which = 0) const;
+
+  // The form that the object states for the site of relocation reloc of sc,
+  // and null where it states none. A site that holds an absolute address
+  // states the form that reads the word holding the address and then, where
+  // it has one, the form that reaches the address itself, which direct asks
+  // for.
+  const SiteForm *getSiteForm(const SectionChunk &sc, uint32_t reloc,
+                              bool direct) const;
+
+  // The number of the section whose symbol has the index, or with any of the
+  // section the symbol lies in, or 0 where the file has no such section.
+  uint32_t getSectionNumber(uint64_t index, bool any = false) const;
+
+  // The chunk of the section whose symbol has the index, or with any of the
+  // section the symbol lies in, where the link has one.
+  SectionChunk *getSectionChunk(uint64_t index, bool any = false) const;
+
+  // The facts of the sites of relocations that the link records state, by
+  // section number and relocation index, and the lists of spans that they
+  // state, in the order of the sections that hold their fields. Each
+  // section's SectionAux holds its own of these.
+  std::vector<RelocFact> siteFacts;
+  std::vector<SpanList> spanLists;
+  // What the link knows of the object's sections beyond their headers, each
+  // at the index its section holds. One is added only while no other thread
+  // reads the object's.
+  std::deque<SectionAux> sectionAux;
+  // The forms that the link records state, which a site names by index.
+  std::vector<SiteForm> siteForms;
+
+  // Enters the vague entities of an object of another producer, which states
+  // no facts: what its symbols show.
+  void addForeignEntities();
+
+  // Of an object of another producer in an image with typed objects, where
+  // it lists them: the sites that take an address, each a section's number
+  // and an offset; or every function whose address it takes.
+  std::optional<llvm::DenseSet<std::pair<uint32_t, uint32_t>>> addressSites;
+  std::optional<llvm::SmallPtrSet<Symbol *, 8>> addressTakes;
+  const coff_section *unqRlcsSec = nullptr;
+  uint32_t compId = 0;
 
   // When using Microsoft precompiled headers, this is the PCH's key.
   // The same key is used by both the precompiled object, and objects using the
@@ -262,26 +333,32 @@ private:
   void initializeDependencies();
   void initializeECThunks();
 
-  SectionChunk *
-  readSection(uint32_t sectionNumber,
-              const llvm::object::coff_aux_section_definition *def,
-              StringRef leaderName);
+  SectionChunk *readSection(uint32_t sectionNumber, StringRef leaderName);
 
-  void readAssociativeDefinition(
-      COFFSymbolRef coffSym,
-      const llvm::object::coff_aux_section_definition *def);
+  void readAssociativeDefinition(COFFSymbolRef coffSym, uint32_t parentSection);
 
-  void readAssociativeDefinition(
-      COFFSymbolRef coffSym,
-      const llvm::object::coff_aux_section_definition *def,
-      uint32_t parentSection);
+  // Reads the object's link records, which name its symbols and sections by
+  // index, group by group: the facts of its symbols, the forms, the sections
+  // the link may resize, which the spans read, the spans, which add entries
+  // to their sections' relocations, and the facts of the sites, which name
+  // relocations among those entries.
+  llvm::Error readLinkRecordGroups();
+  llvm::Error readSiteForms(StringRef forms, uint16_t machine);
+  llvm::Error readSections(StringRef sections);
+  llvm::Error readSpans(StringRef spans, uint16_t machine);
+  llvm::Error readSiteFacts(StringRef facts);
+
+  // The facts that the link records state of the site of relocation reloc of
+  // sc, in the order they state them.
+  ArrayRef<RelocFact> getSiteFacts(const SectionChunk &sc,
+                                   uint32_t reloc) const;
 
   void recordPrevailingSymbolForMingw(
       COFFSymbolRef coffSym,
       llvm::DenseMap<StringRef, uint32_t> &prevailingSectionMap);
 
   void maybeAssociateSEHForMingw(
-      COFFSymbolRef sym, const llvm::object::coff_aux_section_definition *def,
+      COFFSymbolRef sym,
       const llvm::DenseMap<StringRef, uint32_t> &prevailingSectionMap);
 
   // Given a new symbol Sym with comdat selection Selection, if the new
@@ -367,6 +444,30 @@ public:
   TpiSource *debugTypesObj = nullptr;
 };
 
+// The name that the C++ ABI forms for what goes with the variable named var:
+// with the kind _ZGV its guard, and with _ZTH the function that initializes
+// a thread-local one.
+std::string getSpecialName(StringRef kind, StringRef var);
+
+// What obj's symbol table states of its section of that number.
+const llvm::object::coff_aux_section_definition *
+findSectionDef(llvm::object::COFFObjectFile *obj, int32_t section);
+
+// What the link records of an import library state: its DLL, the first, and
+// each image loaded with it, the overridable defaults that they define, and
+// the KCFI types that the DLL's code range holds, each with how many of its
+// functions lie there.
+struct LibraryRecords {
+  std::vector<llvm::object::COFFLinkImage> images;
+  llvm::object::COFFLinkOverrides overrides;
+  std::vector<std::pair<uint32_t, uint32_t>> code;
+};
+
+// Reads into lib what the member mb of an import library, the one that holds
+// its link records, states. Records with an error state nothing that the
+// link may use.
+llvm::Error readLinkRecords(MemoryBufferRef mb, LibraryRecords &lib);
+
 // This type represents import library members that contain DLL names
 // and symbols exported from the DLLs. See Microsoft PE/COFF spec. 7
 // for details about the format.
@@ -386,6 +487,9 @@ public:
                             llvm::COFF::ImportType type,
                             llvm::COFF::ImportNameType nameType,
                             StringRef exportAs = "", uint16_t hint = 0);
+  // Whether the import's pointer imp yields to a definition in the link.
+  bool yieldsToDefinition(Symbol *imp) const;
+  ImportThunkChunk *makeImportThunk();
 
   DefinedImportData *impSym = nullptr;
   Defined *thunkSym = nullptr;
@@ -395,7 +499,6 @@ public:
 
 private:
   void parse() override;
-  ImportThunkChunk *makeImportThunk();
 
 public:
   StringRef externalName;
@@ -416,6 +519,44 @@ public:
   // If the Live bit is turned off by MarkLive, Writer will ignore dllimported
   // symbols provided by this import library member.
   bool live;
+  // Whether a live section refers to the import, which decides what the image
+  // loads with it; where the relocation scan decides what the image holds,
+  // that is set apart from Live, which the scan's demands then set.
+  bool referenced;
+
+  // The import's hint and name in the image, where it is imported by name.
+  Chunk *hintName = nullptr;
+
+  // Where the import's pointer lies in location, and whether that is a word
+  // of data the loader binds in place: the import then has no entry in an
+  // import address table.
+  uint32_t offset = 0;
+  bool inSlot = false;
+
+  // Who writes the import's entry: the image's own fill, by name, the
+  // loader at the DLL's first call, or the loader as the image loads.
+  WordWriter getWriter() const;
+
+  // The image that the import is of, where it names one.
+  LoadedImage *image = nullptr;
+  // What that image's library states that it keeps of the vague entity
+  // name; null where it states none.
+  const llvm::object::COFFLinkImage::Entity *getKept(StringRef name) const;
+
+  // Where the image's own fill binds the import by name: whether what
+  // provides it is the executable that loads this DLL, and whether only weak
+  // references name it, so that it is null where its provider lacks it.
+  bool isHost() const;
+  bool weak = false;
+
+  // Whether an object may take the function's address: its table of
+  // address-significant symbols lists the import, or it has no such table.
+  bool addressTaken = false;
+
+  // Whether the function's address in this image is its DLL's own and not its
+  // stub's, though the DLL loads only at its first call: a site that takes
+  // the address first has the DLL loaded.
+  bool ownAddress = false;
 };
 
 // Used for LTO.

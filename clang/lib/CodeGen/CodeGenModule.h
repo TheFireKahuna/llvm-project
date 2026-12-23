@@ -1885,6 +1885,37 @@ public:
   /// Emit KCFI type identifier constants and remove unused identifiers.
   void finalizeKCFITypes();
 
+  /// A KCFI type that a call checks: a function type, with the type ID of a
+  /// vtable slot or a __vfn word where the call checks that, or else 0.
+  using KCFIType = std::pair<const Type *, uint32_t>;
+
+  /// Whether the unit states which KCFI types code without a type prefix of
+  /// ours may reach, which the link then opens to such code: where KCFI
+  /// checks calls in an image of these triples.
+  bool hasKCFIFlows() const {
+    return LangOpts.Sanitize.has(SanitizerKind::KCFI) &&
+           getTriple().isWindowsItaniumOrNTPOSIXEnvironment();
+  }
+
+  /// What the unit's code does that may let a pointer to code without a
+  /// type prefix of ours into a KCFI type: a cast or a conversion of a
+  /// constant from \p From to \p To, of \p Operand where it is an
+  /// expression; a read of untyped storage, as va_arg is and as a load of a
+  /// function pointer that a union holds is; an assignment, which gives a
+  /// local what a call or a variable hands over; the arguments of a call
+  /// that \p FD receives untyped; and a call through a pointer of type \p
+  /// FnType, checking \p Id where that is not the type's own, made through
+  /// an object of class \p RD where it is one.
+  void noteKCFICast(const CastExpr *CE);
+  void noteKCFIConversion(QualType From, QualType To, const Expr *Operand);
+  void noteKCFIRead(const Expr *E);
+  void noteKCFIAssignment(const Expr *LHS, const Expr *RHS);
+  void noteKCFICallArgs(const FunctionDecl *FD,
+                        llvm::iterator_range<CallExpr::const_arg_iterator> Args,
+                        ArrayRef<QualType> Params);
+  void noteKCFICall(QualType FnType, llvm::ConstantInt *Id,
+                    const CXXRecordDecl *RD);
+
   /// Whether this function's return type has no side effects, and thus may
   /// be trivially discarded if it is unused.
   bool MayDropFunctionReturn(const ASTContext &Context,
@@ -2081,6 +2112,14 @@ public:
   llvm::GlobalValue *getPFPDeactivationSymbol(const FieldDecl *FD);
 
 private:
+  /// The KCFI types that the unit's code may take pointers to code without a
+  /// type prefix of ours into, and those it calls through; for each name
+  /// that hands such pointers over, those it hands besides what its type
+  /// says; and the names that hand a local what it holds.
+  llvm::SetVector<KCFIType> KCFIOpen, KCFICalled;
+  llvm::MapVector<const Decl *, llvm::SetVector<KCFIType>> KCFIInflows;
+  llvm::DenseMap<const VarDecl *, llvm::SmallVector<const Decl *, 1>> KCFIHeld;
+
   /// Translate an llvm::abi::ArgInfo (computed by the LLVMABI library) into
   /// the clang ABIArgInfo consumed by the rest of CodeGen. Used by the
   /// experimental ABI lowering path.

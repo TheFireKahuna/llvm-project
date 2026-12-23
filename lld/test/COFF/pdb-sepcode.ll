@@ -49,12 +49,13 @@
 ; CHECK:      S_GPROC32 [size = 44] `f`
 ; X64-NEXT:   parent = 0, end = [[#]], addr = 0001:0000, code size = 18
 ; A64-NEXT:   parent = 0, end = [[#]], addr = 0001:0000, code size = 32
-; CHECK:      S_INLINESITE [size = 24]
+; CHECK:      S_INLINESITE [size = 32]
 ; CHECK-NEXT: inlinee = 0x1000 (h), parent = [[#]], end = [[#]]
 ; CHECK-NEXT: 0201 code base 1
-; CHECK-NEXT: 0B24 code 0x4 (+0x4) line 1 (+1)
-; X64-NEXT:   040F code end 0x13 (+0xF)
-; A64-NEXT:   0410 code end 0x14 (+0x10)
+; CHECK-NEXT: 0602 line 1 (+1)
+; CHECK-NEXT: 03C0000004 code 0x4 (+0x4)
+; X64-NEXT:   04C000000F code end 0x13 (+0xF)
+; A64-NEXT:   04C0000010 code end 0x14 (+0x10)
 ; X64:        range start = 0001:0068, length = 8
 ; A64:        range start = 0001:0084, length = 8
 ; CHECK:      S_END [size = 4]

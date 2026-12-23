@@ -175,10 +175,7 @@ public:
     using irsymtab::Symbol::getCOFFWeakExternalFallback;
     using irsymtab::Symbol::getSectionName;
     using irsymtab::Symbol::isExecutable;
-    using irsymtab::Symbol::isExported;
-    using irsymtab::Symbol::isLinkOnce;
-    using irsymtab::Symbol::isNamedExport;
-    using irsymtab::Symbol::isUnique;
+    using irsymtab::Symbol::getCOFFVisibilityBits;
     using irsymtab::Symbol::isUsed;
 
     // Returns whether this symbol is a library call that LTO code generation

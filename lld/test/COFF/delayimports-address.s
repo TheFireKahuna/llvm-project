@@ -68,21 +68,11 @@
 # X64-NEXT: d5 18 8d 4c 09 01 leaq 0x1(%r17,%rcx), %rcx
 # X64-NEXT: jrcxz
 # X64-NEXT: d5 48 8b 0d {{.*}} movq {{.*}}(%rip), %r17 {{.*}}# 0x180007008
-## The stub keeps the flags, the registers and the extended state.
-# X64:      [[#ENSURE]]: 55 pushq %rbp
-# X64-NEXT: movq %rsp, %rbp
-# X64-NEXT: pushfq
-# X64:      cld
-# X64-NEXT: movl 0x7ffe03e8, %ecx
-# X64:      xsavec64 (%rsp)
-# X64-NEXT: leaq 0x[[#%x,]](%rip), %rcx {{.*}}# 0x[[#%x,LIST:]]
-# X64-NEXT: movq %rcx, %rdi
-# X64-NEXT: subq $0x20, %rsp
-# X64-NEXT: callq 0x{{[0-9a-f]+}} <.text+0x{{[0-9a-f]+}}>
-# X64:      xrstor64 (%rsp)
-# X64:      popfq
-# X64-NEXT: popq %rbp
-# X64-NEXT: retq
+## The stub saves rax, points it at the DLL's list and enters the runtime's
+## routine.
+# X64:      [[#ENSURE]]: 50 pushq %rax
+# X64-NEXT: leaq 0x[[#%x,]](%rip), %rax {{.*}}# 0x[[#%x,LIST:]]
+# X64-NEXT: jmp 0x{{[0-9a-f]+}} <.text+0x{{[0-9a-f]+}}>
 
 ## ARM64: in code that moves, a guard before the adrp loads the gate into
 ## its register and tests bit 0, which only the gate's unbound value, its
@@ -145,8 +135,7 @@
 # A64-NEXT: ldp x29, x30, [sp], #0x10
 # A64-NEXT: ret
 
-## Version 2 on x86-64: the tail merge's epilogue is its jump through rax,
-## the ensure stub's its last pop and return.
+## Version 2 on x86-64: the tail merge's epilogue is its jump through rax.
 # X64:          Version: 2
 # X64:          PrologSize: 24
 # X64:            0x01: EPILOG atend=no, length=0x1
@@ -164,15 +153,12 @@
 # X64:          0x01: PUSH_NONVOL reg=RCX
 # X64:      StartAddress: (0x[[#%X,LEAF3]])
 # X64-NEXT: EndAddress: (0x[[#%X,LEAF3+44]])
+## The stub's one push.
 # X64:      StartAddress: (0x[[#%X,ENSURE]])
-# X64-NEXT: EndAddress: (0x[[#%X,ENSURE+140]])
-# X64:        Version: 2
-# X64:        PrologSize: 4
-# X64-NEXT:   FrameRegister: RBP
-# X64:          0x02: EPILOG atend=yes, length=0x2
-# X64-NEXT:     0x00: EPILOG padding
-# X64-NEXT:     0x04: SET_FPREG reg=RBP, offset=0x0
-# X64-NEXT:     0x01: PUSH_NONVOL reg=RBP
+# X64-NEXT: EndAddress: (0x[[#%X,ENSURE+13]])
+# X64:        Version: 1
+# X64:        PrologSize: 1
+# X64:          0x01: ALLOC_SMALL size=8
 ## A guard's head and tail run the codes that ntdll runs at its site, none
 ## for a function with no entry, after an end_c. The call and the restore
 ## take the site's address for the PC, then x30 and the 16 bytes.
@@ -354,15 +340,15 @@
 ## in writable data, and the runtime's function is needed.
 # RUN: not %{link} d.lib e.lib main.obj rt.obj -out:bad.dll \
 # RUN:   -merge:.rdata=.data 2>&1 | FileCheck --check-prefix=BAD %s
-# BAD: error: main.obj: the address of f, delay-loaded from d.dll, at offset 0x0 of .rdata is in section .data, which is not read-only data, where the loader cannot bind it in place; keep its section apart from /merge and /section
+# BAD: error: main.obj: .rdata+0x0: the word, which holds the address of {{.*}}, lies in a section the program can write, where the loader binds no run; keep its section apart from /merge and /section
 # RUN: not %{link} d.lib e.lib main.obj rt.obj -out:bad.dll \
 # RUN:   -section:.data,r 2>&1 | FileCheck --check-prefix=BAD2 %s
-# BAD2: error: main.obj: the address of f, delay-loaded from d.dll, at offset 0x0 of .data is in section .data, which is read-only, where the runtime cannot write it; keep its section apart from /merge and /section
+# BAD2: error: main.obj: .data+0x0: the word, which holds the address of {{.*}}, lies in a read-only section, where nothing can exchange it for the address once its DLL has loaded; keep its section apart from /merge and /section
 # RUN: %{mc} -triple=x86_64-windows-itanium -I %S/Inputs rt.s --defsym SAFE=1 \
 # RUN:   -o safe.obj
 # RUN: not %{link} d.lib e.lib main.obj safe.obj -out:bad.dll 2>&1 | \
 # RUN:   FileCheck --check-prefix=BAD3 %s
-# BAD3: error: the address of a delay-loaded function is its DLL's own, which needs __llvm_delay_resolve; link the builtins library, or keep the thunk's with /delay:nocanonical:<dll>
+# BAD3: error: the address of a delay-loaded function is its DLL's own, which needs __llvm_delay_ensure; link the builtins library, or keep the thunk's with /delay:nocanonical:<dll>
 
 ## The runtime's function, with what it imports, is part of the image only
 ## where a stub calls it.
@@ -501,7 +487,7 @@
 # CLOSURE-NEXT:   0x02: PUSH_NONVOL reg=RAX
 # CLOSURE-NEXT:   0x01: PUSH_NONVOL reg=RCX
 
-# CLOSURE-BAD: error: bad.obj: .text+0x64: IMAGE_REL_AMD64_REL32 reaches t2, which holds the address of a function of a delay-loaded DLL, in an instruction whose start its object does not state, as an object from an older compiler
+# CLOSURE-BAD: error: bad.obj: .text+0x64: IMAGE_REL_AMD64_REL32 reaches t2, whose value the loading of a delay-loaded DLL gives, in an instruction whose start its object does not state, which the link cannot guard
 
 ## A function imported by ordinal alone: its run's word holds its load thunk
 ## until bound, as its entry and the gate do.
@@ -762,8 +748,8 @@ r4:
 #--- rt.s
 .text
 .ifndef SAFE
-.globl __llvm_delay_resolve
-__llvm_delay_resolve:
+.globl __llvm_delay_ensure
+__llvm_delay_ensure:
 .endif
 .globl __delayLoadHelper2
 __delayLoadHelper2:
@@ -786,7 +772,7 @@ EXPORTS
 LdrResolveDelayLoadedAPI
 
 #--- resolve.s
-.section .text,"xr",one_only,__llvm_delay_resolve
-.globl __llvm_delay_resolve
-__llvm_delay_resolve:
+.section .text,"xr",one_only,__llvm_delay_ensure
+.globl __llvm_delay_ensure
+__llvm_delay_ensure:
   jmpq *__imp_LdrResolveDelayLoadedAPI(%rip)

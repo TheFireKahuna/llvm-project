@@ -39,6 +39,7 @@
 ; ASM-NEXT:  .globl wide.avx2_$fo$
 ; ASM-NEXT:  .hidden wide.avx2_$fo$
 ; ASM-NEXT:  wide.avx2_$fo$:
+; ASM-NEXT:    .link_fact wide, 15, wide.avx2, wide.avx2_$fo$
 ; ASM-NEXT:    .long 1
 ; ASM-NEXT:    .long 48
 ; ASM-NEXT:    .short 3
@@ -72,6 +73,7 @@
 ; ASM-NEXT:  local.default_$fo_default$ = local.default
 ; ASM-NEXT:  .section local.default_$fo_bdd$,"y",discard,local.default_$fo$
 ; ASM-NEXT:  local.default_$fo$:
+; ASM-NEXT:    .link_fact local, 15, local.default, local.default_$fo$
 ; ASM:       narrow:
 ; ASM-NEXT:    jmp narrow.avx
 ; ASM-NOT:   narrow.avx_$fo

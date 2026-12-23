@@ -7,8 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "Driver.h"
+#include "Binding.h"
 #include "COFFLinkerContext.h"
 #include "Config.h"
+#include "DLL.h"
 #include "DebugTypes.h"
 #include "ICF.h"
 #include "InputFiles.h"
@@ -22,9 +24,11 @@
 #include "lld/Common/Filesystem.h"
 #include "lld/Common/Timer.h"
 #include "lld/Common/Version.h"
+#include "lld/Common/VtableTypeInfos.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/LTO/LTO.h"
@@ -316,8 +320,16 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
   case file_magic::archive: {
     std::unique_ptr<Archive> file =
         CHECK(Archive::create(mbref), filename + ": failed to parse archive");
-    if (wholeArchiveNames.erase(sys::path::filename(filename).lower()))
-      wholeArchive = true;
+    // A directive may have asked for every member of the archive. And
+    // --exclude-libs names an archive by its file name, as ld.lld matches
+    // it, or without the extension, as GNU ld also does for a PE image. The
+    // symbols of its members are then no part of the image's interface.
+    StringRef lib = sys::path::filename(filename);
+    wholeArchive |= wholeArchiveNames.erase(lib.lower());
+    DenseSet<StringRef> &excluded = ctx.config.excludedLibs;
+    if (excluded.contains("ALL") || excluded.contains(lib) ||
+        excluded.contains(lib.substr(0, lib.rfind('.'))))
+      excluded.insert(filename);
 
     // On ARM64EC/ARM64X, the archive may contain both, potentially conflicting,
     // native and EC symbols in the symbol table. Regular archives handle this
@@ -575,12 +587,13 @@ void LinkerDriver::parseDirectives(InputFile *file) {
   // /EXPORT: option can appear too many times, processing in fastpath.
   ParsedDirectives directives = parser.parseDirectives(s);
 
+  bool excluded = ctx.config.excludedLibs.contains(file->parentName);
   for (StringRef e : directives.exports) {
     // If a common header file contains dllexported function
     // declarations, many object files may end up with having the
     // same /EXPORT options. In order to save cost of parsing them,
     // we dedup them first.
-    if (!file->symtab.directivesExports.insert(e).second)
+    if (excluded || !file->symtab.directivesExports.insert(e).second)
       continue;
 
     Export exp = parseExport(e);
@@ -591,7 +604,8 @@ void LinkerDriver::parseDirectives(InputFile *file) {
         exp.extName = saver().save("_" + exp.extName);
     }
     exp.source = ExportSource::Directives;
-    file->symtab.exports.push_back(exp);
+    if (admitExport(file->symtab, exp))
+      file->symtab.exports.push_back(exp);
   }
 
   // Handle /include: in bulk.
@@ -626,9 +640,6 @@ void LinkerDriver::parseDirectives(InputFile *file) {
     case OPT_defaultlib:
       if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
         enqueuePath(*path, false, InputOpt::DefaultLib);
-      break;
-    case OPT_didatownsection:
-      ctx.config.didatOwnSection = true;
       break;
     case OPT_entry:
       if (!arg->getValue()[0])
@@ -676,27 +687,32 @@ void LinkerDriver::parseDirectives(InputFile *file) {
     // Only add flags here that link.exe accepts in
     // `#pragma comment(linker, "/flag")`-generated sections.
     case OPT_coffsecttopdbstrm:
-      parseSectionStream(arg->getValue());
-      break;
+    case OPT_didatownsection:
     case OPT_icfsection:
-      ctx.config.icfSections.insert(arg->getValue());
-      break;
     case OPT_includecoffsection:
-      ctx.config.includeCoffSections.insert(arg->getValue());
-      break;
     case OPT_nofunctionpadsection:
-      ctx.config.noFunctionPadSections.insert(arg->getValue());
+      parseSectionOption(arg);
       break;
     case OPT_wholearchive_file:
       addWholeArchives(arg->getValue());
+      break;
+    case OPT_wrap:
+      // The renaming runs once the link has resolved, so a later object's
+      // wrap still reaches every reference.
+      file->symtab.directiveWraps.push_back(arg->getValue());
+      if (file->symtab.wrapsAdded)
+        addWrappedSymbol(file->symtab, arg->getValue(),
+                         /*fromDirective=*/true);
       break;
     case OPT_wholearchive_flag:
       // As in link.exe, it applies to the libraries the command line names.
       ctx.config.wholeArchive = true;
       addWholeArchives();
       break;
-    case OPT_editandcontinue:
     case OPT_guardsym:
+      guardSyms.push_back({arg->getValue(), file});
+      break;
+    case OPT_editandcontinue:
     case OPT_throwingnew:
     case OPT_inferasanlibs:
     case OPT_inferasanlibs_no:
@@ -734,8 +750,19 @@ StringRef LinkerDriver::findFile(StringRef filename) {
         return saver().save(path.str());
     }
   }
-  if (addPendingWinSysRootLibSearchPaths())
-    return findFile(filename);
+  // The MSVC and Windows SDK library directories come last in the search
+  // order, so they matter only once a search misses every other path. Unless
+  // the command line names them, detecting them, which can query the registry
+  // and the Visual Studio setup COM server, waits for that miss and for the
+  // machine type, on which they depend.
+  if (pendingWinSysRootArgs &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_UNKNOWN) {
+    size_t numSearchPaths = searchPaths.size();
+    detectWinSysRoot(*std::exchange(pendingWinSysRootArgs, nullptr));
+    addWinSysRootLibSearchPaths();
+    if (searchPaths.size() != numSearchPaths)
+      return findFile(filename);
+  }
   return filename;
 }
 
@@ -824,23 +851,8 @@ void LinkerDriver::setMachine(MachineTypes machine) {
     ctx.hybridSymtab.emplace(ctx, ARM64);
   }
 
-  addWinSysRootLibSearchPaths();
-}
-
-// The MSVC and Windows SDK library directories come last in the search order,
-// so they matter only once a search misses every other path. Unless the
-// command line names them, detecting them, which can query the registry and
-// the Visual Studio setup COM server, waits for that miss.
-bool LinkerDriver::addPendingWinSysRootLibSearchPaths() {
-  // The directories depend on the machine type.
-  if (!pendingWinSysRootArgs ||
-      ctx.config.machine == IMAGE_FILE_MACHINE_UNKNOWN)
-    return false;
-  const opt::InputArgList &args = *std::exchange(pendingWinSysRootArgs, {});
-  size_t numSearchPaths = searchPaths.size();
-  detectWinSysRoot(args);
-  addWinSysRootLibSearchPaths();
-  return searchPaths.size() != numSearchPaths;
+  if (!pendingWinSysRootArgs)
+    addWinSysRootLibSearchPaths();
 }
 
 void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
@@ -935,7 +947,6 @@ void LinkerDriver::addClangLibSearchPaths(const std::string &argv0) {
 }
 
 void LinkerDriver::addWinSysRootLibSearchPaths() {
-  size_t numSearchPaths = searchPaths.size();
   if (!diaPath.empty()) {
     // The DIA SDK always uses the legacy vc arch, even in new MSVC versions.
     path::append(diaPath, "lib", archToLegacyVCArch(getArch()));
@@ -964,8 +975,6 @@ void LinkerDriver::addWinSysRootLibSearchPaths() {
 
   // Libraries specified by `/nodefaultlib:` may not be found in incomplete
   // search paths before lld infers a machine type from input files.
-  if (searchPaths.size() == numSearchPaths)
-    return;
   llvm::StringSet<> noDefaultLibs;
   for (auto &iter : ctx.config.noDefaultLibs)
     noDefaultLibs.insert(findLib(iter.first()).lower());
@@ -1136,96 +1145,41 @@ std::string LinkerDriver::getImportName(bool asLib) {
   return std::string(out);
 }
 
-// Reads what mb, the link-records member of an import library, states: into
-// images its DLL and every image loaded with it, and into overrides the
-// overridable defaults that they define.
-static Error readLinkImages(MemoryBufferRef mb,
-                            std::vector<COFFLinkImage> &images,
-                            COFFLinkOverrides &overrides) {
-  Expected<std::unique_ptr<COFFObjectFile>> obj =
-      ObjectFile::createCOFFObjectFile(mb);
-  if (!obj)
-    return obj.takeError();
-  bool seen[2] = {};
-  for (const SectionRef &sec : (*obj)->sections()) {
-    Expected<StringRef> name = sec.getName();
-    if (!name)
-      return name.takeError();
-    if (*name != ".llvm_link_records")
-      continue;
-    Expected<StringRef> contents = sec.getContents();
-    if (!contents)
-      return contents.takeError();
-    COFFLinkRecordReader groups(*contents);
-    uint64_t flags, kind;
-    StringRef payload;
-    groups.readHeader(flags);
-    while (groups.nextGroup(kind, payload)) {
-      bool isImages = kind == LinkRecordImages;
-      if (!isImages && kind != LinkRecordOverrides) {
-        if (kind & LinkRecordCritical)
-          groups.fail("unknown critical kind " + Twine(kind));
-      } else if (std::exchange(seen[isImages], true)) {
-        groups.fail("two groups of kind " + Twine(kind));
-      } else if (Error e = isImages
-                               ? readCOFFLinkImages(payload, images)
-                               : readCOFFLinkOverrides(payload, overrides)) {
-        return e;
-      }
-    }
-    if (Error e = groups.takeError())
-      return e;
-  }
-  // An image is stated once, under one name.
-  StringSet<> names;
-  for (const COFFLinkImage &image : images)
-    if (!names.insert(image.Name.lower()).second)
-      return createStringError("two images named " + image.Name);
-  return Error::success();
-}
-
-const LinkerDriver::LinkImages &LinkerDriver::getLinkImages(StringRef path) {
-  auto [it, inserted] = linkImages.try_emplace(path);
-  LinkImages &lib = it->second;
-  if (!inserted)
-    return lib;
-  // A library of another linker has no such member, and states no image.
-  std::optional<MemoryBufferRef> mb;
-  for (auto [f, named] : archives)
-    if (f->getName() == path)
-      mb = f->findMember(LinkRecordsMemberSymbol);
-  if (!mb)
-    return lib;
-  COFFLinkOverrides overrides;
-  if (Error e = readLinkImages(*mb, lib.images, overrides)) {
-    Err(ctx) << path << ": link records: " << std::move(e);
-    lib.images.clear();
-    return lib;
-  }
-  for (auto [i, image] : llvm::enumerate(lib.images))
-    for (const COFFLinkImage::Entity &e : image.Kept)
-      lib.kept.try_emplace({uint32_t(i), e.Name}, &e);
-  return lib;
-}
-
 void LinkerDriver::createImportLibrary(bool asLib) {
   llvm::TimeTraceScope timeScope("Create import library");
   std::vector<COFFShortExport> exports, nativeExports;
 
   auto getExports = [](SymbolTable &symtab,
                        std::vector<COFFShortExport> &exports) {
-    for (Export &e1 : symtab.exports) {
+    // A member that imports by name carries a hint rather than an ordinal: the
+    // export's index in the export name table, whose order fixupExports has
+    // set. An EXPORTAS alias imports the name, and so the hint, of the export
+    // it repeats.
+    StringMap<uint16_t> hints;
+    for (Export &e1 : concat<Export>(symtab.exports, symtab.exportAsAliases)) {
       COFFShortExport e2;
       e2.Name = std::string(e1.name);
       e2.SymbolName = std::string(e1.symbolName);
       e2.ExtName = std::string(e1.extName);
       e2.ExportAs = std::string(e1.exportAs);
       e2.ImportName = std::string(e1.importName);
-      e2.Ordinal = e1.ordinal;
+      e2.Ordinal =
+          e1.noname
+              ? e1.ordinal
+              : hints.try_emplace(e1.exportName, hints.size()).first->second;
       e2.Noname = e1.noname;
       e2.Data = e1.data;
       e2.Private = e1.isPrivate;
       e2.Constant = e1.constant;
+      // An instance that the image passes on is imported from the DLL that
+      // keeps it, as the library that this link read imports it.
+      if (e1.owner) {
+        e2.DLLName = e1.owner->dllName;
+        e2.Noname = e1.owner->externalName.empty();
+        if (e1.owner->externalName != e1.name)
+          e2.ExportAs = std::string(e1.owner->externalName);
+        e2.Ordinal = e1.owner->hdr->OrdinalHint;
+      }
       exports.push_back(e2);
     }
   };
@@ -1237,9 +1191,55 @@ void LinkerDriver::createImportLibrary(bool asLib) {
   std::string libName = getImportName(asLib);
   std::string path = getImplibPath();
 
+  // The library states the image and those loaded with it, each with the
+  // images it imports from and what it keeps of the entities that images
+  // share, so that a link which reads it sees them for images whose own
+  // libraries it does not read. They are a member that no link loads: an
+  // object of one section, which holds the records, and one absolute symbol,
+  // which the library's index lists.
+  SmallString<0> payload;
+  if (ctx.self) {
+    // The groups: the images, each naming those it imports from by their
+    // places in the list; the overridable defaults that the link knows of,
+    // its own and those the libraries it read state, so that a link which
+    // reads only this library knows every slot; and the KCFI types that the
+    // image's code range holds, by which the thunks of an image that imports
+    // it choose the ranges they test.
+    uint64_t kinds[] = {LinkRecordImages, LinkRecordOverrides,
+                        LinkRecordImageCode};
+    SmallString<0> groups[3];
+    raw_svector_ostream imagesOS(groups[0]), overridesOS(groups[1]),
+        codeOS(groups[2]);
+    std::vector<COFFLinkImage> images;
+    for (const LoadedImage *image : ctx.loaded) {
+      images.push_back(image->stated);
+      for (auto import : image->imports)
+        images.back().Imports.push_back(import.getPointer()->order * 2 +
+                                        import.getInt());
+    }
+    writeCOFFLinkImages(imagesOS, images);
+    // A default that the DLL defines but does not export is none that
+    // another image replaces.
+    DenseSet<Symbol *> exported;
+    for (Export &e : ctx.symtab.exports)
+      exported.insert(e.sym);
+    COFFLinkOverrides overrides = ctx.symtab.overrides;
+    for (COFFLinkOverrides::Default &d : overrides.Slots)
+      if (Symbol *s = d.Name.empty() ? nullptr : ctx.symtab.find(d.Name);
+          isa_and_nonnull<DefinedRegular>(s) && !exported.contains(s))
+        d = {};
+    writeCOFFLinkOverrides(overridesOS, overrides);
+    writeCOFFLinkImageCode(codeOS, ctx.codeTypes);
+    raw_svector_ostream os(payload);
+    encodeLinkRecordsHeader(os, 0);
+    for (auto [kind, group] : zip_equal(kinds, groups))
+      if (!group.empty())
+        encodeLinkRecordGroup(os, kind, group);
+  }
+
   if (!ctx.config.incremental) {
     checkError(writeImportLibrary(libName, path, exports, ctx.config.machine,
-                                  ctx.config.mingw, nativeExports));
+                                  ctx.config.mingw, nativeExports, payload));
     return;
   }
 
@@ -1249,7 +1249,7 @@ void LinkerDriver::createImportLibrary(bool asLib) {
       path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
   if (!oldBuf) {
     checkError(writeImportLibrary(libName, path, exports, ctx.config.machine,
-                                  ctx.config.mingw, nativeExports));
+                                  ctx.config.mingw, nativeExports, payload));
     return;
   }
 
@@ -1261,7 +1261,7 @@ void LinkerDriver::createImportLibrary(bool asLib) {
 
   if (Error e =
           writeImportLibrary(libName, tmpName, exports, ctx.config.machine,
-                             ctx.config.mingw, nativeExports)) {
+                             ctx.config.mingw, nativeExports, payload)) {
     checkError(std::move(e));
     return;
   }
@@ -1420,6 +1420,21 @@ static void markAddrsig(Symbol *s) {
       c->keepUnique = true;
 }
 
+// The address of a function that another image provides is significant
+// where an object may take it: one that the object's table of
+// address-significant symbols lists, or else its table of address-taken
+// functions, and any that an object with neither refers to; and one whose
+// import's entry another producer's object lists as address-taken. A typed
+// object's table of functions holds those whose address is not significant
+// too, and so says nothing.
+static void markTaken(Symbol *s) {
+  auto *imp = dyn_cast_or_null<DefinedImportData>(s);
+  if (auto *thunk = dyn_cast_or_null<DefinedImportThunk>(s))
+    imp = thunk->wrappedSym;
+  if (imp)
+    imp->file->addressTaken = true;
+}
+
 static void findKeepUniqueSections(COFFLinkerContext &ctx) {
   llvm::TimeTraceScope timeScope("Find keep unique sections");
 
@@ -1435,28 +1450,30 @@ static void findKeepUniqueSections(COFFLinkerContext &ctx) {
   for (ObjFile *obj : ctx.objFileInstances) {
     ArrayRef<Symbol *> syms = obj->getSymbols();
     if (obj->addrsigSec) {
-      ArrayRef<uint8_t> contents;
-      cantFail(
-          obj->getCOFFObj()->getSectionContents(obj->addrsigSec, contents));
-      const uint8_t *cur = contents.begin();
-      while (cur != contents.end()) {
-        unsigned size;
-        const char *err = nullptr;
-        uint64_t symIndex = decodeULEB128(cur, &size, contents.end(), &err);
-        if (err)
-          Fatal(ctx) << toString(obj)
-                     << ": could not decode addrsig section: " << err;
-        if (symIndex >= syms.size())
-          Fatal(ctx) << toString(obj)
-                     << ": invalid symbol index in addrsig section";
-        markAddrsig(syms[symIndex]);
-        cur += size;
+      for (Symbol *s : obj->getAddrsigSymbols()) {
+        markAddrsig(s);
+        markTaken(s);
       }
     } else {
       // If an object file does not have an address-significance table,
       // conservatively mark all of its symbols as address-significant.
-      for (Symbol *s : syms)
+      bool taken = obj->typed || obj->getGuardFidChunks().empty();
+      for (Symbol *s : syms) {
         markAddrsig(s);
+        if (taken)
+          markTaken(s);
+      }
+    }
+    if (obj->typed)
+      continue;
+    // Beside typed objects, what another producer's guard tables list keeps
+    // its own code as well.
+    SmallVector<SectionChunk *, 2> lists(obj->getGuardIATChunks());
+    llvm::append_range(lists, obj->getGuardFidChunks());
+    for (Symbol *s : obj->getListedSymbols(lists)) {
+      if (ctx.typedImage)
+        markAddrsig(s);
+      markTaken(s);
     }
   }
 }
@@ -1615,57 +1632,163 @@ void LinkerDriver::pullArm64ECIcallHelper() {
         ctx.symtab.addGCRoot("__icall_helper_arm64ec");
 }
 
-// In MinGW, if no symbols are chosen to be exported, then all symbols are
-// automatically exported by default. This behavior can be forced by the
-// -export-all-symbols option, so that it happens even when exports are
-// explicitly specified. The automatic behavior can be disabled using the
-// -exclude-all-symbols option, so that lld-link behaves like link.exe rather
-// than MinGW in the case that nothing is explicitly exported.
-void LinkerDriver::maybeExportMinGWSymbols(const opt::InputArgList &args) {
-  if (!args.hasArg(OPT_export_all_symbols)) {
-    if (!ctx.config.dll)
-      return;
+// Returns the pattern with no wildcard that gives a symbol its version, the
+// earlier of the plain one and the extern "C++" one. A script names symbols as
+// the source does, so name loses the underscore that x86 adds to it.
+LinkerDriver::ScriptName *LinkerDriver::findScriptName(StringRef &name) {
+  if (ctx.config.machine == I386)
+    name.consume_front("_");
+  if (versionDefinitions.empty())
+    return nullptr;
+  auto it = scriptNames[0].find(CachedHashStringRef(name));
+  ScriptName *found = it == scriptNames[0].end() ? nullptr : &it->second;
+  if (scriptNames[1].empty())
+    return found;
+  it = scriptNames[1].find(CachedHashStringRef(demangleForVersion(name)));
+  if (it != scriptNames[1].end() && (!found || it->second.order < found->order))
+    found = &it->second;
+  return found;
+}
 
-    if (ctx.symtab.hadExplicitExports ||
-        (ctx.config.machine == ARM64X && ctx.hybridSymtab->hadExplicitExports))
-      return;
-    if (args.hasArg(OPT_exclude_all_symbols))
-      return;
-  }
+uint16_t LinkerDriver::versionOf(StringRef name) {
+  if (ScriptName *n = findScriptName(name))
+    return n->id;
+  return scriptWildcards.match(name).value_or(ELF::VER_NDX_GLOBAL);
+}
+
+bool LinkerDriver::isListed(StringRef name) {
+  ScriptName *n = findScriptName(name);
+  return (n && n->id != ELF::VER_NDX_LOCAL) ||
+         (!listedNames.empty() &&
+          listedNames.contains(CachedHashStringRef(name))) ||
+         listedPatterns.match(name);
+}
+
+bool LinkerDriver::admitExport(SymbolTable &symtab, Export &e) {
+  uint16_t version = versionOf(e.name);
+  if (version == ELF::VER_NDX_LOCAL)
+    return false;
+  // The version in a symbol's own name comes first, as on ELF.
+  if (version == ELF::VER_NDX_GLOBAL || !e.exportAs.empty() ||
+      e.name.contains('@'))
+    return true;
+  symtab.exports.push_back(e);
+  symtab.exports.back().isPrivate = true;
+  e.exportAs = saver().save(e.name + "@" + versionDefinitions[version].name);
+  return true;
+}
+
+Export *LinkerDriver::addExport(SymbolTable &symtab, StringRef name,
+                                Symbol *sym, ExportSource source) {
+  Export e;
+  e.name = name;
+  e.sym = sym;
+  e.source = source;
+  auto *def = dyn_cast<Defined>(sym);
+  if (Chunk *c = def ? def->getChunk() : nullptr)
+    e.data = !(c->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE);
+  if (!admitExport(symtab, e))
+    return nullptr;
+  sym->isExported = true;
+  symtab.exports.push_back(e);
+  return &symtab.exports.back();
+}
+
+// Exports what the symbols themselves state, beside what an option, a
+// module-definition file or a directive does. In MinGW, if no symbols are
+// chosen to be exported, then all symbols are automatically exported by
+// default. This behavior can be forced by the -export-all-symbols option, so
+// that it happens even when exports are explicitly specified. The automatic
+// behavior can be disabled using the -exclude-all-symbols option, so that
+// lld-link behaves like link.exe rather than MinGW in the case that nothing is
+// explicitly exported.
+//
+// A definition of a typed object or of bitcode is exported by ELF's rule for
+// a dynamic symbol table instead: where it is not hidden and the source marks
+// it, a dynamic list or a script's global names it or, under
+// --export-dynamic, it is not link-once. Called again, once LTO has compiled,
+// this decides afresh.
+void LinkerDriver::exportSymbols(const opt::InputArgList &args) {
+  bool all =
+      ctx.config.mingw && (args.hasArg(OPT_export_all_symbols) ||
+                           (ctx.config.dll && !ctx.symtab.hadExplicitExports &&
+                            !(ctx.config.machine == ARM64X &&
+                              ctx.hybridSymtab->hadExplicitExports) &&
+                            !args.hasArg(OPT_exclude_all_symbols)));
 
   ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
-    AutoExporter exporter(symtab, excludedSymbols);
+    llvm::erase_if(symtab.exports, [](const Export &e) {
+      if (e.source < ExportSource::ExportAll)
+        return false;
+      e.sym->isExported = false;
+      return true;
+    });
 
-    for (auto *arg : args.filtered(OPT_wholearchive_file))
-      if (std::optional<StringRef> path = findLib(arg->getValue()))
-        exporter.addWholeArchive(*path);
+    std::optional<AutoExporter> exporter;
+    if (all) {
+      exporter.emplace(symtab, excludedSymbols);
+      for (auto *arg : args.filtered(OPT_wholearchive_file))
+        if (std::optional<StringRef> path = findLib(arg->getValue()))
+          exporter->addWholeArchive(*path);
 
-    for (auto *arg : args.filtered(OPT_exclude_symbols)) {
-      SmallVector<StringRef, 2> vec;
-      StringRef(arg->getValue()).split(vec, ',');
-      for (StringRef sym : vec)
-        exporter.addExcludedSymbol(symtab.mangle(sym));
+      for (auto *arg : args.filtered(OPT_exclude_symbols)) {
+        SmallVector<StringRef, 2> vec;
+        StringRef(arg->getValue()).split(vec, ',');
+        for (StringRef sym : vec)
+          exporter->addExcludedSymbol(symtab.mangle(sym));
+      }
     }
 
     symtab.forEachSymbol([&](Symbol *s) {
+      uint16_t bits = s->visibility << 8;
+      uint16_t visibility = getSymbolVisibility(bits);
+      InputFile *file = s->getFile();
+      // A reference compiled as hidden or protected names what the image
+      // defines, and no import serves it. Only a typed input states a
+      // visibility, and a typed image decides last once LTO has compiled.
+      if (ltoCompilationDone && visibility != SymbolVisibilityDefault &&
+          (isa<DefinedImportThunk>(s) || isa<DefinedImportData>(s)))
+        Err(ctx) << s << " is declared "
+                 << (visibility == SymbolVisibilityHidden ? "hidden"
+                                                          : "protected")
+                 << ", so this image must define it, but only "
+                 << toString(file) << " does";
+
       auto *def = dyn_cast<Defined>(s);
-      if (!exporter.shouldExport(def))
+      ExportSource source = ExportSource::ExportAll;
+      if (file && file->typed) {
+        // An absolute symbol has no place in the image to export.
+        if (!isa<DefinedCOFF>(s) || visibility == SymbolVisibilityHidden ||
+            !((bits & SymbolExported) ||
+              (ctx.config.exportDynamic && !(bits & SymbolLinkOnce)) ||
+              isListed(s->getName())))
+          return;
+        // A thread-local variable is reached through its record, which the
+        // image exports in its place; with no record nothing reaches it from
+        // another image.
+        auto *reg = dyn_cast<DefinedRegular>(s);
+        if (Symbol *record = symtab.getAux(s).record)
+          def = cast<Defined>(record);
+        else if (reg && isa<ObjFile>(file) && isTlsChunk(reg->getChunk()))
+          return;
+        // What an option or the name itself already exports, no mark adds
+        // to.
+        if (def->isExported)
+          return;
+        source = ExportSource::Symbol;
+      } else if (!all || !exporter->shouldExport(def)) {
+        return;
+      }
+      if (ctx.config.excludedLibs.contains(file->parentName) ||
+          !addExport(symtab, def->getName(), def, source))
         return;
 
+      // What the image exports stays in it, and LTO keeps it.
       if (!def->isGCRoot) {
         def->isGCRoot = true;
         ctx.config.gcroot.push_back(def);
       }
-
-      Export e;
-      e.name = def->getName();
-      e.sym = def;
-      e.source = ExportSource::ExportAll;
-      if (Chunk *c = def->getChunk())
-        if (!(c->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE))
-          e.data = true;
-      s->isUsedInRegularObj = true;
-      symtab.exports.push_back(e);
+      def->isUsedInRegularObj = true;
     });
   });
 }
@@ -1824,6 +1947,105 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /lldmingw early, since it can potentially affect how other
   // options are handled.
   config->mingw = args.hasArg(OPT_lldmingw);
+
+  config->exportDynamic = args.hasArg(OPT_export_dynamic);
+  // Whether another image's instance of a vague entity may stand for the
+  // image's own is asked as an import library's members are read.
+  if (auto *arg = args.getLastArg(
+          OPT_Bno_symbolic, OPT_Bsymbolic_non_weak_functions,
+          OPT_Bsymbolic_functions, OPT_Bsymbolic_non_weak, OPT_Bsymbolic))
+    config->bsymbolic = getBsymbolicKind(arg->getOption().getName());
+  // A dynamic list binds what it does not name, as on ELF.
+  if (args.hasArg(OPT_dynamic_list))
+    config->bsymbolic = BsymbolicKind::All;
+  for (auto *arg : args.filtered(OPT_delayload))
+    config->delayLoads.insert(StringRef(arg->getValue()).lower());
+  config->functionOverride = args.hasArg(OPT_funcoverride);
+  for (auto *arg : args.filtered(OPT_funcoverridedisablefunc))
+    for (StringRef name : llvm::split(arg->getValue(), ','))
+      config->disabledFunctionOverrides.insert(name);
+  if (args.hasArg(OPT_funcoverrideemitcand))
+    Warn(ctx) << "/funcoverrideemitcand is ignored: the image as linked "
+                 "branches to each function's default body, and Windows "
+                 "writes the body it selects";
+  for (auto *arg : args.filtered(OPT_ignore_offers))
+    config->ignoredOffers.insert(StringRef(arg->getValue()).lower());
+  for (auto *arg : args.filtered(OPT_ignore_function_address_equality,
+                                 OPT_ignore_function_address_equality_all))
+    config->ignoreFunctionAddressEquality.insert(
+        StringRef(arg->getNumValues() ? arg->getValue() : "").lower());
+  for (auto *arg : args.filtered(OPT_allow_vague_duplicate)) {
+    StringRef a = arg->getValue();
+    config->allowedDuplicates.push_back(
+        a.starts_with("@") ? saver().save(a.lower()) : a);
+  }
+  config->offersBaseline = args.getLastArgValue(OPT_offers_baseline);
+  config->offersEpoch = args.hasArg(OPT_offers_epoch);
+  // The last of -unresolved-host-imports, --no-undefined and -z defs decides.
+  for (auto *arg :
+       args.filtered(OPT_unresolved_host_imports, OPT_no_undefined, OPT_z)) {
+    if (arg->getOption().matches(OPT_z) && arg->getValue() != StringRef("defs"))
+      Warn(ctx) << "unknown -z value: " << arg->getValue();
+    else
+      config->unresolvedHostImports =
+          arg->getOption().matches(OPT_unresolved_host_imports);
+  }
+  // The archives whose symbols are no part of the image's interface, and the
+  // version scripts and dynamic lists, are known before any input is read,
+  // since an object's directives export as it is read. The scripts and lists
+  // are ELF's, read with its parser; COFF asks them of each name as an export
+  // is stated, where ELF gives each pattern's version to the symbols it finds
+  // once all are known.
+  SmallVector<SymbolVersion, 0> listed;
+  for (auto *arg : args.filtered(OPT_version_script, OPT_dynamic_list,
+                                 OPT_export_dynamic_symbol,
+                                 OPT_export_dynamic_symbol_list)) {
+    StringRef path = arg->getValue();
+    if (arg->getOption().matches(OPT_export_dynamic_symbol)) {
+      listed.push_back({path, /*isExternCpp=*/false, hasWildcard(path)});
+      continue;
+    }
+    bool isScript = arg->getOption().matches(OPT_version_script);
+    if (isScript && versionDefinitions.empty()) {
+      versionDefinitions.push_back({"local", ELF::VER_NDX_LOCAL, {}, {}});
+      versionDefinitions.push_back({"global", ELF::VER_NDX_GLOBAL, {}, {}});
+    }
+    std::unique_ptr<MemoryBuffer> mb =
+        CHECK(MemoryBuffer::getFile(path), "could not open " + path);
+    VersionScriptParser parser(ctx, takeBuffer(std::move(mb)),
+                               /*isUnderSysroot=*/false, versionDefinitions);
+    if (isScript)
+      parser.readVersionScript();
+    else
+      parser.readDynamicList(listed);
+  }
+  for (const SymbolVersion &pat : listed) {
+    if (pat.hasWildcard || pat.isExternCpp)
+      listedPatterns.add(pat, ELF::VER_NDX_GLOBAL);
+    else
+      listedNames.insert(CachedHashStringRef(pat.name));
+  }
+
+  // A name keeps the first version given to it, the globals of a node before
+  // its locals.
+  uint32_t order = 0;
+  for (const VersionDefinition &v : versionDefinitions) {
+    for (auto [i, pat] : enumerate(concat<const SymbolVersion>(
+             v.nonLocalPatterns, v.localPatterns))) {
+      uint16_t id = i < v.nonLocalPatterns.size() ? v.id : ELF::VER_NDX_LOCAL;
+      if (pat.hasWildcard)
+        continue;
+      auto [it, inserted] = scriptNames[pat.isExternCpp].try_emplace(
+          CachedHashStringRef(pat.name), ScriptName{order++, id});
+      if (!inserted && it->second.id != id)
+        Warn(ctx) << "attempt to reassign symbol '" << pat.name << "' of "
+                  << getVersionName(versionDefinitions, it->second.id) << " to "
+                  << getVersionName(versionDefinitions, id);
+    }
+  }
+  if (!versionDefinitions.empty())
+    scriptWildcards = VersionPatternMatcher(ctx, versionDefinitions);
+  config->excludedLibs = args::getExcludeLibs(args, OPT_exclude_libs);
   if (config->mingw)
     ctx.e.errorLimitExceededMsg = "too many errors emitted, stopping now"
                                   " (use --error-limit=0 to see all errors)";
@@ -2393,6 +2615,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle miscellaneous boolean flags.
   config->ltoPGOWarnMismatch = args.hasFlag(OPT_lto_pgo_warn_mismatch,
                                             OPT_lto_pgo_warn_mismatch_no, true);
+  config->ltoWholeProgramVisibility =
+      args.hasFlag(OPT_lto_whole_program_visibility,
+                   OPT_lto_whole_program_visibility_no, false);
+  config->ltoValidateAllVtablesHaveTypeInfos =
+      args.hasFlag(OPT_lto_validate_all_vtables_have_type_infos,
+                   OPT_lto_validate_all_vtables_have_type_infos_no, false);
   config->allowBind = args.hasFlag(OPT_allowbind, OPT_allowbind_no, true);
   config->allowIsolation =
       args.hasFlag(OPT_allowisolation, OPT_allowisolation_no, true);
@@ -2420,8 +2648,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       args.hasFlag(OPT_auto_import, OPT_auto_import_no, config->mingw);
   config->pseudoRelocs = args.hasFlag(
       OPT_runtime_pseudo_reloc, OPT_runtime_pseudo_reloc_no, config->mingw);
-  config->callGraphProfileSort = args.hasFlag(
-      OPT_call_graph_profile_sort, OPT_call_graph_profile_sort_no, true);
   config->stdcallFixup =
       args.hasFlag(OPT_stdcall_fixup, OPT_stdcall_fixup_no, config->mingw);
   config->warnStdcallFixup = !args.hasArg(OPT_stdcall_fixup);
@@ -2584,21 +2810,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   for (auto *arg : args.filtered(OPT_functionpadmin, OPT_functionpadmin_opt))
     parseFunctionPadMin(arg);
 
-  // Handle /coffsecttopdbstrm
-  for (auto *arg : args.filtered(OPT_coffsecttopdbstrm))
-    parseSectionStream(arg->getValue());
-
-  // Handle /icfsection
-  for (auto *arg : args.filtered(OPT_icfsection))
-    config->icfSections.insert(arg->getValue());
-
-  // Handle /includecoffsection
-  for (auto *arg : args.filtered(OPT_includecoffsection))
-    config->includeCoffSections.insert(arg->getValue());
-
-  // Handle /nofunctionpadsection
-  for (auto *arg : args.filtered(OPT_nofunctionpadsection))
-    config->noFunctionPadSections.insert(arg->getValue());
+  // Handle /coffsecttopdbstrm, /didatownsection, /icfsection,
+  // /includecoffsection and /nofunctionpadsection
+  for (auto *arg :
+       args.filtered(OPT_coffsecttopdbstrm, OPT_didatownsection, OPT_icfsection,
+                     OPT_includecoffsection, OPT_nofunctionpadsection))
+    parseSectionOption(arg);
 
   // MS link.exe compatibility, at least 6 bytes of function padding is
   // required if hotpatchable
@@ -2697,7 +2914,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     } else if (!symtab.entry && !config->noEntry) {
       if (args.hasArg(OPT_dll)) {
         StringRef s = DllDefaultEntryPoint(config->machine, config->mingw);
-        symtab.entry = symtab.addGCRoot(s, true);
+        // A typed DLL starts at an entry of its own, or has none where its
+        // link defines none.
+        Symbol *sym = symtab.find(s);
+        auto *lazy = dyn_cast_or_null<LazyArchive>(sym);
+        if (ctx.typedImage &&
+            (lazy ? identify_magic(lazy->getMemberBuffer().getBuffer()) ==
+                        file_magic::coff_import_library
+                  : !isa_and_nonnull<DefinedRegular, LazyObject>(sym)))
+          config->noEntry = true;
+        else
+          symtab.entry = symtab.addGCRoot(s, true);
       } else if (config->driverWdm) {
         // /driver:wdm implies /entry:_NtProcessStartup
         symtab.entry =
@@ -2717,8 +2944,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /delayload
   {
     llvm::TimeTraceScope timeScope("Delay load");
-    for (auto *arg : args.filtered(OPT_delayload)) {
-      config->delayLoads.insert(StringRef(arg->getValue()).lower());
+    if (!config->delayLoads.empty()) {
       ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
         if (symtab.machine == I386) {
           symtab.delayLoadHelper = symtab.addGCRoot("___delayLoadHelper2@8");
@@ -2726,9 +2952,23 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
           symtab.delayLoadHelper = symtab.addGCRoot("__delayLoadHelper2", true);
         }
       });
+      // The runtime binds the words that hold a delay-loaded DLL's own
+      // address of a function; a library that offers it is asked for it. Code
+      // that observes that address first calls the runtime's routine, through
+      // an x86-64 image's own stub that hands it the DLL's list.
+      if (config->machine == AMD64 || config->machine == ARM64)
+        ctx.symtab.delayResolve =
+            ctx.symtab.addUndefined("__llvm_delay_ensure");
     }
-    if (args.hasArg(OPT_didatownsection))
-      config->didatOwnSection = true;
+    for (auto *arg : args.filtered(OPT_delay)) {
+      StringRef s = arg->getValue();
+      if (s.equals_insensitive("unload"))
+        config->delayUnload = true;
+      else if (s.consume_front_insensitive("nocanonical:") && !s.empty())
+        config->delayNoCanonical.insert(s.lower());
+      else if (!s.equals_insensitive("nobind"))
+        Err(ctx) << "/delay: invalid argument: " << arg->getValue();
+    }
     config->noOptDidat = args.hasArg(OPT_nooptdidat);
   }
 
@@ -2861,6 +3101,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // converge.
   {
     llvm::TimeTraceScope timeScope("Add unresolved symbols");
+    bool more;
     do {
       ctx.forEachSymtab([&](SymbolTable &symtab) {
         // Windows specific -- if entry point is not found,
@@ -2868,14 +3109,52 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         if (symtab.entry)
           symtab.mangleMaybe(symtab.entry);
 
+        // An export of a thread-local of the loader's template, under
+        // link.exe's /experimental:tlsDllInterface, is of its offset in the
+        // template, __tls_offset_X, with the index and the function that
+        // reads it, which an importer's access reads.
+        for (size_t i = 0, n = symtab.exports.size(); i != n; ++i) {
+          if (!symtab.exports[i].threadData)
+            continue;
+          Export &e = symtab.exports[i];
+          e.threadData = false;
+          auto *offset =
+              make<Blob>(ctx, ".rdata",
+                         IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                         SmallVector<uint8_t, 4>(4), 4);
+          Symbol *x = symtab.addGCRoot(e.name);
+          offset->fixups.push_back(
+              {0,
+               uint16_t(config->machine == ARM64 ? IMAGE_REL_ARM64_SECREL
+                                                 : IMAGE_REL_AMD64_SECREL),
+               x});
+          ctx.blobs.push_back(offset);
+          e.name = saver().save("__tls_offset_" + e.name);
+          e.data = true;
+          symtab.addSynthetic(e.name, offset);
+          Export index, get;
+          index.source = get.source = e.source;
+          symtab.threadData.push_back(x);
+          if (symtab.threadData.size() != 1)
+            continue;
+          index.name = "_tls_index";
+          index.data = true;
+          get.name = "__safe_get_tls_index";
+          get.exportAs = "__tls_safe_get_tls_index";
+          symtab.exports.push_back(index);
+          symtab.exports.push_back(get);
+        }
+
         // Windows specific -- Make sure we resolve all dllexported symbols.
         for (Export &e : symtab.exports) {
           if (!e.forwardTo.empty())
             continue;
           e.sym = symtab.addGCRoot(e.name, !e.data);
+          e.sym->isExported = true;
           if (e.source != ExportSource::Directives)
             e.symbolName = symtab.mangleMaybe(e.sym);
         }
+        symtab.addNamedExports();
 
         symtab.resolveAlternateNames();
       });
@@ -2898,6 +3177,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         if (symtab.findUnderscore("_load_config_used"))
           symtab.addGCRoot(symtab.mangle("_load_config_used"));
 
+        // A typed image may hold words that only it can compute, which the
+        // runtime's entry writes from a list the link gives it before it
+        // runs the entry the image was linked with; a library that offers
+        // that entry is asked for it.
+        if (ctx.typedImage && !symtab.fill &&
+            (config->machine == AMD64 || config->machine == ARM64)) {
+          symtab.fill = symtab.addUndefined(config->dll ? "__llvm_fill_dll"
+                                                        : "__llvm_fill_exe");
+          symtab.addSynthetic("__llvm_fill_list", nullptr);
+          symtab.addSynthetic("__llvm_fill_target", nullptr);
+        }
+
         if (args.hasArg(OPT_include_optional)) {
           // Handle /includeoptional
           for (auto *arg : args.filtered(OPT_include_optional))
@@ -2905,7 +3196,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
               symtab.addGCRoot(arg->getValue());
         }
       });
-    } while (run());
+      more = run();
+      // Once the ordinary loads have settled, so that an import library
+      // offering __imp_X keeps precedence, a typed object loads the partners
+      // of its references to X and __imp_X.
+      if (!more && ctx.typedImage)
+        ctx.forEachSymtab(
+            [&](SymbolTable &symtab) { more |= symtab.loadMinGWSymbols(); });
+    } while (more);
   }
 
   // Handle /includeglob
@@ -2915,9 +3213,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Create wrapped symbols for -wrap option.
   ctx.forEachSymtab([&](SymbolTable &symtab) {
-    addWrappedSymbols(symtab, args);
-    // Load more object files that might be needed for wrapped symbols.
-    if (!symtab.wrapped.empty())
+    // Load more object files that might be needed for wrapped symbols. They
+    // may refer to a symbol whose wrap waits for a reference.
+    while (addWrappedSymbols(symtab, args))
       while (run())
         ;
   });
@@ -2950,8 +3248,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // At this point, we should not have any symbols that cannot be resolved.
   // If we are going to do codegen for link-time optimization, check for
   // unresolvable symbols first, so we don't spend time generating code that
-  // will fail to link anyway.
-  if (!config->forceUnresolved)
+  // will fail to link anyway. What a DLL may import from the executable that
+  // loads it is not unresolvable.
+  if (!config->forceUnresolved &&
+      !(config->unresolvedHostImports && config->dll))
     ctx.forEachSymtab([](SymbolTable &symtab) {
       if (!symtab.bitcodeFileInstances.empty())
         symtab.reportUnresolvable();
@@ -2962,17 +3262,56 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   ctx.forEachSymtab([](SymbolTable &symtab) {
     symtab.hadExplicitExports = !symtab.exports.empty();
   });
-  if (config->mingw) {
-    // In MinGW, all symbols are automatically exported if no symbols
-    // are chosen to be exported.
-    maybeExportMinGWSymbols(args);
-  }
+  // LTO is told what the image exports and which definitions are final in
+  // it, which follows from who provides each name.
+  bool lto =
+      !ctx.symtab.bitcodeFileInstances.empty() ||
+      (ctx.hybridSymtab && !ctx.hybridSymtab->bitcodeFileInstances.empty());
+  if (config->mingw || (lto && ctx.typedImage))
+    exportSymbols(args);
+  if (lto)
+    bindNames(ctx);
 
   // Do LTO by compiling bitcode input files to a set of native COFF files then
   // link those files (unless -thinlto-index-only was given, in which case we
   // resolve symbols and write indices, but don't generate native code or link).
   ltoCompilationDone = true;
+  // Whole program visibility is safe where each vtable defined outside the
+  // bitcode, by a native object or another image, has a type info, as on ELF.
+  if (config->ltoValidateAllVtablesHaveTypeInfos) {
+    VtableTypeInfoCheck typeInfos;
+    for (ObjFile *f : ctx.objFileInstances)
+      for (SymbolRef s : f->getCOFFObj()->symbols())
+        if (COFFSymbolRef sym = f->getCOFFObj()->getCOFFSymbol(s);
+            sym.isExternal() && !sym.isUndefined())
+          typeInfos.addSymbol(check(f->getCOFFObj()->getSymbolName(sym)));
+    for (ImportFile *f : ctx.importFileInstances)
+      if (f->impSym)
+        typeInfos.addSymbol(f->impSym->getName().drop_front(strlen("__imp_")));
+    config->ltoAllVtablesHaveTypeInfos =
+        typeInfos.run(ctx, args::getStrings(args, OPT_lto_known_safe_vtables));
+  }
+  size_t numObjFiles = ctx.objFileInstances.size();
   ctx.forEachSymtab([](SymbolTable &symtab) { symtab.compileBitcodeFiles(); });
+  // The directives of LTO's objects repeat the bitcode's, which were read,
+  // but for the functions that code generation suppresses as call targets
+  // and the thread-local model that it states; nothing else in them is read.
+  for (ObjFile *file : ArrayRef(ctx.objFileInstances).drop_front(numObjFiles)) {
+    SmallVector<const char *, 16> tokens;
+    cl::TokenizeWindowsCommandLine(file->getDirectives(), saver(), tokens);
+    unsigned missingIndex, missingCount;
+    opt::InputArgList d =
+        ctx.optTable.ParseArgs(tokens, missingIndex, missingCount);
+    for (auto *arg : d.filtered(OPT_guardsym))
+      if (llvm::none_of(guardSyms, [&](const auto &g) {
+            return g.first == arg->getValue();
+          }))
+        guardSyms.push_back({arg->getValue(), file});
+    for (auto *arg : d.filtered(OPT_failifmismatch))
+      checkFailIfMismatch(arg->getValue(), file);
+  }
+  for (auto *arg : args.filtered(OPT_guardsym))
+    addGuardSym(arg->getValue(), nullptr);
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     if (Defined *d =
@@ -2988,8 +3327,31 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     return;
 
   // If we generated native object files from bitcode files, this resolves
-  // references to the symbols we use from them.
-  run();
+  // references to the symbols we use from them. A library call that LTO made
+  // may ask for a partner, whose member may ask for another, or export what
+  // it defines.
+  bool more;
+  do {
+    run();
+    more = false;
+    for (Export &e : ctx.symtab.exports)
+      if (!e.sym && e.forwardTo.empty()) {
+        e.sym = ctx.symtab.addGCRoot(e.name, !e.data);
+        e.sym->isExported = more = true;
+      }
+    if (!more && ctx.typedImage)
+      ctx.forEachSymtab(
+          [&](SymbolTable &symtab) { more |= symtab.loadMinGWSymbols(); });
+  } while (more);
+
+  // A definition that replaced an import's thunk, in whatever order the two
+  // were loaded, takes the import's pointer too.
+  for (ImportFile *file : ctx.importFileInstances)
+    if (file->yieldsToDefinition(file->impSym)) {
+      replaceSymbol<Undefined>(file->impSym, file->impSym->getName());
+      file->impSym = nullptr;
+      file->live = file->referenced = false;
+    }
 
   // Apply symbol renames for -wrap.
   ctx.forEachSymtab([](SymbolTable &symtab) {
@@ -3005,10 +3367,24 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     ctx.forEachSymtab(
         [](SymbolTable &symtab) { symtab.addStartStopSymbols(); });
 
+  makeNamedDelayGates(ctx);
+
+  // The code range of an image with typed objects is the link's, which the
+  // writer defines once it knows what the image holds.
+  if (ctx.typedImage)
+    for (StringRef bound : {TypeName::CodeStart, TypeName::CodeEnd})
+      ctx.typeNames.push_back({ctx.symtab.addAbsolute(bound, 0), TypeName()});
+
   // Resolve remaining undefined symbols and warn about imported locals.
   std::vector<Undefined *> aliases;
-  ctx.forEachSymtab(
-      [&](SymbolTable &symtab) { symtab.resolveRemainingUndefines(aliases); });
+  ctx.forEachSymtab([&](SymbolTable &symtab) {
+    symtab.resolveRemainingUndefines(aliases);
+    // An image's entry is its own code, never another image's by import.
+    if (ctx.typedImage &&
+        isa_and_nonnull<DefinedImportThunk, DefinedImportData>(symtab.entry))
+      Err(ctx) << "entry point " << symtab.entry->getName()
+               << " is an import; an image's entry is its own";
+  });
 
   // Bind each SECTION-class symbol to the first section of its name in an
   // object of its object's name, as the members of an import library are.
@@ -3052,6 +3428,29 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     symtab.initializeLoadConfig();
   });
 
+  // Every name is resolved: who provides each, on which what a reference
+  // keeps alive and what its site becomes both rest. An export of a name
+  // that another DLL provides then forwards to it.
+  if (ctx.typedImage)
+    exportSymbols(args);
+  for (auto [name, file] : guardSyms)
+    addGuardSym(name, file);
+  bindNames(ctx);
+  bindDefaults(ctx);
+  bindChosenBodies(ctx);
+  bindCellCopies(ctx);
+  ctx.forEachActiveSymtab(
+      [](SymbolTable &symtab) { symtab.forwardImportedExports(); });
+
+  // The relocation scan decides the link's sites where a typed object states
+  // them or Windows selects a body, and on AArch64 where the link reads its
+  // own pointers or compilers' cells, whose loads every producer writes alike.
+  ctx.scanDecides =
+      !ctx.hybridSymtab && !isArm64EC(config->machine) &&
+      (ctx.typedImage || !ctx.selections.empty() ||
+       (config->machine == ARM64 &&
+        (ctx.pointerCells || !ctx.symtab.localImportChunks.empty())));
+
   // Identify unreferenced COMDAT sections.
   if (config->doGC) {
     if (config->mingw) {
@@ -3075,11 +3474,30 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
     markLive(ctx);
   }
+  // The form of the image's thread-locals follows from what is live, as
+  // does what the image keeps of the entities that images share, and the
+  // image's import library states both.
+  placeThreadLocals(ctx);
+  makeThreadLocalRecords(ctx);
+  showEntities(ctx);
+  joinEntities(ctx);
 
   ctx.symtab.initializeSameAddressThunks();
   for (auto alias : aliases) {
-    assert(alias->kind() == Symbol::UndefinedKind);
-    alias->resolveWeakAlias();
+    // A name that a loaded image provides was bound to it, and is no weak
+    // alias any more.
+    if (alias->kind() != Symbol::UndefinedKind)
+      continue;
+    Defined *d = alias->getDefinedWeakAlias();
+    if (!alias->resolveWeakAlias() || !alias->split)
+      continue;
+    // A copy of a default whose needs part ways stands for the default to
+    // each of them.
+    SymbolTable &symtab =
+        ctx.hybridSymtab && ctx.hybridSymtab->find(alias->getName()) == alias
+            ? *ctx.hybridSymtab
+            : ctx.symtab;
+    llvm::fill(symtab.symAux[alias].to, d);
   }
 
   if (config->mingw) {
@@ -3103,12 +3521,47 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Windows specific -- when we are creating a .dll file, we also
   // need to create a .lib file. In MinGW mode, we only do that when the
   // -implib option is given explicitly, for compatibility with GNU ld.
-  if (config->dll || !ctx.symtab.exports.empty() ||
-      (ctx.config.machine == ARM64X && !ctx.hybridSymtab->exports.empty())) {
+  bool hasExports =
+      config->dll || !ctx.symtab.exports.empty() ||
+      (ctx.config.machine == ARM64X && !ctx.hybridSymtab->exports.empty());
+  if (hasExports) {
     llvm::TimeTraceScope timeScope("Create .lib exports");
+    // A global name of a script that no export has names no definition,
+    // which is reported.
+    ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
+      for (const Export &e : symtab.exports) {
+        // A definition of f@V is what a node V says of f.
+        auto [name, version] = e.name.split('@');
+        if (ScriptName *n = findScriptName(name);
+            n && (version.empty() ||
+                  versionDefinitions[n->id].name == version.ltrim('@')))
+          n->exported = true;
+      }
+    });
+    for (const VersionDefinition &v : versionDefinitions)
+      for (const SymbolVersion &pat : v.nonLocalPatterns)
+        if (!pat.hasWildcard)
+          if (const ScriptName &n =
+                  scriptNames[pat.isExternCpp][CachedHashStringRef(pat.name)];
+              n.id == v.id && !n.exported)
+            Warn(ctx) << "version script assignment of '" << v.name
+                      << "' to symbol '" << pat.name
+                      << "' failed: symbol not exported";
+
+    // A DLL with typed objects exports the bounds of its code range, which
+    // the KCFI thunks of an image that imports it test. They import under
+    // names of the DLL's own, <bound>$<dll>, which an importer binds beside
+    // those of other DLLs.
+    if (config->dll && ctx.typedImage)
+      for (StringRef bound : {TypeName::CodeStart, TypeName::CodeEnd}) {
+        Export e;
+        e.sym = ctx.symtab.find(bound);
+        e.name = saver().save(bound + "$" + getImportName(/*asLib=*/false));
+        e.exportAs = bound;
+        e.data = true;
+        ctx.symtab.exports.push_back(e);
+      }
     ctx.forEachActiveSymtab([](SymbolTable &symtab) { symtab.fixupExports(); });
-    if (!config->noimplib && (!config->mingw || !config->implib.empty()))
-      createImportLibrary(/*asLib=*/false);
     ctx.forEachActiveSymtab(
         [](SymbolTable &symtab) { symtab.assignExportOrdinals(); });
   }
@@ -3156,15 +3609,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Windows specific -- Create an embedded or side-by-side manifest.
   // /manifestdependency: enables /manifest unless an explicit /manifest:no is
   // also passed.
-  if (config->manifest == Configuration::Embed) {
-    if (embeds)
-      takeManifestResources();
+  if (config->manifest == Configuration::Embed)
     addBuffer(createManifestRes(), InputOpt::None, false);
-  } else if (config->manifest == Configuration::SideBySide ||
-             (config->manifest == Configuration::Default &&
-              !config->manifestDependencies.empty())) {
+  else if (config->manifest == Configuration::SideBySide ||
+           (config->manifest == Configuration::Default &&
+            !config->manifestDependencies.empty()))
     createSideBySideManifest();
-  }
 
   // Handle /order. We want to do this at this moment because we
   // need a complete list of comdat sections to warn on nonexistent
@@ -3173,11 +3623,21 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     if (args.hasArg(OPT_call_graph_ordering_file))
       Err(ctx) << "/order and /call-graph-order-file may not be used together";
     parseOrderFile(arg->getValue());
-    config->callGraphProfileSort = false;
   }
 
-  // Handle /call-graph-ordering-file and /call-graph-profile-sort (default on).
-  if (config->callGraphProfileSort) {
+  // Handle /call-graph-ordering-file and /call-graph-profile-sort, ELF's
+  // cdsort by default in an image of typed objects and else hfsort, and no
+  // sort under /order.
+  StringRef sort = args.getLastArgValue(OPT_call_graph_profile_sort,
+                                        ctx.typedImage ? "cdsort" : "hfsort");
+  config->callGraphProfileSort = sort == "cdsort"   ? CGProfileSortKind::Cdsort
+                                 : sort == "hfsort" ? CGProfileSortKind::Hfsort
+                                                    : CGProfileSortKind::None;
+  if (sort != "cdsort" && sort != "hfsort" && sort != "none" && sort != "no")
+    Err(ctx) << "unknown /call-graph-profile-sort: value: " << sort;
+  if (args.hasArg(OPT_order))
+    config->callGraphProfileSort = CGProfileSortKind::None;
+  if (config->callGraphProfileSort != CGProfileSortKind::None) {
     llvm::TimeTraceScope timeScope("Call graph");
     if (auto *arg = args.getLastArg(OPT_call_graph_ordering_file))
       parseCallGraphFile(arg->getValue());
@@ -3192,14 +3652,28 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Needs to happen after the last call to addFile().
   convertResources();
 
-  // Identify identical COMDAT sections to merge them.
-  if (config->doICF != ICFLevel::None) {
+  // Identify identical COMDAT sections to merge them. A function whose
+  // address nothing takes may also lose the jump that is all of it, so an
+  // image with a typed object finds those functions whether it folds or not.
+  if (config->doICF != ICFLevel::None || ctx.typedImage)
     findKeepUniqueSections(ctx);
+  if (config->doICF != ICFLevel::None)
     doICF(ctx);
-  }
 
-  // Write the result.
+  // Decide what each relocation's site does, and make what the image must
+  // hold for the sites that reach a symbol through a cell or a stub.
+  if (scanRelocations(ctx))
+    provide(ctx);
+  nameImages(ctx);
+  if (errCount(ctx))
+    return;
+
+  // Write the result, and then the import library, whose records state what
+  // the layout decided.
   writeResult(ctx);
+  if (hasExports && !config->noimplib &&
+      (!config->mingw || !config->implib.empty()))
+    createImportLibrary(/*asLib=*/false);
   // LTO cleanup may create time trace events. Wait for it to complete before
   // writing the time trace data.
   ctx.forEachSymtab([](SymbolTable &symtab) { symtab.waitForLTOCleanup(); });

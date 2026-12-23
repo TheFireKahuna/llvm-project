@@ -115,13 +115,11 @@ struct Symbol {
     FB_format_specific,
     FB_unnamed_addr,
     FB_executable,
-    /// COFF-specific: what the symbol of a definition states in an object for
-    /// Windows Itanium or NT-POSIX, which tells a link whether an image
-    /// exports the definition: the flags of a COFF::SymbolVisibility.
-    FB_exported,
-    FB_linkonce,
-    FB_unique,
-    FB_named_export,
+    /// COFF-specific, 4 bits: what the symbol of a definition states in an
+    /// object for Windows Itanium or NT-POSIX, which tells a link whether an
+    /// image exports the definition: the COFF::SymbolDefinitionFlags, which
+    /// lie from bit 10 there.
+    FB_coff_definition,
   };
 };
 
@@ -227,10 +225,13 @@ struct Symbol {
   bool isFormatSpecific() const { return (Flags >> S::FB_format_specific) & 1; }
   bool isUnnamedAddr() const { return (Flags >> S::FB_unnamed_addr) & 1; }
   bool isExecutable() const { return (Flags >> S::FB_executable) & 1; }
-  bool isExported() const { return (Flags >> S::FB_exported) & 1; }
-  bool isLinkOnce() const { return (Flags >> S::FB_linkonce) & 1; }
-  bool isUnique() const { return (Flags >> S::FB_unique) & 1; }
-  bool isNamedExport() const { return (Flags >> S::FB_named_export) & 1; }
+  /// COFF-specific: the COFF::SymbolVisibility bits that the symbol of the
+  /// object made of this one states. Hidden and protected, 1 and 2 among
+  /// the GlobalValue visibilities, are 2 and 3 in bits 8 and 9 there.
+  uint16_t getCOFFVisibilityBits() const {
+    unsigned V = getVisibility();
+    return (Flags >> S::FB_coff_definition & 15) << 10 | (V ? (V + 1) << 8 : 0);
+  }
 
   uint64_t getCommonSize() const {
     assert(isCommon());

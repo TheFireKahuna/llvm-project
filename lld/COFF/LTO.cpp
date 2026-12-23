@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "LTO.h"
+#include "Binding.h"
 #include "COFFLinkerContext.h"
 #include "Config.h"
 #include "InputFiles.h"
@@ -94,6 +95,10 @@ lto::Config BitcodeCompiler::createConfig() {
   c.CSIRProfile = std::string(ctx.config.ltoCSProfileFile);
   c.RunCSIRInstr = ctx.config.ltoCSProfileGenerate;
   c.PGOWarnMismatch = ctx.config.ltoPGOWarnMismatch;
+  c.HasWholeProgramVisibility = ctx.config.ltoWholeProgramVisibility;
+  c.ValidateAllVtablesHaveTypeInfos =
+      ctx.config.ltoValidateAllVtablesHaveTypeInfos;
+  c.AllVtablesHaveTypeInfos = ctx.config.ltoAllVtablesHaveTypeInfos;
   c.SampleProfile = ctx.config.ltoSampleProfileName;
   c.TimeTraceEnabled = ctx.config.timeTraceEnabled;
   c.TimeTraceGranularity = ctx.config.timeTraceGranularity;
@@ -168,7 +173,12 @@ void BitcodeCompiler::waitForLTOCleanup() {
     ltoObj->waitForCleanup();
 }
 
-static void undefine(Symbol *s) { replaceSymbol<Undefined>(s, s->getName()); }
+// The object that LTO generates refers to the symbol anew where it still
+// does, so the bitcode's references ask the link for nothing more.
+static void undefine(Symbol *s) {
+  replaceSymbol<Undefined>(s, s->getName());
+  s->isUsedInTypedObj = false;
+}
 
 void BitcodeCompiler::add(BitcodeFile &f) {
   lto::InputFile &obj = *f.obj;
@@ -191,14 +201,57 @@ void BitcodeCompiler::add(BitcodeFile &f) {
     // Once IRObjectFile is fixed to report only one symbol this hack can
     // be removed.
     r.Prevailing = !objSym.isUndefined() && sym->getFile() == &f;
-    r.VisibleToRegularObj = sym->isUsedInRegularObj;
+    // A name whose needs part ways is reached as the link binds it, and a
+    // thread-local whose record something names is reached through that. A
+    // vague entity that the image shows the images loaded with it, a DLL's
+    // export or an executable's offer, is named once LTO has compiled, so
+    // it stays, as does an overridable default with a slot, which the link
+    // names in its table after LTO.
+    // A function passed its thread pointer is what code generation makes
+    // its plain entry from, which LTO resolves apart, so what reaches the
+    // plain entry keeps it.
+    const SymbolAux &aux = f.symtab.getAux(sym);
+    bool shown = aux.scope >= Scope::Bound;
+    StringRef body = sym->getName();
+    Symbol *plain =
+        f.typed && body.consume_back("$tp") ? f.symtab.find(body) : nullptr;
+    r.VisibleToRegularObj = sym->isUsedInRegularObj || sym->split || shown ||
+                            aux.slot >= 0 ||
+                            (aux.record && aux.record->isUsedInRegularObj) ||
+                            (plain && plain->isUsedInRegularObj);
+    // What another image may bind is no candidate for whole-program
+    // devirtualization.
+    r.ExportDynamic = sym->isExported || shown ||
+                      (ctx.config.exportDynamic &&
+                       COFF::getSymbolVisibility(sym->visibility << 8) !=
+                           COFF::SymbolVisibilityHidden);
+    // A definition of the image's that every need of it shares is final
+    // there: in an executable, and in a DLL where no other image's
+    // definition can stand in its place, unless -wrap redirects it. An absolute symbol has no place
+    // that code could reach from where it runs. A dllimport reference with
+    // no alias reaches X through a pointer of the image's where X is the
+    // image's, so it is final where X is; ARM64EC binds such a name through
+    // thunks made after LTO.
+    Symbol *def = sym;
+    StringRef name = sym->getName();
+    if (auto *u = dyn_cast<Undefined>(sym);
+        u && !u->weakAlias && !f.symtab.isEC() && name.consume_front("__imp_"))
+      def = f.symtab.find(name);
+    r.FinalDefinitionInLinkageUnit =
+        f.typed && sym->canInline && isa_and_nonnull<DefinedCOFF>(def) &&
+        !def->split &&
+        (!ctx.config.dll || COFF::getSymbolVisibility(def->visibility << 8) !=
+                                COFF::SymbolVisibilityDefault);
+    // Later files still see the definition; LTO's object defines it again.
     if (r.Prevailing)
-      undefine(sym);
+      prevailing.push_back(sym);
 
     // We tell LTO to not apply interprocedural optimization for wrapped
     // (with -wrap) symbols because otherwise LTO would inline them while
-    // their values are still not final.
-    r.LinkerRedefined = !sym->canInline;
+    // their values are still not final, nor for a name whose calls the link
+    // binds to another body, such as a DLL's replacement of a default.
+    r.LinkerRedefined =
+        !sym->canInline || (sym->split && aux.to[size_t(Need::Body)] != sym);
   }
   checkError(ltoObj->add(std::move(f.obj), resols));
 }
@@ -207,6 +260,8 @@ void BitcodeCompiler::add(BitcodeFile &f) {
 // and return the resulting objects.
 std::vector<InputFile *> BitcodeCompiler::compile() {
   llvm::TimeTraceScope timeScope("Bitcode compile");
+  for (Symbol *sym : prevailing)
+    undefine(sym);
   unsigned maxTasks = ltoObj->getMaxTasks();
   buf.resize(maxTasks);
   files.resize(maxTasks);

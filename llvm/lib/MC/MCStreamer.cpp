@@ -914,9 +914,10 @@ void MCStreamer::emitCGProfileEntry(const MCSymbolRefExpr *From,
                                     const MCSymbolRefExpr *To, uint64_t Count) {
 }
 
-static MCSection *getWinCFISection(MCContext &Context, unsigned *NextWinCFIID,
-                                   MCSection *MainCFISec,
-                                   const MCSection *TextSec) {
+static MCSection *
+getWinCFISection(MCContext &Context, unsigned *NextWinCFIID,
+                 MCSection *MainCFISec, const MCSection *TextSec,
+                 ArrayRef<std::unique_ptr<WinEH::FrameInfo>> Frames) {
   // If this is the main .text section, use the main unwind info section.
   if (TextSec == Context.getObjectFileInfo()->getTextSection())
     return MainCFISec;
@@ -930,6 +931,16 @@ static MCSection *getWinCFISection(MCContext &Context, unsigned *NextWinCFIID,
   const MCSymbol *KeySym = nullptr;
   if (TextSecCOFF->getCharacteristics() & COFF::IMAGE_SCN_LNK_COMDAT) {
     KeySym = TextSecCOFF->getCOMDATSymbol();
+    // On Windows Itanium and NT-POSIX a part of a function in a section
+    // associative to the function's holds its own unwind info, which then
+    // lives, dies and folds with the part.
+    if (TextSecCOFF->getSelection() == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE &&
+        Context.getTargetTriple().isWindowsItaniumOrNTPOSIXEnvironment())
+      for (const auto &Frame : Frames)
+        if (Frame->TextSection == TextSec) {
+          KeySym = Frame->Function;
+          break;
+        }
 
     // In a GNU environment, we can't use associative comdats. Instead, do what
     // GCC does, which is to make plain comdat selectany section named like
@@ -951,13 +962,13 @@ static MCSection *getWinCFISection(MCContext &Context, unsigned *NextWinCFIID,
 MCSection *MCStreamer::getAssociatedPDataSection(const MCSection *TextSec) {
   return getWinCFISection(getContext(), &NextWinCFIID,
                           getContext().getObjectFileInfo()->getPDataSection(),
-                          TextSec);
+                          TextSec, WinFrameInfos);
 }
 
 MCSection *MCStreamer::getAssociatedXDataSection(const MCSection *TextSec) {
   return getWinCFISection(getContext(), &NextWinCFIID,
                           getContext().getObjectFileInfo()->getXDataSection(),
-                          TextSec);
+                          TextSec, WinFrameInfos);
 }
 
 void MCStreamer::emitSyntaxDirective(StringRef Syntax, StringRef Options) {}

@@ -12863,6 +12863,33 @@ let Predicates = [HasCFLT] in {
   defm TFLTNZ : TFLT<1, "tfltnz">;
 }
 
+// A step of a record chain (llvm.threadlocal.record.base): the instruction
+// Real, with the record last, which its lowering drops and its marker names
+// (IMAGE_REL_LLVM_TLS_STEP), so that no pass reshapes it. It has Real's
+// properties, and is rematerialized where they let it be.
+class TlsStep<Instruction I, int step>
+    : Pseudo<I.OutOperandList, !con(I.InOperandList, (ins i64imm:$record)), []>,
+      Sched<I.SchedRW> {
+  Instruction Pseudo = !cast<Instruction>(NAME);
+  Instruction Real = I;
+  bits<3> Step = step;
+  let Defs = I.Defs;
+  let Uses = I.Uses;
+  let mayLoad = !if(!initialized(I.mayLoad), I.mayLoad, I.canFoldAsLoad);
+  let mayStore = false;
+  let hasSideEffects = false;
+  let isReMaterializable = true;
+  let Constraints = I.Constraints;
+  let Size = 4;
+}
+
+def TLS_STEP_PLACE  : TlsStep<LDPXi, 0>;
+def TLS_STEP_BASE   : TlsStep<ADDXrs, 1>;
+def TLS_STEP_WIDE   : TlsStep<LDRXroX, 2>;
+def TLS_STEP_DECODE : TlsStep<EORXrs, 4>;
+def TLS_STEP_FORM   : TlsStep<SUBSXri, 5>;
+def TLS_STEP_SELECT : TlsStep<CSELXr, 6>;
+
 include "AArch64InstrAtomics.td"
 include "AArch64SVEInstrInfo.td"
 include "AArch64SMEInstrInfo.td"

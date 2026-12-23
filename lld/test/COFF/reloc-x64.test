@@ -18,7 +18,7 @@
 ## the split field of an unwind epilogue offset.
 # SPAN: 1000 80800000 23100000
 
-# FIT:      error: {{.*}}4.obj: IMAGE_REL_LLVM_JUMP8 relocation against foo is out of range
+# FIT:      error: {{.*}}4.obj: IMAGE_REL_LLVM_JUMP relocation against foo is out of range
 # FIT-NEXT: error: {{.*}}4.obj: IMAGE_REL_LLVM_SSPAN_ULEB relocation against p1 with a PAIR against p0 is out of range
 # FIT-NEXT: error: {{.*}}4.obj: IMAGE_REL_LLVM_SSPAN_ULEB relocation against p0 with a PAIR against p1 is out of range
 # FIT-NEXT: error: {{.*}}4.obj: IMAGE_REL_LLVM_SSPAN_SLEB relocation against p1 with a PAIR against p0 is out of range
@@ -188,7 +188,7 @@ sections:
     Alignment:       4096
     SectionData:     00000000008080000000060000000000000000000080
     Relocations:
-      - { VirtualAddress: 0, SymbolName: foo, Type: IMAGE_REL_LLVM_JUMP8 }
+      - { VirtualAddress: 0, SymbolName: foo, Type: 0x8600 }
       - { VirtualAddress: 4, SymbolName: p1, Type: IMAGE_REL_LLVM_SSPAN_ULEB }
       - { VirtualAddress: 4, SymbolName: p0, Type: IMAGE_REL_AMD64_PAIR }
       - { VirtualAddress: 5, SymbolName: p0, Type: IMAGE_REL_LLVM_SSPAN_ULEB }

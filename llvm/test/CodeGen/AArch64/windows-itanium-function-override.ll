@@ -31,6 +31,7 @@
 ; ASM-NEXT:  .globl f._Mdotprod_$fo$
 ; ASM-NEXT:  .hidden f._Mdotprod_$fo$
 ; ASM-NEXT:  f._Mdotprod_$fo$:
+; ASM-NEXT:    .link_fact f, 15, f._Mdotprod, f._Mdotprod_$fo$
 ; ASM-NEXT:    .word 1
 ; ASM-NEXT:    .word 48
 ; ASM-NEXT:    .hword 2

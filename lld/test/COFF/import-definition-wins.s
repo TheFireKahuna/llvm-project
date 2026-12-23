@@ -137,7 +137,6 @@ v:
   .globl v
 v:
   .quad 1
-  .link_fact v, 1, 1
   .link_fact v, 2, 1
 
 #--- comdat.s

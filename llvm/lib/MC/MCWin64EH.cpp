@@ -1092,6 +1092,9 @@ bool MCUnwindV2EpilogTargetExpr::evaluateAsRelocatableImpl(
     return MCExpr::evaluateSymbolicAdd(Asm, false, MCValue::get(FrameInfo.End),
                                        MCValue::get(nullptr, UnwindV2Start),
                                        Res);
+  // The offset is known only once the code is laid out.
+  if (!Asm)
+    return false;
 
   // Calculate the offset to this epilog, and validate it's within the allowed
   // range.
@@ -1175,12 +1178,9 @@ void llvm::Win64EH::UnwindEmitter::Emit(MCStreamer &Streamer) const {
   }
 }
 
-static void pinFrameSection(MCStreamer &Streamer, const WinEH::FrameInfo *Info);
-
 void llvm::Win64EH::UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
                                                   WinEH::FrameInfo *info,
                                                   bool HandlerData) const {
-  pinFrameSection(Streamer, info);
   // Switch sections (the static function above is meant to be called from
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
@@ -1255,35 +1255,50 @@ static bool ARM64MayResize(MCStreamer &Streamer, const MCSymbol *From,
                   static_cast<MCObjectStreamer &>(Streamer).getAssembler());
 }
 
-// Pins \p Info's section where the linker could change what its unwind
-// information states, which a frame emitted ahead of the section's decision
-// is pinned for when it is emitted: an x64 version 3 frame locates an
-// epilogue by its distance from the function's end, which no relocation
-// states; an ARM64 unwind code stands for one instruction of its prologue or
-// epilogue, and a segment begins at an offset no relocation states.
-static void pinFrameSection(MCStreamer &Streamer,
-                            const WinEH::FrameInfo *Info) {
-  int64_t MinLength, MaxLength;
-  if (Streamer.getContext().getTargetTriple().isAArch64()
-          ? Info->FuncletOrFuncEnd &&
-                ARM64DistanceBounds(Streamer, Info->Begin,
-                                    Info->FuncletOrFuncEnd, MinLength,
-                                    MaxLength) &&
-                ((MaxLength > 0xFFFFC &&
-                  ARM64MayResize(Streamer, Info->Begin,
-                                 Info->FuncletOrFuncEnd)) ||
-                 (Info->PrologEnd &&
-                  ARM64MayResize(Streamer, Info->Begin, Info->PrologEnd)) ||
-                 any_of(Info->EpilogMap,
-                        [&](const auto &I) {
-                          return I.second.End &&
-                                 ARM64MayResize(Streamer, I.first,
-                                                I.second.End);
-                        }))
-          : Info->Version == 3)
-    static_cast<WinCOFFObjectWriter &>(
-        static_cast<MCObjectStreamer &>(Streamer).getAssembler().getWriter())
-        .FixedSizeSections.insert(Info->TextSection);
+// The fragments from \p From to \p To, a later symbol of its section, keep
+// their size: an instruction that the linker may resize ends its fragment, so
+// each fragment before To's holds such instructions of the range alone.
+static void keepFrameCode(WinCOFFObjectWriter &W, const MCSymbol *From,
+                          const MCSymbol *To) {
+  const MCFragment *F = From->getFragment(), *Last = To->getFragment();
+  if (!F || !Last || F->getParent() != Last->getParent() ||
+      F->getLayoutOrder() > Last->getLayoutOrder())
+    return;
+  for (; F != Last; F = F->getNext())
+    W.FixedSizeFragments.insert(F);
+}
+
+// What the linker could change of each frame's unwind information, once every
+// frame label is defined and before any section is decided. A section is
+// pinned where the information states a distance that no relocation does: an
+// x64 version 3 frame locates an epilogue by its distance from the function's
+// end, and an ARM64 function of several segments begins each at an offset. An
+// ARM64 unwind code stands for one instruction of its prologue or epilogue,
+// so the code of those keeps its size, and the rest of its section need not.
+void llvm::Win64EH::pinFrameSections(MCStreamer &Streamer) {
+  auto &W = static_cast<WinCOFFObjectWriter &>(
+      static_cast<MCObjectStreamer &>(Streamer).getAssembler().getWriter());
+  bool ARM64 = Streamer.getContext().getTargetTriple().isAArch64();
+  for (const auto &CFI : Streamer.getWinFrameInfos()) {
+    const WinEH::FrameInfo *Info = CFI.get();
+    int64_t MinLength, MaxLength;
+    if (ARM64
+            ? Info->FuncletOrFuncEnd &&
+                  ARM64DistanceBounds(Streamer, Info->Begin,
+                                      Info->FuncletOrFuncEnd, MinLength,
+                                      MaxLength) &&
+                  MaxLength > 0xFFFFC &&
+                  ARM64MayResize(Streamer, Info->Begin, Info->FuncletOrFuncEnd)
+            : Info->Version == 3)
+      W.FixedSizeSections.insert(Info->TextSection);
+    if (!ARM64)
+      continue;
+    if (Info->PrologEnd)
+      keepFrameCode(W, Info->Begin, Info->PrologEnd);
+    for (const auto &I : Info->EpilogMap)
+      if (I.second.End)
+        keepFrameCode(W, I.first, I.second.End);
+  }
 }
 
 static uint32_t ARM64CountOfInstructions(ArrayRef<WinEH::Instruction> Insns,
@@ -3741,12 +3756,6 @@ static void ARMEmitRuntimeFunction(MCStreamer &streamer,
         4);
 }
 
-void llvm::Win64EH::pinFrameSections(MCStreamer &Streamer) {
-  for (const auto &CFI : Streamer.getWinFrameInfos())
-    if (!CFI->Symbol)
-      pinFrameSection(Streamer, CFI.get());
-}
-
 void llvm::Win64EH::ARM64UnwindEmitter::Emit(MCStreamer &Streamer) const {
   // Emit the unwind info structs first.
   for (const auto &CFI : Streamer.getWinFrameInfos()) {
@@ -3785,7 +3794,6 @@ void llvm::Win64EH::ARM64UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
     Streamer.switchSection(info->TextSection);
     info->FuncletOrFuncEnd = Streamer.emitCFILabel();
   }
-  pinFrameSection(Streamer, info);
   // Switch sections (the static function above is meant to be called from
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);

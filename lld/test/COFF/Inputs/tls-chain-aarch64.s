@@ -15,31 +15,21 @@ use$tp:
         .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp_x$tls
         .site_fact 9, 0
         ldr     w8, [x8, #8]
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 0
+        .reloc ., IMAGE_REL_LLVM_TLS_STEP, __imp_x$tls+0
         ldp     x10, x9, [x9]
         adrp    x11, __imp___tp_key
         ldr     x11, [x11, :fused_lo12:__imp___tp_key]
         .reloc ., IMAGE_REL_LLVM_FUSED_ACCESS, __imp___tp_key
         ldr     x11, [x11]
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 1
+        .reloc ., IMAGE_REL_LLVM_TLS_STEP, __imp_x$tls+32
+        ldr     x12, [x28, x10]
+        .reloc ., IMAGE_REL_LLVM_TLS_STEP, __imp_x$tls+16
         add     x10, x28, x10
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 5
+        .reloc ., IMAGE_REL_LLVM_TLS_STEP, __imp_x$tls+80
         cmp     x9, #0
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 2
-        ldr     x12, [x10]
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 3
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp___tp_key
-        .site_fact 8, 20
+        .reloc ., IMAGE_REL_LLVM_TLS_STEP, __imp_x$tls+64
         eor     x11, x11, x12, ror #17
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 19
-        .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
-        .site_fact 8, 2
+        .reloc ., IMAGE_REL_LLVM_TLS_STEP, __imp_x$tls+96
         csel    x9, x11, x10, ne
         .reloc ., IMAGE_REL_LLVM_FUSED_INDEX, __imp_x$tls
         .site_fact 8, 12

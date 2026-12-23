@@ -39,7 +39,7 @@
 # RUN: yaml2obj %s -DBDDSIZE=48 -o %t-bad.dll
 # RUN: not llvm-readobj --coff-load-config %t-bad.dll 2>&1 \
 # RUN:   | FileCheck --check-prefix=BAD %s
-# BAD: Invalid function override BDD size (48)
+# BAD: invalid diagram size 48
 
 --- !COFF
 OptionalHeader:

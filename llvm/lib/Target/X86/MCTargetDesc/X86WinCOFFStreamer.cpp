@@ -120,24 +120,17 @@ MCInst X86WinCOFFStreamer::getMemInst(unsigned Opcode, MCRegister Reg,
   return I;
 }
 
-// A test's marker states its length, four bytes behind REX2. An access's or
-// an index's states its length and its direct form, as the emitter encodes
-// the instruction at rip, or at the register the marker does not state, and
-// with the thread pointer in that register's place; that of a choice
-// between two registers is the move of the second.
+// A test's marker states its length, four bytes behind REX2. An access's, an
+// index's or a record chain step's states its length and its direct form, as
+// the emitter encodes the instruction at rip, or at the register the marker
+// does not state, and with the thread pointer in that register's place; that
+// of a choice between two registers is the move of the second. A step has a
+// direct form where its step says, which its marker's SiteFactForm states.
 MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
     const MCInst &Inst, const MCSubtargetInfo &STI, const PendingMarker &Site,
     unsigned RegOp) {
   FusedSiteForm Form{Site.Type};
-  // The place is loaded by a 64-bit mov and the base formed by a lea; a wide
-  // word is decoded by an xor.
-  unsigned Opcode = Inst.getOpcode(), Value = Site.Index & 15;
-  Form.SecondStep = Value == 0 ? Opcode != X86::MOV64rm
-                    : Value == COFF::SiteFactIndexPlace
-                        ? Opcode != X86::LEA64r
-                        : is_contained({X86::XOR64rm, X86::XOR64rr,
-                                        X86::XOR64rr_REV, X86::XOR64mr},
-                                       Opcode);
+  unsigned Opcode = Inst.getOpcode();
   if (Site.ThreadPointer >= 0)
     Form.ThreadPointerBits = uint64_t(COFF::NoSiteForm) << 5;
   const MCRegisterInfo &MRI = *getContext().getRegisterInfo();
@@ -158,28 +151,39 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   }
   if (Site.Use != COFF::FusedUse::Access && Site.Use != COFF::FusedUse::Index)
     return Form;
+  // A guard's test compares its byte with zero for the je or jne after it.
+  if (Site.Index > 0 && (Site.Index & COFF::SiteFactGuardTest)) {
+    if (Opcode == X86::CMP8mi &&
+        Inst.getOperand(X86::AddrNumOperands).isImm() &&
+        !Inst.getOperand(X86::AddrNumOperands).getImm())
+      GuardTested = X86::EFLAGS;
+    else
+      getContext().reportError(
+          Site.Loc, "a guard's test is not a compare of its byte with zero");
+  }
 
   // An instruction whose memory operand does not hold the register as one
-  // of two general registers of one width states its length alone.
-  uint16_t Family = Site.Use == COFF::FusedUse::Access
-                        ? COFF::IMAGE_REL_LLVM_FUSED_ACCESS
-                        : COFF::IMAGE_REL_LLVM_FUSED_INDEX;
-  Form.Type =
-      COFF::makeSite(Family, {{COFF::SiteField::Length, unsigned(Code.size())},
+  // of two general registers of one width states its length alone. A
+  // marker's type is its family's first number, or a step's with its step.
+  bool Step = COFF::getRelocFamily(Site.Type) == COFF::IMAGE_REL_LLVM_TLS_STEP;
+  Form.Type = COFF::makeSite(Site.Type,
+                             {{COFF::SiteField::Length, unsigned(Code.size())},
                               {COFF::SiteField::Form, COFF::NoSiteForm}});
+  if (Step &&
+      !COFF::getTlsStep(COFF::IMAGE_FILE_MACHINE_AMD64,
+                        COFF::getSiteField(Site.Type, COFF::SiteField::Step))
+           .Direct)
+    return Form;
   int Mem = X86II::getMemoryOperandIdx(MCII->get(Opcode));
-  // A choice between two registers that reads a value of a record's chain
-  // states the move of its second operand to its first.
-  if (Opcode == X86::CMOV64rr && Site.Use == COFF::FusedUse::Index) {
+  // A choice between two registers states the move of its second operand to
+  // its first.
+  if (Opcode == X86::CMOV64rr && Step) {
     MCInst Move;
     Move.setOpcode(X86::MOV64rr);
     Move.addOperand(Inst.getOperand(0));
     Move.addOperand(Inst.getOperand(2));
     unsigned Entry = addSiteForm(Move, COFF::SiteFormBytes, 0, STI);
-    Form.Type = COFF::withSiteField(
-        Form.Type, COFF::SiteField::Form,
-        std::min(Entry, unsigned(COFF::NoSiteForm)));
-    if (Entry != ~0u && Entry >= COFF::NoSiteForm)
+    if (Entry != ~0u)
       Form.FormFacts.push_back(Entry);
   }
   if (Mem < 0)
@@ -224,11 +228,9 @@ MCWinCOFFStreamer::FusedSiteForm X86WinCOFFStreamer::getFusedSiteForm(
   // An entry past the number's room is the marker's SiteFactForm.
   unsigned Entry = addSiteForm(
       Direct, Index ? COFF::SiteFormAbs32 : COFF::SiteFormPCRel32, Disp, STI);
-  Form.Type = COFF::makeSite(
-      Family, {{COFF::SiteField::Length, unsigned(Code.size())},
-               {COFF::SiteField::Form,
-                std::min(Entry, unsigned(COFF::NoSiteForm))}});
-  if (Entry != ~0u && Entry >= COFF::NoSiteForm)
+  Form.Type = COFF::withSiteField(Form.Type, COFF::SiteField::Form,
+                                  std::min(Entry, unsigned(COFF::NoSiteForm)));
+  if (Entry != ~0u && (Step || Entry >= COFF::NoSiteForm))
     Form.FormFacts.push_back(Entry);
   if (Index && Site.ThreadPointer >= 0) {
     MCRegister Tp;
@@ -320,26 +322,37 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
     Segment |= is_contained({0x26, 0x36, 0x3e, 0x64, 0x65}, uint8_t(Byte));
   }
   uint32_t DeadAt = std::exchange(Dead, 0);
+  // The je or jne of a guard's test directly follows it, and alone reads it.
+  bool Guarded = bool(std::exchange(GuardTested, MCRegister()));
+  if (Guarded && (!Follows || Labeled || Opcode != X86::JCC_1 ||
+                  (Inst.getOperand(1).getImm() != X86::COND_E &&
+                   Inst.getOperand(1).getImm() != X86::COND_NE)))
+    Ctx.reportError(Inst.getLoc(), "a guard's test is not directly before "
+                                   "the je or jne that alone reads it");
 
   unsigned Flags = Inst.getFlags();
   // A fused site is one unit to padding, which goes before its marker. The
-  // je or jne of a fused test, which keeps its relocation, and the call of a
-  // load for one are its second instruction.
+  // je or jne of a fused test or of a guard's, which keeps its relocation,
+  // and the call of a load for one are its second instruction.
   uint16_t PrevFamily = COFF::getRelocFamily(Prev.Type);
-  unsigned Part = Follows && is_contained({COFF::IMAGE_REL_LLVM_FUSED_TEST,
+  unsigned Part =
+      Follows && (Guarded || is_contained({COFF::IMAGE_REL_LLVM_FUSED_TEST,
                                            COFF::IMAGE_REL_LLVM_FUSED_TEST_P1,
                                            COFF::IMAGE_REL_LLVM_FUSED_COMPARE,
                                            COFF::IMAGE_REL_LLVM_MEM_LOAD_CALL},
-                                          PrevFamily)
-                      ? X86_MC::FSP_Last
-                      : X86_MC::FSP_None;
+                                          PrevFamily))
+          ? X86_MC::FSP_Last
+          : X86_MC::FSP_None;
   unsigned RegOp;
   COFF::FusedUse Use = X86::getFusedUse(Inst, Desc, RegOp);
   selectFusedIndex(Inst, Use, RegOp);
   // A marked site is one instruction, and with its jcc two for a test.
   if (const PendingMarker *Site = getFusedSite(); Site && Use == Site->Use)
     Part = X86_MC::FSP_First |
-           (Use == COFF::FusedUse::Test ? 0 : X86_MC::FSP_Last);
+           (Use == COFF::FusedUse::Test ||
+                    (Site->Index > 0 && (Site->Index & COFF::SiteFactGuardTest))
+                ? 0
+                : X86_MC::FSP_Last);
   // The compare of a pointer with zero that its specifier states a fused
   // test, and the 64-bit load of one for a call, begin a site of two. The
   // object writer reports a specifier on any other form.
@@ -383,10 +396,16 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
         (!Value.getSpecifier() || Value.getSpecifier() == X86::S_COFF_FUSED))
       Reaches = Value.getAddSym();
   }
-  if ((DeadAt >> 16 & 1) && !SiteInsts && Reaches &&
-      !(RipRel && Reaches->isInSection() &&
-        &Reaches->getSection() == getCurrentSectionOnly()))
+  // So are rcx, or rax where the instruction writes rcx, which a guard that
+  // keeps the flags tests with.
+  bool Rewrites = !SiteInsts && Reaches &&
+                  !(RipRel && Reaches->isInSection() &&
+                    &Reaches->getSection() == getCurrentSectionOnly());
+  if (Rewrites && (DeadAt >> 16 & 1))
     Flags |= X86::IP_FLAGS_DEAD;
+  if (Rewrites && Inst.getNumOperands() && Inst.getOperand(0).isReg() &&
+      (DeadAt >> (Inst.getOperand(0).getReg() == X86::RCX ? 0 : 1) & 1))
+    Flags |= X86::IP_HELPER_DEAD;
   if (Flags == Inst.getFlags()) {
     X86_MC::emitInstruction(*this, Inst, STI, Part);
   } else {
@@ -402,9 +421,11 @@ void X86WinCOFFStreamer::emitInstruction(const MCInst &Inst,
   // to follow it, its prefix-only instructions included, plus one where it
   // transfers control or may fuse with a branch, unless a segment override
   // but CS is among them or on it, which the linker's CS overrides would
-  // contradict.
+  // contradict, or it is a fused site or a thread-local base's, whose bytes
+  // the linker may change.
   if (PrevFamily == COFF::IMAGE_REL_LLVM_FUSED_READ && !IsPrefix && Follows &&
-      Prefixes != -1u && !Segment && After == Frag &&
+      Prefixes != -1u && !Segment && After == Frag && !SiteInsts &&
+      !(Pointer && Pointer->getSpecifier() == X86::S_COFF_FUSED) &&
       X86_MC::determinePaddingPrefix(Inst, *MCII, STI) == X86::CS_Encoding) {
     bool Transfers = Desc.isBranch() || Desc.isCall() || Desc.isReturn() ||
                      X86::classifyFirstOpcodeInMacroFusion(Opcode) !=

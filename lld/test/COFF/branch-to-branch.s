@@ -1,6 +1,6 @@
 # REQUIRES: x86, aarch64
 
-## A fork object's direct branch to an unconditional jump is retargeted to its
+## A typed object's direct branch to an unconditional jump is retargeted to its
 ## destination, up to five deep; branches with addends, to calls, REL32_CALL
 ## fields, jumps to absolute zero or to overrides, and foreign ones are left.
 

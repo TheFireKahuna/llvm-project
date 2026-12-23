@@ -2162,14 +2162,37 @@ Error FunctionOverrideRef::validate() const {
     return createStringError(object_error::parse_failed,
                              "Invalid function override BDD offset (" +
                                  Twine(Header->BDDOffset) + ")");
-  const coff_bdd_info *Info = getBDDInfo();
-  if (Info->BDDSize % sizeof(coff_bdd_dynamic_relocation) ||
-      Info->BDDSize >
-          BDDRegion.size() - Header->BDDOffset - sizeof(coff_bdd_info))
+  return object::getBDDNodes(BDDRegion.drop_front(Header->BDDOffset),
+                             Header->RvaSize / sizeof(uint32_t))
+      .takeError();
+}
+
+Expected<ArrayRef<coff_bdd_dynamic_relocation>>
+object::getBDDNodes(ArrayRef<uint8_t> Diagram, size_t Candidates) {
+  using Node = coff_bdd_dynamic_relocation;
+  auto *Info = reinterpret_cast<const coff_bdd_info *>(Diagram.data());
+  if (Diagram.size() < sizeof(*Info) || Info->Version != 1)
     return createStringError(object_error::parse_failed,
-                             "Invalid function override BDD size (" +
-                                 Twine(Info->BDDSize) + ")");
-  return Error::success();
+                             "unsupported diagram version");
+  if (!Info->BDDSize || Info->BDDSize % sizeof(Node) ||
+      Info->BDDSize > Diagram.size() - sizeof(*Info))
+    return createStringError(object_error::parse_failed,
+                             "invalid diagram size " + Twine(Info->BDDSize));
+  ArrayRef<Node> Nodes(reinterpret_cast<const Node *>(Info + 1),
+                       Info->BDDSize / sizeof(Node));
+  for (size_t I = 0, E = Nodes.size(); I != E; ++I) {
+    uint16_t L = Nodes[I].Left, R = Nodes[I].Right;
+    bool Terminal = I && !L && !R;
+    bool Leaf = I && L == I && R == I && Nodes[I].Value < Candidates;
+    bool Test = L > I && R > I && L < E && R < E;
+    if (!Terminal && !Leaf && !Test)
+      return createStringError(
+          object_error::parse_failed,
+          "diagram node " + Twine(I) +
+              " has an edge that does not lead forward or an index out of "
+              "range");
+  }
+  return Nodes;
 }
 
 bool Arm64XRelocRef::operator==(const Arm64XRelocRef &Other) const {
@@ -2529,6 +2552,99 @@ static Error malformed(const Twine &Message) {
   return createStringError(object_error::parse_failed, Message);
 }
 
+Error object::readCOFFLinkSections(
+    StringRef Payload, function_ref<Error(uint64_t Section)> Resizable,
+    function_ref<Error(uint64_t Section, unsigned Barred, StringRef Loops)>
+        Loops) {
+  DataExtractor Data(Payload, /*IsLittleEndian=*/true);
+  DataExtractor::Cursor C(0);
+  // Each section takes a byte or more, which bounds the count.
+  uint64_t N = Payload.empty() ? 0 : Data.getULEB128(C);
+  if (C && N > Payload.size() - C.tell())
+    return malformed(Twine(N) +
+                     " resizable sections, which the group does not hold");
+  for (; C && N; --N)
+    if (uint64_t Section = Data.getULEB128(C); C)
+      if (Error E = Resizable(Section))
+        return E;
+  for (N = C && !Data.eof(C) ? Data.getULEB128(C) : 0; C && N; --N) {
+    uint64_t Section = Data.getULEB128(C), Head = Data.getULEB128(C);
+    uint64_t Begin = C.tell();
+    for (uint64_t Count = Head >> 4; C && Count; --Count)
+      Data.getULEB128(C);
+    if (C)
+      if (Error E = Loops(Section, Head & 15,
+                          Payload.substr(Begin, C.tell() - Begin)))
+        return E;
+  }
+  return C.takeError();
+}
+
+Error object::readCOFFLinkSpans(
+    StringRef Payload, uint16_t Machine,
+    function_ref<Error(uint64_t Fields, uint64_t Measured)> List,
+    function_ref<Error(uint64_t Offset, unsigned Kind, int64_t Operand)> Span) {
+  DataExtractor Data(Payload, /*IsLittleEndian=*/true);
+  DataExtractor::Cursor C(0);
+  while (C && !Data.eof(C)) {
+    uint64_t Fields = Data.getULEB128(C), Measured = Data.getULEB128(C);
+    uint64_t Count = Data.getULEB128(C);
+    Error E = C ? List(Fields, Measured) : Error::success();
+    // Each span takes a byte or more, which bounds the count.
+    if (!E && C && Count > Payload.size() - C.tell())
+      E = createStringError(Twine(Count) +
+                            " spans, which the group does not hold");
+    for (uint64_t Offset = 0; C && !E && Count; --Count) {
+      uint64_t Head = Data.getULEB128(C);
+      unsigned Kind = Head & 15;
+      Offset += Head >> 4;
+      int64_t Operand = Kind == COFF::SpanAddend32 ? Data.getSLEB128(C)
+                        : COFF::hasSpanOperand(Machine, Kind)
+                            ? int64_t(Data.getULEB128(C))
+                            : 0;
+      if (C)
+        E = Span(Offset, Kind, Operand);
+    }
+    if (E) {
+      consumeError(C.takeError());
+      return E;
+    }
+  }
+  return C.takeError();
+}
+
+Error object::readCOFFSiteForms(
+    StringRef Payload, function_ref<void()> Form,
+    function_ref<Error(uint64_t Tag, uint16_t Type, StringRef Bytes,
+                       int64_t Operand)>
+        Piece) {
+  DataExtractor Data(Payload, /*IsLittleEndian=*/true);
+  DataExtractor::Cursor C(0);
+  for (uint64_t N = Payload.empty() ? 0 : Data.getULEB128(C); C && N; --N) {
+    Form();
+    for (uint64_t P = Data.getULEB128(C); C && P; --P) {
+      uint64_t Tag = Data.getULEB128(C);
+      uint16_t Type = Tag == COFF::SiteFormWordInsn ? Data.getULEB128(C) : 0;
+      StringRef Bytes;
+      int64_t Operand = 0;
+      if (Tag == COFF::SiteFormBytes || Tag == COFF::SiteFormWordInsn)
+        Bytes = Data.getBytes(C, Data.getULEB128(C));
+      else if (Tag == COFF::SiteFormTail)
+        Operand = Data.getULEB128(C);
+      else if (Tag <= COFF::SiteFormAbs32)
+        Operand = Data.getSLEB128(C);
+      else
+        return joinErrors(C.takeError(),
+                          malformed("unknown piece of a site's form"));
+      if (Error E = C ? Piece(Tag, Type, Bytes, Operand) : Error::success()) {
+        consumeError(C.takeError());
+        return E;
+      }
+    }
+  }
+  return C.takeError();
+}
+
 Error object::readCOFFSiteFacts(
     StringRef Payload, function_ref<Error(uint64_t Section, uint64_t Relocation,
                                           uint64_t Fact, uint64_t Value)>
@@ -2559,6 +2675,28 @@ Error object::readCOFFSiteFacts(
     }
   }
   return C.takeError();
+}
+
+Error object::readCOFFLinkImageCode(
+    StringRef Payload, std::vector<std::pair<uint32_t, uint32_t>> &Code) {
+  DataExtractor Data(Payload, /*IsLittleEndian=*/true);
+  DataExtractor::Cursor C(0);
+  for (uint64_t N = Data.getULEB128(C); C && N; --N) {
+    uint32_t Id = Data.getULEB128(C);
+    Code.push_back({Id, uint32_t(Data.getULEB128(C))});
+  }
+  return C.takeError();
+}
+
+void object::writeCOFFLinkImageCode(
+    raw_ostream &OS, ArrayRef<std::pair<uint32_t, uint32_t>> Code) {
+  if (Code.empty())
+    return;
+  encodeULEB128(Code.size(), OS);
+  for (auto [Id, N] : Code) {
+    encodeULEB128(Id, OS);
+    encodeULEB128(N, OS);
+  }
 }
 
 Error object::readCOFFLinkImages(StringRef Payload,
@@ -2775,10 +2913,12 @@ void object::writeCOFFLinkOverrides(raw_ostream &OS,
     encodeULEB128(Bytes.size(), OS);
     OS << Bytes;
   };
+  size_t Named =
+      count_if(Overrides.Slots, [](const auto &D) { return !D.Name.empty(); });
+  if (!Named)
+    return;
   Bytes(Overrides.PrefixKey);
-  encodeULEB128(count_if(Overrides.Slots,
-                         [](const auto &D) { return !D.Name.empty(); }),
-                OS);
+  encodeULEB128(Named, OS);
   for (const auto &[Slot, D] : enumerate(Overrides.Slots)) {
     if (D.Name.empty())
       continue;

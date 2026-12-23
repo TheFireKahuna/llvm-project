@@ -848,11 +848,13 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
   // non-virtual path the function's own type, 4 bytes before it.
   bool EmitKCFICheck =
       CGF.SanOpts.has(SanitizerKind::KCFI) && CGM.hasKCFIVTableSlotTypes();
-  if (EmitKCFICheck)
+  if (EmitKCFICheck) {
+    llvm::ConstantInt *Id = CGM.CreateKCFIVfnTypeId(MPT->getPointeeType());
+    CGM.noteKCFICall(MPT->getPointeeType(), Id,
+                     MPT->getMostRecentCXXRecordDecl());
     Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::kcfi_check),
-                       {VirtualFn,
-                        CGM.CreateKCFIVfnTypeId(MPT->getPointeeType()),
-                        Builder.getInt32(16)});
+                       {VirtualFn, Id, Builder.getInt32(16)});
+  }
 
   CGF.EmitBranch(FnEnd);
 
@@ -902,6 +904,8 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
     StringRef Salt;
     if (const auto &Info = FPT->getExtraAttributeInfo())
       Salt = Info.CFISalt;
+    CGM.noteKCFICall(MPT->getPointeeType(), nullptr,
+                     MPT->getMostRecentCXXRecordDecl());
     Builder.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::kcfi_check),
                        {NonVirtualFn,
                         CGM.CreateKCFITypeId(MPT->getPointeeType(), Salt),
@@ -2374,11 +2378,20 @@ CGCallee ItaniumCXXABI::getVirtualFunctionPointer(CodeGenFunction &CGF,
   }
   CGCallee Callee(GD, VFunc, PointerAuth);
   // The call checks the KCFI type of the slot, which every function that can
-  // fill it carries.
-  if (CGM.hasKCFIVTableSlotTypes())
-    Callee.setKCFITypeId(CGM.CreateKCFIVTableSlotTypeId(
-        CGM.getItaniumVTableContext().findOriginalMethod(
-            GD.getCanonicalDecl())));
+  // fill it carries; only this image implements it where a class with
+  // internal linkage salts it, as every slot but a non-deleting destructor's.
+  if (CGM.hasKCFIVTableSlotTypes()) {
+    GlobalDecl Slot =
+        CGM.getItaniumVTableContext().findOriginalMethod(GD.getCanonicalDecl());
+    const auto *MD = cast<CXXMethodDecl>(GD.getDecl());
+    llvm::ConstantInt *Id = CGM.CreateKCFIVTableSlotTypeId(Slot);
+    CGM.noteKCFICall(MD->getType(), Id, MD->getParent());
+    Callee.setKCFITypeId(Id, !cast<CXXMethodDecl>(Slot.getDecl())
+                                     ->getParent()
+                                     ->isExternallyVisible() &&
+                                 !(isa<CXXDestructorDecl>(Slot.getDecl()) &&
+                                   Slot.getDtorType() != Dtor_Deleting));
+  }
   return Callee;
 }
 

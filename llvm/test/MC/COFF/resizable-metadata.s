@@ -30,7 +30,7 @@
 // CHECK-NEXT:     0x4 IMAGE_REL_AMD64_REL32 .text
 // CHECK-NEXT:   }
 
-// CodeView has no span: the linker remaps it.
+// CodeView's line table names the function's start by the section's symbol.
 // CHECK-NEXT:   Section ({{[0-9]+}}) .debug$S {
 // CHECK-NEXT:     0xC IMAGE_REL_AMD64_SECREL .text
 // CHECK-NEXT:     0x10 IMAGE_REL_AMD64_SECTION .text
@@ -98,6 +98,16 @@
 // CHECK-NEXT:       Target: .text (
 // CHECK-NEXT:       0x0 ADDEND32 4
 // CHECK-NEXT:       0x4 ADDEND32 8
+// CHECK-NEXT:     }
+
+// The line table's code size, and the offsets of the entries past the call
+// from the function's start. The first entry, before the call, is a number.
+// CHECK-NEXT:     Spans {
+// CHECK-NEXT:       Field: .debug$S (
+// CHECK-NEXT:       Target: .text (
+// CHECK-NEXT:       0x14 IMAGE_REL_AMD64_SSPAN32 0x0
+// CHECK-NEXT:       0x2C IMAGE_REL_AMD64_SSPAN32 0x0
+// CHECK-NEXT:       0x34 IMAGE_REL_AMD64_SSPAN32 0x0
 // CHECK-NEXT:     }
 
 // A frame's length and an advance of its CFA; the line table's advances

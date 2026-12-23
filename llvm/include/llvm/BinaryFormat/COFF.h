@@ -28,6 +28,7 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/DataTypes.h"
 #include <cassert>
+#include <string>
 
 namespace llvm {
 class raw_ostream;
@@ -636,12 +637,13 @@ enum : uint8_t {
   Stated = 14, Tls, LoadCall, Uleb, Sleb, Record,
   /// A direct jump, every form of which its JUMP number states.
   Jmp,
-  /// An ARM64 page with the instruction after it, by that instruction; a
+  /// An ARM64 page with the instruction after it, by that instruction: an
+  /// add, a value's load or a pointer's; a
   /// site that reads a load's register, by its use; and a site that reads a
   /// value of a thread-local record's chain: an add of two registers, an
   /// access of 1 to 16 bytes at the sum of two, a load through one, and one
   /// that only reads registers.
-  PairAdd, PairW, PairX, PairSW, UseCall, UseJump, UseOffset,
+  PairAdd, PairLoad, PairX, UseCall, UseJump, UseOffset,
   IndexAdd, Index1, Index2, Index4, Index8, Index16, IndexLoad, IndexReg,
   /// A gate's test: where the flags are dead or the register is the site's
   /// own; out of a branch's reach; where the flags are live; and the call
@@ -659,6 +661,21 @@ enum : uint8_t {
   /// before it, where a middle argument is dropped, the move of the one after
   /// it into its place, by the Microsoft convention or the System V one.
   Override, OverrideMove, OverrideMoveSysV,
+  /// A KCFI type's thunk, in the variant its mode names: the test of the
+  /// code range with the compare and transfer for a target in it; for any
+  /// other the page test and the compare, the test of each imported DLL's
+  /// range with the transfer for a target in it, and the guard function. The
+  /// trap
+  /// that a mismatch reaches; what takes an ARM64 dispatch thunk's target to
+  /// the check, which needs a frame; and where a __vfn check that misses
+  /// goes: the prefix with the thread-pointer entry's offset too. Where a
+  /// type may reach code without a prefix of ours, what a mismatch reaches:
+  /// the compare with a cell's word, and with a function of the image,
+  /// each with the transfer on a match; the test of the code of other
+  /// producers that the image holds, before the guard function; and the
+  /// test for a prefix of ours, which traps.
+  TypeIn, TypeOut, TypeImported, TypeTail, TypeTrap, TypeGuardBr, TypeVfnOther,
+  TypeOpen, TypeOpenHere, TypeBound, TypeMarker = 13,
   None = 63
 };
 // clang-format on
@@ -786,6 +803,10 @@ inline bool isBoundPointerName(StringRef Name) {
   return Name.starts_with("__imp_") || Name.starts_with(".refptr.");
 }
 
+/// The guard of a thread-local variable with no dynamic initialisation, a
+/// byte that holds 1 in every thread.
+inline constexpr char TlsSetName[] = "__tls_set";
+
 /// A thread-local variable's record, and the pointer to one.
 inline bool isTlsRecordName(StringRef Name) { return Name.ends_with("$tls"); }
 inline bool isTlsRecordPointerName(StringRef Name) {
@@ -815,8 +836,9 @@ enum SiteFact : uint64_t {
   /// At the loads, adrp and fused markers of an import pointer of a constant
   /// every image defines alike: the linker may bind them to the image's own.
   SiteFactValueOnly = 7,
-  /// At a FUSED_INDEX: the record word the register holds, SiteFactViaFirst
-  /// where it is the first of the two added, and getIndexSite's bits.
+  /// At a FUSED_INDEX: the record word the register holds, 0, 8 or 12, and
+  /// SiteFactViaFirst where it is the first of the two added; and at one of
+  /// 12, SiteFactGuardTest where the instruction tests the guard.
   SiteFactIndex = 8,
   /// Before a fused access of a record word: only fused indexes read its
   /// register (FUSED_WORD).
@@ -848,16 +870,37 @@ enum SiteFact : uint64_t {
   /// jump directly before it jumps over it to what follows it, so that the
   /// two are one jump of the opposite condition (JumpOver).
   SiteFactJumpOver = 18,
+  /// At a site whose type lets the linker resize it: it keeps its bytes,
+  /// since its function's unwind codes count it as the instructions it is.
+  SiteFactKeepsSize = 19,
 };
-enum : uint64_t { SiteFactViaFirst = 16 };
-/// SiteFactIndex's word in an owned-model chain: what the chain derived.
+/// SiteFactGuardTest: on AMD64 the instruction compares the guard's byte with
+/// zero for the je or jne directly after it alone; on ARM64 it loads the byte
+/// for the cbz or cbnz directly after it alone.
+enum : uint64_t { SiteFactViaFirst = 16, SiteFactGuardTest = 32 };
+/// What a step of a record chain reads (getTlsStep), numbered past the
+/// record's words as SiteFactIndex numbers them: what the chain derived.
 enum : uint64_t {
   SiteFactIndexPlace = 1,
   SiteFactIndexBase = 2,
   SiteFactIndexWide = 3,
-  SiteFactIndexKey = 4,
   SiteFactIndexForm = 5,
 };
+
+/// A name of a KCFI type that the linker defines for a call's check:
+/// __llvm_kcfi_[local_]<form>[tp_]<id>, the form one of the thunks by the
+/// calls that reach them, or the type's extent; None for any other name.
+struct KCFITypeName {
+  enum Kind : uint8_t { None, Dispatch, DispatchVa, Check, VfnCheck, Extent };
+  Kind Form = None;
+  bool Local = false, TP = false;
+  uint32_t Id = 0;
+  LLVM_ABI std::string str() const;
+  /// The bounds of an image's code range, which the thunks test.
+  static constexpr char CodeStart[] = "__llvm_code_start",
+                        CodeEnd[] = "__llvm_code_end";
+};
+LLVM_ABI KCFITypeName parseKCFITypeName(StringRef Name);
 
 /// Whether the relocations of \p SectionName may take their functions'
 /// addresses for Control Flow Guard: not unwind or debug data, nor a function
@@ -1369,6 +1412,22 @@ enum LinkFactTag : uint64_t {
   /// that the image's fill writes: the resolver, and the body the cell holds
   /// until then, where it has one. Critical.
   LinkFactIFunc = 13,
+  /// A function whose calls reach a body that Windows selects as it maps the
+  /// image: the body that every processor runs, and the function-override
+  /// diagram that selects among the others. Critical.
+  LinkFactSelected = 15,
+  /// A function the unit declares and takes the address of; the operand is
+  /// the KCFI type of its calls.
+  LinkFactTypeTaken = 4,
+  /// KCFI types whose pointers may hold code without a prefix of ours, each
+  /// a precise key and the type: where a declaration states them, once it
+  /// names such code; where a definition does, once such code refers to it;
+  /// and where the name of a type's extent does, after a first precise key,
+  /// once that key's type is open, since a call through it hands them back.
+  LinkFactTypeFlow = 6,
+  /// On the name of a type's extent: the precise key of a type whose
+  /// pointers the unit's code may take from code without a prefix of ours.
+  LinkFactTypeOpen = 8,
 };
 enum : uint64_t { LinkFactMaxOverrideSlot = 31 };
 
@@ -1579,6 +1638,14 @@ static const char OverrideAnchorSection[] = ".ovra";
 /// type name, which each image keeps, nor a guard or thread-local wrapper or
 /// initializer, which follow their variables.
 LLVM_ABI bool isVagueEntityName(StringRef Name);
+
+/// Writes the header of link records: the magic, the version and Flags.
+LLVM_ABI void encodeLinkRecordsHeader(raw_ostream &OS, uint64_t Flags);
+
+/// Writes a group of link records, its kind, the size of its payload and the
+/// payload, and empties the payload for the next group.
+LLVM_ABI void encodeLinkRecordGroup(raw_ostream &OS, uint64_t Kind,
+                                    SmallVectorImpl<char> &Payload);
 
 /// Writes a link fact of numeric operands, a symbol being its index.
 LLVM_ABI void encodeLinkFact(raw_ostream &OS, uint64_t Symbol, uint64_t Tag,

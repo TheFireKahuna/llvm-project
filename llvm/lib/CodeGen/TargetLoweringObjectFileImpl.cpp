@@ -1760,6 +1760,16 @@ static int getSelectionForCOFF(const GlobalValue *GV) {
     if (ComdatKey == GV) {
       switch (C->getSelectionKind()) {
       case Comdat::Any:
+        // Every copy of a variable that the one-definition rule governs has
+        // one size, which a Windows Itanium or NT-POSIX object states, so
+        // that the link compares the copies it joins. A weak definition that
+        // another may differ from states nothing.
+        if (isa<GlobalVariable>(GV) &&
+            (GV->hasLinkOnceODRLinkage() || GV->hasWeakODRLinkage()) &&
+            GV->getParent()
+                ->getTargetTriple()
+                .isWindowsItaniumOrNTPOSIXEnvironment())
+          return COFF::IMAGE_COMDAT_SELECT_SAME_SIZE;
         return COFF::IMAGE_COMDAT_SELECT_ANY;
       case Comdat::ExactMatch:
         return COFF::IMAGE_COMDAT_SELECT_EXACT_MATCH;
@@ -2067,6 +2077,30 @@ void TargetLoweringObjectFileCOFF::emitLinkerDirectives(MCStreamer &Streamer,
           Streamer.emitCOFFLinkFact(TM->getSymbol(&GV), Tag, Exprs);
         });
   }
+
+  // The KCFI types whose pointers the unit's code may take from code without
+  // a prefix of ours, and those that a call through a type hands back, each
+  // led by a precise key and its type, stated on the name of the type's
+  // extent.
+  for (bool Open : {true, false})
+    if (NamedMDNode *Types =
+            M.getNamedMetadata(Open ? "kcfi.open" : "kcfi.flows"))
+      for (const MDNode *Node : Types->operands()) {
+        SmallVector<const MCExpr *, 8> Operands;
+        for (unsigned I = 0; I != Node->getNumOperands(); ++I)
+          if (I != 1)
+            Operands.push_back(MCConstantExpr::create(
+                mdconst::extract<ConstantInt>(Node->getOperand(I))
+                    ->getZExtValue(),
+                getContext()));
+        Streamer.emitCOFFLinkFact(
+            getContext().getOrCreateSymbol(COFF::KCFITypeName{
+                COFF::KCFITypeName::Extent, false, false,
+                uint32_t(mdconst::extract<ConstantInt>(Node->getOperand(1))
+                             ->getZExtValue())}
+                                               .str()),
+            Open ? COFF::LinkFactTypeOpen : COFF::LinkFactTypeFlow, Operands);
+      }
 
   // Emit /INCLUDE: flags for each used global as necessary.
   if (const auto *LU = M.getNamedGlobal("llvm.used")) {

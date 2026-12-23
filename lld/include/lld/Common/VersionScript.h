@@ -31,6 +31,11 @@ struct VersionDefinition {
 
 bool hasWildcard(StringRef s);
 
+// Names a version in a diagnostic, as VER_NDX_LOCAL, VER_NDX_GLOBAL or
+// version 'name'.
+std::string getVersionName(ArrayRef<VersionDefinition> versionDefinitions,
+                           uint16_t id);
+
 // Demangles a symbol name for extern "C++" patterns, keeping its version.
 std::string demangleForVersion(StringRef name);
 
@@ -40,13 +45,15 @@ class VersionScriptParser : public ScriptLexer {
 public:
   VersionScriptParser(
       CommonLinkerContext &ctx, MemoryBufferRef mb, bool isUnderSysroot,
-      llvm::SmallVectorImpl<VersionDefinition> &versionDefinitions)
+      SmallVector<VersionDefinition, 0> &versionDefinitions)
       : ScriptLexer(ctx, mb, isUnderSysroot),
         versionDefinitions(versionDefinitions) {}
 
   // Reads a file that holds nothing but version nodes.
   void readVersionScript();
   void readVersionScriptCommand();
+  // Reads a dynamic list, a version node of global patterns alone, into list.
+  void readDynamicList(SmallVector<SymbolVersion, 0> &list);
   std::pair<SmallVector<SymbolVersion, 0>, SmallVector<SymbolVersion, 0>>
   readSymbols();
 
@@ -55,7 +62,7 @@ private:
   void readAnonymousDeclaration();
   void readVersionDeclaration(StringRef verStr);
 
-  llvm::SmallVectorImpl<VersionDefinition> &versionDefinitions;
+  SmallVector<VersionDefinition, 0> &versionDefinitions;
 };
 
 // Wildcard patterns in precedence order.

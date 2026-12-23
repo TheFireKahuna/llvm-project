@@ -102,7 +102,7 @@
 # RUN: llvm-mc -filetype=obj -triple=aarch64-windows-itanium q.s -o q.obj
 # RUN: not lld-link -machine:arm64 -dll -noentry q.obj exe.lib -out:bad.dll \
 # RUN:   2>&1 | FileCheck --check-prefix=NORT %s
-# NORT: error: __imp_hfn, imported from host.exe, is bound by name as the image starts, which needs __llvm_fill_dll_imports; link the builtins library
+# NORT: error: the image binds or computes words as it starts, which needs the runtime's __llvm_fill_dll_imports; link the builtins library
 
 #--- host.s
 .text

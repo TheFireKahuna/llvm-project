@@ -154,14 +154,6 @@ bool SymbolTable::assignExactVersion(SymbolVersion ver, uint16_t versionId) {
   // Get a list of symbols which we need to assign the version to.
   SmallVector<Symbol *, 0> syms = findByVersion(ver);
 
-  auto getName = [&ctx = ctx](uint16_t ver) -> std::string {
-    if (ver == VER_NDX_LOCAL)
-      return "VER_NDX_LOCAL";
-    if (ver == VER_NDX_GLOBAL)
-      return "VER_NDX_GLOBAL";
-    return ("version '" + ctx.arg.versionDefinitions[ver].name + "'").str();
-  };
-
   // Assign the version.
   for (Symbol *sym : syms) {
     // Skip symbols containing version info because symbol versions specified
@@ -179,7 +171,9 @@ bool SymbolTable::assignExactVersion(SymbolVersion ver, uint16_t versionId) {
       continue;
 
     Warn(ctx) << "attempt to reassign symbol '" << ver.name << "' of "
-              << getName(sym->versionId) << " to " << getName(versionId);
+              << getVersionName(ctx.arg.versionDefinitions, sym->versionId)
+              << " to "
+              << getVersionName(ctx.arg.versionDefinitions, versionId);
   }
   return !syms.empty();
 }

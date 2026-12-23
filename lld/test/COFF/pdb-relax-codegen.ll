@@ -1,7 +1,8 @@
 ; REQUIRES: x86, aarch64
 
 ;; Compiled code through LLD: f's tail call to the next chunk, g, is deleted, and
-;; g's shorter jumps, padding, unwind data, procedures and lines follow.
+;; g's shorter jumps, padding, unwind data, procedures and lines follow. The
+;; tail call's line stays, at f's end, and covers no byte.
 
 ; RUN: llc -mtriple=x86_64-windows-itanium -function-sections -O2 \
 ; RUN:   -filetype=obj %s -o %t.x64.obj
@@ -32,8 +33,8 @@
 ; X64-UNWIND:      StartAddress: (0x180001024)
 ; X64-UNWIND-NEXT: EndAddress: (0x180001041)
 
-; X64-PDB:      0001:00000010-00000012, line/addr entries = 1
-; X64-PDB-NEXT: 2 00000010 !
+; X64-PDB:      0001:00000010-00000012, line/addr entries = 2
+; X64-PDB-NEXT: 2 00000010 ! 3 00000012 !
 ; X64-PDB:      0001:00000020-00000042, line/addr entries = 5
 ; X64-PDB-NEXT: 6 00000020 ! 7 00000020 ! 8 0000002E ! 9 00000035 ! 10 00000041 !
 ; X64-PDB:      S_GPROC32 [size = 44] `f`
@@ -52,8 +53,8 @@
 ; A64-EMPTY:
 ; A64-UNWIND: FunctionLength: 48
 
-; A64-PDB:      0001:00000004-00000008, line/addr entries = 1
-; A64-PDB-NEXT: 2 00000004 !
+; A64-PDB:      0001:00000004-00000008, line/addr entries = 2
+; A64-PDB-NEXT: 2 00000004 ! 3 00000008 !
 ; A64-PDB:      0001:00000008-00000044, line/addr entries = 5
 ; A64-PDB-NEXT: 6 00000008 ! 7 00000008 ! 8 00000020 ! 9 00000028 ! 10 00000034 !
 ; A64-PDB:      S_GPROC32 [size = 44] `f`

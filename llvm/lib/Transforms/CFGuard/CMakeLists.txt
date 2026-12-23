@@ -8,6 +8,8 @@ add_llvm_component_library(LLVMCFGuard
   intrinsics_gen
 
   LINK_COMPONENTS
+  Analysis
+  BinaryFormat
   Core
   Support
   TargetParser

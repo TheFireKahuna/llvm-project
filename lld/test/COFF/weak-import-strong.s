@@ -143,7 +143,11 @@ other:
   retq
 .weak fin
 .ifdef VIS
-.link_fact fin, 1, VIS
+.if VIS == 3
+.hidden fin
+.else
+.protected fin
+.endif
 .endif
 
 #--- def.s
@@ -167,7 +171,11 @@ other:
   ret
 .weak fin
 .ifdef VIS
-.link_fact fin, 1, VIS
+.if VIS == 3
+.hidden fin
+.else
+.protected fin
+.endif
 .endif
 
 #--- ntdll.def

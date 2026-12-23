@@ -32,10 +32,11 @@ constexpr bool isRel32Insn(uint16_t Type) {
   return getRelocFamily(Type) == IMAGE_REL_LLVM_REL32_INSN;
 }
 
-/// What the number of an AMD64 family states of its instruction, each in
-/// bits of M. A register is not among them but for an ADDR32_REG, whose
-/// instructions hold theirs in no one place: any other is read from the
-/// site's bytes, at the place the family and these fix (getSiteReg).
+/// What the number of an AMD64 family, or of a TLS_STEP on either machine,
+/// states of its instruction, each in bits of M. A register is not among them
+/// but for an ADDR32_REG, whose instructions hold theirs in no one place: any
+/// other is read from the site's bytes, at the place the family and these fix
+/// (getSiteReg).
 enum class SiteField : uint8_t {
   Rex2,      ///< The prefix is REX2, a byte longer than REX.
   Prefix,    ///< The bytes of the prefix before the opcode: 0, REX 1, REX2 2.
@@ -56,6 +57,8 @@ enum class SiteField : uint8_t {
   Word,      ///< The record's word: 0, 8 or 12.
   Indexed,   ///< Only fused indexes read the register.
   Form,      ///< The object's SiteForms entry that is the direct form.
+  Step,      ///< The step of a record's chain (getTlsStep).
+  Arm,       ///< The arm whose register an ARM64 select writes: 1 or 2.
 };
 struct SiteBits {
   SiteField Field;
@@ -84,7 +87,9 @@ struct SiteLayout {
 /// four bytes. A FUSED_WORD is the load of a record's word, of 64 bits for
 /// word 0 and 32 otherwise. A FUSED_ACCESS or FUSED_INDEX is at its
 /// instruction's first byte; its form is NoSiteForm for none, or for the
-/// entry of the marker's SiteFactForm.
+/// entry of the marker's SiteFactForm. A TLS_STEP states its step, and on
+/// AMD64 its instruction's length, on ARM64 a select's arm; its direct form is
+/// its marker's SiteFactForm.
 // clang-format off
 inline constexpr SiteLayout SiteLayouts[] = {
     {IMAGE_REL_LLVM_LEA,           {{SiteField::Rex2, 0, 1}, {SiteField::FlagsDead, 1, 1}}},
@@ -103,6 +108,7 @@ inline constexpr SiteLayout SiteLayouts[] = {
     {IMAGE_REL_LLVM_FUSED_WORD,    {{SiteField::Length, 0, 2}, {SiteField::Dest, 2, 4}, {SiteField::Word, 6, 2}, {SiteField::Indexed, 8, 1}}},
     {IMAGE_REL_LLVM_FUSED_ACCESS,  {{SiteField::Length, 0, 4}, {SiteField::Form, 4, 9}}},
     {IMAGE_REL_LLVM_FUSED_INDEX,   {{SiteField::Length, 0, 4}, {SiteField::Form, 4, 9}}},
+    {IMAGE_REL_LLVM_TLS_STEP,      {{SiteField::Length, 0, 4}, {SiteField::Arm, 0, 2}, {SiteField::Step, 4, 3}}},
 };
 // clang-format on
 enum : uint16_t { NoSiteForm = 511 };
@@ -414,17 +420,33 @@ constexpr uint16_t getFoldType(uint16_t Type) {
 }
 
 /// M of an ARM64 PAGEBASE_REL21_FOLD: the instruction directly after its
-/// adrp, which alone reads the adrp's register and writes it. An add of the
-/// same address's low 12 bits makes the two one adr, and a load there of a
-/// word, a doubleword or a sign-extended word one literal load, numbered as
+/// adrp, which alone reads the adrp's register, and writes it or is the last
+/// to read it. An add of the same address's low 12 bits makes the two one
+/// adr, and a load there with a literal form one literal load, numbered as
 /// Arm64AccessKind numbers the loads. Read is a doubleword's load that is a
 /// fused read. The second instruction has no relocation of its own.
-enum class FoldKind : uint8_t { Add, LoadW, LoadX, LoadSW, Read };
+enum class FoldKind : uint8_t {
+  Add,
+  LoadW,
+  LoadX,
+  LoadSW,
+  Read,
+  LoadS,
+  LoadD,
+  LoadQ
+};
 /// Whether \p Type is at the adrp of such a pair, which is one site with the
-/// instruction after it.
+/// instruction after it: an address's, or the word's of a thread-local's
+/// offset from the thread pointer, whose load is a doubleword's.
 constexpr bool isPairSite(uint16_t Machine, uint16_t Type) {
   return Machine == IMAGE_FILE_MACHINE_ARM64 &&
-         getRelocFamily(Type) == IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD;
+         (getRelocFamily(Type) == IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD ||
+          Type == IMAGE_REL_LLVM_GOTTPOFF_PAGE21_FOLD);
+}
+constexpr FoldKind getFoldKind(uint16_t Type) {
+  return Type == IMAGE_REL_LLVM_GOTTPOFF_PAGE21_FOLD
+             ? FoldKind::LoadX
+             : FoldKind(Type - IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD);
 }
 /// A TLS_BASE's index: bits 0-4 the base, 5-9 the thread pointer; on AMD64
 /// bit 10 a displacement byte in the second load (23 bytes, not 22), on ARM64
@@ -481,13 +503,22 @@ constexpr FusedWord getFusedWord(uint16_t Machine, uint16_t Type) {
 }
 
 /// How the access an ARM64 FUSED_ACCESS marks holds its offset, in M's low
-/// three bits: an unsigned immediate scaled by the size, the three loads with
+/// three bits: an unsigned immediate scaled by the size, the six loads with
 /// a literal form apart; or an ldp or stp's signed 7-bit one. Arm64OwnSite:
 /// the instruction before is a fused read of the same pointer into its
 /// register, the one before that the adrp of that register which the read
 /// reads through, and nothing jumps to the read or to the site: the site
 /// alone reads that adrp, as a fused add that states the same does.
-enum class Arm64AccessKind : uint8_t { Scaled, LoadW, LoadX, LoadSW, Pair };
+enum class Arm64AccessKind : uint8_t {
+  Scaled,
+  LoadW,
+  LoadX,
+  LoadSW,
+  Pair,
+  LoadS,
+  LoadD,
+  LoadQ
+};
 constexpr Arm64AccessKind getArm64AccessKind(uint16_t Type) {
   return Arm64AccessKind((Type - IMAGE_REL_LLVM_FUSED_ACCESS) & 7);
 }
@@ -525,6 +556,77 @@ enum class Arm64IndexKind : uint8_t {
   LoadPair,
 };
 
+/// What a TLS_STEP does in a record chain: load the place (and on ARM64 the
+/// form), form the base, load the wide word (and rotate it, where one
+/// instruction does both), rotate, decode with the key (and rotate, on ARM64),
+/// test the form, select the base.
+enum class ChainStep : uint8_t {
+  None,
+  Place,
+  Base,
+  Wide,
+  Rotate,
+  Decode,
+  Form,
+  Select,
+};
+
+/// What a step of bits 4-6 of a TLS_STEP's M fixes: the value it reads, as
+/// SiteFactIndex's word numbers it, in its first register source where
+/// ViaFirst and else its second or only one; the ARM64 Arm64IndexKind of its
+/// instruction; and whether it has a direct form. A select's first source is
+/// the wide word and its second the base.
+struct TlsStep {
+  ChainStep Step;
+  uint8_t Reads;
+  bool ViaFirst;
+  Arm64IndexKind Kind;
+  bool Direct;
+};
+constexpr TlsStep getTlsStep(uint16_t Machine, unsigned Step) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  const TlsStep Steps[] = {
+      {ChainStep::Place, 0, false, Arm64IndexKind::LoadPair, true},
+      {ChainStep::Base, SiteFactIndexPlace, false, Arm64IndexKind::Add, true},
+      {ChainStep::Wide, SiteFactIndexPlace, false, Arm64IndexKind::Mem8, true},
+      {ChainStep::Rotate, SiteFactIndexWide, false, Arm64IndexKind::Register,
+       false},
+      {ChainStep::Decode, SiteFactIndexWide, AMD64, Arm64IndexKind::Register,
+       false},
+      {ChainStep::Form, uint8_t(AMD64 ? 0 : SiteFactIndexForm), false,
+       Arm64IndexKind::Register, false},
+      {ChainStep::Select, SiteFactIndexWide, false, Arm64IndexKind::Register,
+       true}};
+  return Steps[Step];
+}
+// A wide executable's place, which an 8-byte load's scaled immediate takes.
+static_assert(TP_H % 8 == 0 && TP_H < 32768);
+
+/// SiteFactIndex at an access: the record's word, 0, 8 or 12,
+/// SiteFactViaFirst and SiteFactGuardTest. At a TLS_STEP, getTlsStepSite gives
+/// what the type states: the value its step reads and the arms of a select, the
+/// first on AMD64, whose cmov writes it, and on ARM64 as the number says.
+struct IndexSite {
+  uint8_t Word;
+  bool ViaFirst;
+  ChainStep Step;
+  bool FirstArm, SecondArm, GuardTest = false;
+};
+constexpr IndexSite getIndexSite(uint64_t Fact) {
+  return {uint8_t(Fact & 15),
+          bool(Fact & SiteFactViaFirst),
+          ChainStep::None,
+          false,
+          false,
+          bool(Fact & SiteFactGuardTest)};
+}
+constexpr IndexSite getTlsStepSite(uint16_t Machine, uint16_t Type) {
+  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
+  TlsStep S = getTlsStep(Machine, getSiteField(Type, SiteField::Step));
+  unsigned Arm = AMD64 ? 1 : getSiteField(Type, SiteField::Arm);
+  return {S.Reads, S.ViaFirst, S.Step, bool(Arm & 1), bool(Arm & 2)};
+}
+
 /// M of a MEM_JUMP or MEM_JUMP_TAIL: bits 0-1 the prefixes before the jmp's
 /// opcode. Above them a MEM_JUMP_TAIL has 0, or 1 plus the condition of a jcc
 /// rel8 directly before the jmp that jumps over it alone, which nothing else
@@ -546,12 +648,18 @@ inline unsigned getFormClass(uint16_t Machine, uint16_t Type) {
   switch (R->Form) {
   case FormClass::Uleb:
     return R->Form + M;
-  // A fused read has a doubleword load's forms.
+  // A doubleword's load, a fused read's among them, has a pointer's forms,
+  // and any other load the forms of a value's.
   case FormClass::PairAdd:
-    return R->Form +
-           (M == unsigned(FoldKind::Read) ? unsigned(FoldKind::LoadX) : M);
+    return M == unsigned(FoldKind::Add) ? FormClass::PairAdd
+           : M == unsigned(FoldKind::LoadX) || M == unsigned(FoldKind::Read)
+               ? FormClass::PairX
+               : FormClass::PairLoad;
   case FormClass::IndexAdd: {
-    // By Arm64IndexKind.
+    // By Arm64IndexKind, a TLS_STEP's by its step's.
+    if (R->Type == IMAGE_REL_LLVM_TLS_STEP)
+      M = unsigned(
+          getTlsStep(Machine, getSiteField(Type, SiteField::Step)).Kind);
     constexpr uint8_t ByKind[] = {
         FormClass::IndexAdd, FormClass::Index1,    FormClass::Index2,
         FormClass::Index4,   FormClass::Index8,    FormClass::Index16,
@@ -630,6 +738,7 @@ inline SiteExtent getSiteExtent(uint16_t Machine, uint16_t Type,
   case IMAGE_REL_LLVM_FUSED_WORD:
   case IMAGE_REL_LLVM_FUSED_ACCESS:
   case IMAGE_REL_LLVM_FUSED_INDEX:
+  case IMAGE_REL_LLVM_TLS_STEP:
     E.After = getSiteField(Type, SiteField::Length);
     break;
   case IMAGE_REL_LLVM_TLS_BASE:
@@ -683,10 +792,12 @@ inline unsigned getJumpBytes(unsigned M, bool Long, uint8_t *Out) {
   }
 }
 
-/// A bit of an AMD64 MEM_LOAD or FUSED_READ field, which holds no addend: the
+/// Bits of an AMD64 MEM_LOAD or FUSED_READ field, which holds no addend: the
 /// flags are dead at the load, so the linker may write a zero there with an
-/// instruction that changes them, or run such code before it.
-enum : uint32_t { LoadFlagsDead = 0x20 };
+/// instruction that changes them, or run such code before it; and rcx, or rax
+/// where the load writes rcx, is dead there, so a guard that keeps the flags
+/// tests with it and saves nothing.
+enum : uint32_t { LoadFlagsDead = 0x20, LoadHelperDead = 0x40 };
 
 /// Code that changes the flags and the register may go before the AMD64
 /// instruction of \p Type with field \p Field in a section the linker resizes.
@@ -701,68 +812,6 @@ constexpr bool mayPutCodeBefore(uint16_t Type, uint32_t Field) {
   return getSiteField(Type, SiteField::FlagsDead);
 }
 
-
-/// What a FUSED_INDEX does in an owned-model record chain where its word is
-/// no record offset: load the place, form the base, load the wide word,
-/// rotate, decode with the key, test the form, select the base; Second is a
-/// second marker of one pointer at an instruction.
-enum class ChainStep : uint8_t {
-  None,
-  Place,
-  Base,
-  Wide,
-  Rotate,
-  Decode,
-  Form,
-  Select,
-  Second,
-};
-
-/// SiteFactIndex beside its word and SiteFactViaFirst: bits 5-6 refine the
-/// step (1 second step of a value, 2 select, 3 second marker); on ARM64 bits
-/// 7 and 8 say a select writes its first or its second arm's register, and
-/// on AMD64 a select always writes its first's.
-enum : uint64_t {
-  SiteFactIndexStepShift = 5,
-  SiteFactIndexFirstArm = 128,
-  SiteFactIndexSecondArm = 256,
-};
-struct IndexSite {
-  /// The record's word, 0, 8 or 12, or with a step what the register holds.
-  uint8_t Word;
-  bool ViaFirst;
-  ChainStep Step;
-  bool FirstArm, SecondArm;
-};
-constexpr IndexSite getIndexSite(uint16_t Machine, uint64_t Fact) {
-  bool AMD64 = Machine == IMAGE_FILE_MACHINE_AMD64;
-  unsigned Word = Fact & 15, Refine = Fact >> SiteFactIndexStepShift & 3;
-  ChainStep Step = Word > SiteFactIndexForm ? ChainStep::None
-                   : Refine == 3            ? ChainStep::Second
-                   : Word == 0 ? (Refine ? ChainStep::Form : ChainStep::Place)
-                   : Word == SiteFactIndexPlace
-                       ? (Refine ? ChainStep::Wide : ChainStep::Base)
-                   : Refine == 2               ? ChainStep::Select
-                   : Word == SiteFactIndexBase ? ChainStep::Wide
-                   : Word == SiteFactIndexForm ? ChainStep::Form
-                   : Refine                    ? ChainStep::Decode
-                                               : ChainStep::Rotate;
-  return {uint8_t(Word), bool(Fact & SiteFactViaFirst), Step,
-          AMD64 || (Fact & SiteFactIndexFirstArm),
-          !AMD64 && (Fact & SiteFactIndexSecondArm)};
-}
-constexpr uint64_t makeIndexSite(uint16_t Machine, const IndexSite &S) {
-  ChainStep First = getIndexSite(Machine, S.Word).Step;
-  unsigned Refine = S.Step == ChainStep::Second   ? 3
-                    : S.Step == ChainStep::Select ? 2
-                                                  : S.Step != First;
-  return S.Word | (S.ViaFirst ? SiteFactViaFirst : 0) |
-         Refine << SiteFactIndexStepShift |
-         (Machine != IMAGE_FILE_MACHINE_AMD64 && S.FirstArm
-              ? SiteFactIndexFirstArm
-              : 0) |
-         (S.SecondArm ? SiteFactIndexSecondArm : 0);
-}
 
 /// SiteFactThreadPointer: bits 0-4 the register, bits 5-13 the SiteForms
 /// entry that is the instruction with that register in the place of the one
@@ -799,6 +848,21 @@ inline bool relocationMayResizeCode(uint16_t Machine, uint16_t Type,
     return Symbol.consume_front("__imp_") && Symbol == TP::Key;
   const RelocRow *R = getRelocRow(Machine, Type);
   return R && R->has(RelocFlag::Resizes);
+}
+
+/// Whether the code at \p Type is a site that the linker may resize, in a
+/// section that it resizes: one that it may put code before, where \p Field
+/// is what its field holds; one that reaches another section, as \p Away
+/// says, and that a guard's call may go before; or one whose rewrite may
+/// change its size, a jump among them only where it leaves its section. The
+/// assembler ends a fragment with each, and the linker gives any other only
+/// forms of the bytes it has.
+inline bool isResizableSite(uint16_t Machine, uint16_t Type, uint32_t Field,
+                            StringRef Symbol, bool Away) {
+  return mayPutCodeBefore(Type, Field) ||
+         (Away && hasRelocFlag(Machine, Type, RelocFlag::Waits)) ||
+         (relocationMayResizeCode(Machine, Type, Symbol) &&
+          (Away || getRelocFamily(Type) != IMAGE_REL_LLVM_JUMP));
 }
 
 } // namespace COFF

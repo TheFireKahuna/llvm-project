@@ -14,6 +14,13 @@ class P<string name, string help> :
 class P_priv<string name> :
       Joined<["/", "-", "/?", "-?"], name#":">;
 
+// Same as P<>, also in ld.lld's spellings, --name=value and --name value.
+multiclass PE<string name, string help> {
+  def NAME : P<name, help>;
+  def : Separate<["--", "-"], name>, Alias<!cast<Option>(NAME)>;
+  def : Joined<["--", "-"], name#"=">, Alias<!cast<Option>(NAME)>;
+}
+
 // Boolean flag which can be suffixed by ":no". Using it unsuffixed turns the
 // flag on and using it suffixed by ":no" turns it off.
 multiclass B<string name, string help_on, string help_off> {
@@ -43,6 +50,9 @@ def color_diagnostics_eq: Joined<["--"], "color-diagnostics=">,
     HelpText<"Use colors in diagnostics (default: auto)">,
     MetaVarName<"[auto,always,never]">;
 def defaultlib : P<"defaultlib", "Add the library to the list of input files">;
+def delay : P<"delay",
+    "Delay-load option: unload (write unload tables), nobind, or "
+    "nocanonical:<dll> (its functions' addresses stay their thunks')">;
 def delayload : P<"delayload", "Delay loaded DLL name">;
 def diasdkdir : P<"diasdkdir", "Set the location of the DIA SDK">;
 def discard_section : P<"discard-section", "Discard input sections by name">;
@@ -69,6 +79,8 @@ def dependentloadflag : F<"dependentloadflag">;
 def dependentloadflag_opt : P<"dependentloadflag",
     "Sets the default load flags used to resolve the statically linked imports of a module">;
 def guard   : P<"guard", "Control flow guard">;
+def guardsym : P<"guardsym",
+                "Suppress a symbol as a Control Flow Guard call target">;
 def heap    : P<"heap", "Size of the heap">;
 def icfsection : P<"icfsection",
     "Let /opt:icf fold the read-only data of the named section">;
@@ -274,6 +286,68 @@ defm demangle : B<"demangle",
 def include_optional : Joined<["/", "-", "/?", "-?"], "includeoptional:">,
     HelpText<"Add symbol as undefined, but allow it to remain undefined">;
 def kill_at : F<"kill-at">;
+def export_dynamic : F<"export-dynamic">,
+    HelpText<"Also export each definition of default or protected visibility "
+             "that is not link-once">;
+defm exclude_libs : PE<"exclude-libs",
+    "Keep the symbols of the named archives, or of ALL, out of the exports">;
+def Bno_symbolic : F<"Bno-symbolic">,
+    HelpText<"Let another image's definition stand for a DLL's own (default)">;
+def Bsymbolic : F<"Bsymbolic">,
+    HelpText<"Bind a DLL's references to its own definitions">;
+def Bsymbolic_functions : F<"Bsymbolic-functions">,
+    HelpText<"Bind a DLL's references to its own functions">;
+def Bsymbolic_non_weak : F<"Bsymbolic-non-weak">,
+    HelpText<"Bind a DLL's references to its own definitions that are not "
+             "weak">;
+def Bsymbolic_non_weak_functions : F<"Bsymbolic-non-weak-functions">,
+    HelpText<"Bind a DLL's references to its own functions that are not weak">;
+def ignore_offers : P<"ignore-offers",
+    "Keep the image's own copies of the vague entities that the DLL keeps">,
+    MetaVarName<"<dll>">;
+def ignore_function_address_equality : P<"ignore-function-address-equality",
+    "Give the input's references to functions that another image provides "
+    "the address of the import's stub">,
+    MetaVarName<"<object|archive>">;
+def ignore_function_address_equality_all :
+    F<"ignore-function-address-equality">,
+    HelpText<"Give every input's references to functions that another image "
+             "provides the address of the import's stub">;
+def allow_vague_duplicate : P<"allow-vague-duplicate",
+    "Accept that images keep their own copies of the vague entity, or of "
+    "every one that the image keeps">,
+    MetaVarName<"<entity|@dll>">;
+def offers_baseline : P<"offers-baseline",
+    "Mark the vague entities that the import library of an older release of "
+    "the DLL does not export">,
+    MetaVarName<"<lib>">;
+def offers_epoch : F<"offers-epoch">,
+    HelpText<"Export an epoch of what the DLL keeps, which a release that "
+             "keeps more renames">;
+def funcoverride : F<"funcoverride">,
+    HelpText<"Read the function-override records of objects that LLVM did "
+             "not make for Windows Itanium or NT-POSIX">;
+def funcoverridedisablefunc : P<"funcoverridedisablefunc",
+    "Keep the default bodies of the named functions, with no record">,
+    MetaVarName<"<function>[,<function>...]">;
+def funcoverrideemitcand : P_priv<"funcoverrideemitcand">;
+defm funcoverrideoncallsites : B_priv<"funcoverrideoncallsites">;
+def unresolved_host_imports : F<"unresolved-host-imports">,
+    HelpText<"Import what nothing in a DLL's link defines from the executable "
+             "that loads the DLL">;
+def no_undefined : Flag<["--", "-"], "no-undefined">,
+    HelpText<"Report what nothing in the link defines (default)">;
+def z : Separate<["-"], "z">, MetaVarName<"<option>">,
+    HelpText<"defs: as --no-undefined">;
+defm version_script : PE<"version-script",
+    "Read a GNU version script: its local: names are not exported, and a "
+    "global: name with no wildcard is">;
+defm dynamic_list : PE<"dynamic-list",
+    "Also export the definitions that the dynamic list names">;
+defm export_dynamic_symbol : PE<"export-dynamic-symbol",
+    "Also export the definitions that the pattern names">;
+defm export_dynamic_symbol_list : PE<"export-dynamic-symbol-list",
+    "Also export the definitions that the list's patterns name">;
 defm lld_allow_duplicate_weak : B_priv<"lld-allow-duplicate-weak">;
 def lldemit : P<"lldemit", "Specify output type">;
 def lldmingw : F<"lldmingw">;
@@ -333,6 +407,17 @@ defm lto_pgo_warn_mismatch: B<
      "lto-pgo-warn-mismatch",
      "turn on warnings about profile cfg mismatch (default)>",
      "turn off warnings about profile cfg mismatch">;
+defm lto_whole_program_visibility: B<
+     "lto-whole-program-visibility",
+     "Asserts that the LTO link has whole program visibility",
+     "Asserts that the LTO link might not have whole program visibility (default)">;
+defm lto_validate_all_vtables_have_type_infos: B<
+     "lto-validate-all-vtables-have-type-infos",
+     "Validate that all vtables have type infos for LTO link",
+     "Do not validate that all vtables have type infos for LTO link (default)">;
+def lto_known_safe_vtables: P<"lto-known-safe-vtables",
+    "Under /lto-validate-all-vtables-have-type-infos, skip validation of "
+    "these vtables (_ZTV symbols)">;
 def dash_dash_version : Flag<["--"], "version">,
   HelpText<"Display the version number and exit">;
 def threads
@@ -341,10 +426,12 @@ def threads
 def call_graph_ordering_file: P<
     "call-graph-ordering-file",
     "Layout sections to optimize the given callgraph">;
-defm call_graph_profile_sort: B<
+def call_graph_profile_sort: P<
     "call-graph-profile-sort",
-    "Reorder sections with call graph profile (default)",
-    "Do not reorder sections with call graph profile">;
+    "Reorder sections with call graph profile: cdsort, hfsort (default but in "
+    "an image of typed objects) or none">;
+def : F<"call-graph-profile-sort">, Alias<call_graph_profile_sort>,
+    AliasArgs<["cdsort"]>;
 def print_symbol_order: P<
     "print-symbol-order",
     "Print a symbol order specified by /call-graph-ordering-file and "
@@ -419,7 +506,6 @@ def nocoffgrpinfo: F<"nocoffgrpinfo">;
 def noexp : F<"noexp">;
 def novcfeature: F<"novcfeature">;
 
-def delay : P_priv<"delay">;
 def errorreport : P_priv<"errorreport">;
 def idlout : P_priv<"idlout">;
 def ilk : P_priv<"ilk">;
@@ -430,4 +516,3 @@ def maxilksize : P_priv<"maxilksize">;
 def tlbid : P_priv<"tlbid">;
 def tlbout : P_priv<"tlbout">;
 def verbose_all : P_priv<"verbose">;
-def guardsym : P_priv<"guardsym">;

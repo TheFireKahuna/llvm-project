@@ -495,6 +495,44 @@ let Defs = [EFLAGS], hasSideEffects = 1, mayLoad = 1 in
 def TP_CHECK : I<0, Pseudo, (outs), (ins GR64:$tp), "", []>,
                Requires<[In64BitMode]>, Sched<[WriteLoad]>;
 
+// A step of a record chain (llvm.threadlocal.record.base): the instruction
+// Real, with the record last, which its lowering drops and its marker names
+// (IMAGE_REL_LLVM_TLS_STEP), so that no pass reshapes it. It has Real's
+// properties, and is rematerialized where they let it be.
+class TlsStep<Instruction I, int step>
+    : PseudoI<I.OutOperandList, !con(I.InOperandList, (ins i64imm:$record)),
+              []> {
+  Instruction Pseudo = !cast<Instruction>(NAME);
+  Instruction Real = I;
+  bits<3> Step = step;
+  let Defs = I.Defs;
+  let Uses = I.Uses;
+  let mayLoad = !if(!initialized(I.mayLoad), I.mayLoad, I.canFoldAsLoad);
+  let mayStore = false;
+  let hasSideEffects = false;
+  let isReMaterializable = true;
+  let SchedRW = I.SchedRW;
+  let Constraints = I.Constraints;
+}
+
+def TLS_STEP_PLACE      : TlsStep<MOV64rm, 0>;
+def TLS_STEP_BASE       : TlsStep<LEA64r, 1>;
+def TLS_STEP_WIDE       : TlsStep<MOV64rm, 2>;
+def TLS_STEP_WIDE_RORX  : TlsStep<RORX64mi, 2>;
+def TLS_STEP_ROTATE     : TlsStep<ROR64ri, 3>;
+def TLS_STEP_DECODE     : TlsStep<XOR64rr, 4>;
+def TLS_STEP_DECODE_KEY : TlsStep<XOR64rm, 4>;
+def TLS_STEP_FORM       : TlsStep<CMP64mi8, 5>;
+def TLS_STEP_SELECT     : TlsStep<CMOV64rr, 6>;
+
+def TlsSteps : GenericTable {
+  let FilterClass = "TlsStep";
+  let CppTypeName = "TlsStepInfo";
+  let Fields = ["Pseudo", "Real", "Step"];
+  let PrimaryKey = ["Pseudo"];
+  let PrimaryKeyName = "getTlsStep";
+}
+
 let SchedRW = [WriteSystem] in {
 
 // ELF TLS Support

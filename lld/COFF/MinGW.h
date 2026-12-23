@@ -55,7 +55,14 @@ void writeDefFile(COFFLinkerContext &, StringRef name,
 // symbol becomes accessible as `__real_foo`, so you can call that from your
 // wrapper.
 //
-void addWrappedSymbols(SymbolTable &symtab, llvm::opt::InputArgList &args);
+// A /wrap in an object's .drectve wraps as the option does, unless an object
+// defines the symbol. A reference through __imp_foo is one through
+// __imp___wrap_foo, and __imp___real_foo is foo's own pointer. A wrap waits
+// for a reference to foo or __real_foo; addWrappedSymbols returns whether it
+// added a wrap or bound a __real_ name, so that the link resolves again.
+bool addWrappedSymbols(SymbolTable &symtab, llvm::opt::InputArgList &args);
+void addWrappedSymbol(SymbolTable &symtab, StringRef name,
+                      bool fromDirective = false);
 
 void wrapSymbols(SymbolTable &symtab);
 

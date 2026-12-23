@@ -70,6 +70,13 @@ LLVM_ABI void emitLinkerFlagsForGlobalCOFF(raw_ostream &OS,
                                            const GlobalValue *GV,
                                            const Triple &TT, Mangler &Mangler);
 
+/// Returns whether \p F, which is passed its thread pointer and whose symbol
+/// says so, has its plain entry too, the symbol of its name alone that code
+/// passing none reaches, which code generation makes: as a definition where
+/// \p F is one, and as a weak external of its alternate's where \p F is one.
+/// A local function has it only where code passing none reaches it.
+LLVM_ABI bool hasThreadPointerPlainEntry(const Function &F);
+
 /// Returns the marker of the type prefix that \p F is emitted with, or null
 /// if it has none: the function-type-prefix flag of the module of a function
 /// with !kcfi_type, which x86 emits type data for only under the kcfi flag.

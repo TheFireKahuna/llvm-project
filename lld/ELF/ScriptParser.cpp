@@ -63,8 +63,8 @@ public:
         ctx(ctx) {}
 
   void readLinkerScript();
+  using VersionScriptParser::readDynamicList;
   using VersionScriptParser::readVersionScript;
-  void readDynamicList();
   void readDefsym();
 
 private:
@@ -181,28 +181,6 @@ static ExprValue bitOr(LinkerScript &s, ExprValue a, ExprValue b) {
   moveAbsRight(s, a, b);
   return {a.sec, a.forceAbsolute,
           (a.getValue() | b.getValue()) - a.getSecAddr(), a.loc};
-}
-
-void ScriptParser::readDynamicList() {
-  SaveAndRestore saved(lexState, State::VersionNode);
-  expect("{");
-  SmallVector<SymbolVersion, 0> locals;
-  SmallVector<SymbolVersion, 0> globals;
-  std::tie(locals, globals) = readSymbols();
-  expect(";");
-
-  StringRef tok = peek();
-  if (tok.size()) {
-    setError("EOF expected, but got " + tok);
-    return;
-  }
-  if (!locals.empty()) {
-    setError("\"local:\" scope not supported in --dynamic-list");
-    return;
-  }
-
-  for (SymbolVersion v : globals)
-    ctx.arg.dynamicList.push_back(v);
 }
 
 void ScriptParser::readVersion() {
@@ -1825,7 +1803,7 @@ void elf::readVersionScript(Ctx &ctx, MemoryBufferRef mb) {
 
 void elf::readDynamicList(Ctx &ctx, MemoryBufferRef mb) {
   llvm::TimeTraceScope timeScope("Read dynamic list", mb.getBufferIdentifier());
-  ScriptParser(ctx, mb).readDynamicList();
+  ScriptParser(ctx, mb).readDynamicList(ctx.arg.dynamicList);
 }
 
 void elf::readDefsym(Ctx &ctx, MemoryBufferRef mb) {

@@ -81,6 +81,9 @@ class CGCallee {
     llvm::ConstantInt *KCFITypeId;
     /// Whether the pointer's KCFI type was checked where it was loaded.
     bool KCFIChecked;
+    /// Whether only this image can implement the KCFI type, which a class
+    /// with internal linkage salts.
+    bool KCFILocal;
   };
   struct BuiltinInfoStorage {
     const FunctionDecl *Decl;
@@ -126,6 +129,7 @@ public:
     OrdinaryInfo.PointerAuthInfo = pointerAuthInfo;
     OrdinaryInfo.KCFITypeId = nullptr;
     OrdinaryInfo.KCFIChecked = false;
+    OrdinaryInfo.KCFILocal = false;
     assert(functionPtr && "configuring callee without function pointer");
     assert(functionPtr->getType()->isPointerTy());
   }
@@ -214,9 +218,14 @@ public:
     assert(isOrdinary());
     return OrdinaryInfo.KCFITypeId;
   }
-  void setKCFITypeId(llvm::ConstantInt *TypeId) {
+  void setKCFITypeId(llvm::ConstantInt *TypeId, bool Local = false) {
     assert(isOrdinary());
     OrdinaryInfo.KCFITypeId = TypeId;
+    OrdinaryInfo.KCFILocal = Local;
+  }
+  bool isKCFILocal() const {
+    assert(isOrdinary());
+    return OrdinaryInfo.KCFILocal;
   }
   bool isKCFIChecked() const {
     assert(isOrdinary());

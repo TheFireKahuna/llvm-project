@@ -923,6 +923,15 @@ struct coff_bdd_dynamic_relocation {
 
 static constexpr StringLiteral kArm64ECSectionName = ".obj.arm64ec";
 
+/// The nodes of the function-override decision diagram that Diagram begins
+/// with, which selects among Candidates bodies: its coff_bdd_info, of version
+/// 1, and then at least one whole node in its bytes. The first node is a
+/// test; any other is the terminal, a leaf that selects a candidate, or a
+/// test whose edges both lead forward, so that every walk ends. Windows
+/// refuses every record of an image where one is not so.
+LLVM_ABI Expected<ArrayRef<coff_bdd_dynamic_relocation>>
+getBDDNodes(ArrayRef<uint8_t> Diagram, size_t Candidates);
+
 class LLVM_ABI COFFObjectFile : public ObjectFile {
 private:
   COFFObjectFile(MemoryBufferRef Object);
@@ -1650,6 +1659,37 @@ LLVM_ABI Error readCOFFSiteFacts(
                                           uint64_t Fact, uint64_t Value)>
                            Fact);
 
+/// Reads a Sections group: calls \p Resizable with the symbol of each section
+/// that the link may resize, and \p Loops with that of each section with
+/// loops that a cache line is to keep, the places that it is barred from and
+/// its loops as stated, each a ULEB128 of the distance from the last loop's
+/// start times 32 plus the loop's size less one. An error either returns
+/// ends the reading.
+LLVM_ABI Error readCOFFLinkSections(
+    StringRef Payload, function_ref<Error(uint64_t Section)> Resizable,
+    function_ref<Error(uint64_t Section, unsigned Barred, StringRef Loops)>
+        Loops);
+
+/// Reads a Spans group: calls \p List with the symbols of the section that
+/// holds a list's fields and of the one they measure, 0 for the same, and
+/// \p Span with each of its spans' offset in the fields' section, its
+/// COFF::SpanKind and its operand.
+LLVM_ABI Error readCOFFLinkSpans(
+    StringRef Payload, uint16_t Machine,
+    function_ref<Error(uint64_t Fields, uint64_t Measured)> List,
+    function_ref<Error(uint64_t Offset, unsigned Kind, int64_t Operand)>
+        Span);
+
+/// Reads a SiteForms group: calls \p Form as each form begins, and \p Piece
+/// with each of its pieces: its COFF::SiteFormTag; of an instruction of a
+/// form of several, the relocation type that its last bytes take; its bytes;
+/// and its count or offset. A piece of no known tag is the error.
+LLVM_ABI Error readCOFFSiteForms(
+    StringRef Payload, function_ref<void()> Form,
+    function_ref<Error(uint64_t Tag, uint16_t Type, StringRef Bytes,
+                       int64_t Operand)>
+        Piece);
+
 /// An image of an Images group of link records: a DLL, or an image that is
 /// loaded with it.
 struct COFFLinkImage {
@@ -1657,13 +1697,16 @@ struct COFFLinkImage {
     StringRef Name;
     /// COFF::LinkImageEntityFlags.
     uint16_t Flags;
-    uint8_t Log2Align;
+    uint8_t Log2Align = 0;
     /// Where Flags has COFF::LinkImageEntityCheckSum.
     uint32_t CheckSum = 0;
-    uint64_t Size;
+    uint64_t Size = 0;
     /// For a type_info object, the layout shape: its name's blob after the
     /// name and its NUL.
     StringRef Shape;
+    COFF::LinkImageVisibility getVisibility() const {
+      return COFF::LinkImageVisibility(Flags & 3);
+    }
     /// Whether two copies may be one instance: the same size, alignment and
     /// COFF::LinkImageEntityShape flags, as a fill's search compares them,
     /// and for a type_info object the same shape.
@@ -1695,6 +1738,15 @@ LLVM_ABI Error readCOFFLinkImages(StringRef Payload,
 LLVM_ABI void writeCOFFLinkImages(raw_ostream &OS,
                                   ArrayRef<COFFLinkImage> Images);
 
+/// Reads and writes the payload of an ImageCode group: the KCFI types that
+/// an image's code range holds, each with how many of its functions lie
+/// there. Nothing is written of an image whose range holds none.
+LLVM_ABI Error readCOFFLinkImageCode(
+    StringRef Payload, std::vector<std::pair<uint32_t, uint32_t>> &Code);
+LLVM_ABI void
+writeCOFFLinkImageCode(raw_ostream &OS,
+                       ArrayRef<std::pair<uint32_t, uint32_t>> Code);
+
 /// The overridable defaults that an Overrides group of link records states,
 /// by their slots in the override table.
 struct COFFLinkOverrides {
@@ -1720,7 +1772,8 @@ struct COFFLinkOverrides {
 LLVM_ABI Error readCOFFLinkOverrides(StringRef Payload,
                                      COFFLinkOverrides &Overrides);
 
-/// Writes the payload of an Overrides group.
+/// Writes the payload of an Overrides group, nothing where no slot has a
+/// default.
 LLVM_ABI void writeCOFFLinkOverrides(raw_ostream &OS,
                                      const COFFLinkOverrides &Overrides);
 

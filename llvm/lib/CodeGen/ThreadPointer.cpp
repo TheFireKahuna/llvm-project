@@ -233,47 +233,28 @@ static Value *derive(Function &F, Instruction *At, bool Reports) {
 }
 
 // The address of a variable another image may define, through the record
-// whose import pointer is that of <name>$tls: the defining image's place word
-// {place, form, key} and the variable's offset. The base is the thread
-// pointer plus the place, or for a wide image the wide word there decoded
-// with the key the importer's own import of __tp_key holds; the form
-// selects. Every word read is fixed for the life of the thread.
+// whose import pointer is that of <name>$tls: the base of the defining image's
+// thread-locals, which the record and the key the importer's own import of
+// __tp_key holds give with the thread pointer, plus the variable's offset in
+// the record's word.
 static Value *getRecordAddress(IRBuilder<> &B, Module &M, const GlobalValue *GV,
                                unsigned Word, Value *Tp) {
-  LLVMContext &C = M.getContext();
-  Type *I32 = B.getInt32Ty(), *I64 = B.getInt64Ty();
-  PointerType *Ptr = B.getPtrTy();
-  auto *RecordTy = StructType::get(Ptr, I32, I32);
-  auto *Record = cast<GlobalVariable>(
-      M.getOrInsertGlobal((GV->getName() + "$tls").str(), RecordTy));
+  Type *I32 = B.getInt32Ty();
+  auto *Record = cast<GlobalVariable>(M.getOrInsertGlobal(
+      (GV->getName() + "$tls").str(), StructType::get(B.getPtrTy(), I32, I32)));
   Record->setConstant(true);
   Record->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
-  auto *KeyGV = cast<GlobalVariable>(M.getOrInsertGlobal(COFF::TP::Key, I64));
-  KeyGV->setConstant(true);
-  KeyGV->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
-  MDNode *Invariant = MDNode::get(C, {});
-  auto Load = [&](Type *Ty, Value *Addr, uint64_t At) {
-    LoadInst *L = B.CreateAlignedLoad(
-        Ty, B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), Addr, At),
-        Align(Ty == I32 ? 4 : 8));
-    L->setMetadata(LLVMContext::MD_invariant_load, Invariant);
-    return L;
-  };
-  Value *PlaceWord = Load(Ptr, Record, TP_RECORD_PLACE_AT);
-  Value *Direct =
-      B.CreateGEP(B.getInt8Ty(), Tp, Load(I64, PlaceWord, TP_PLACE_AT));
-  Value *WideWord = Load(I64, Direct, 0);
-  Value *Wide =
-      B.CreateIntToPtr(B.CreateXor(B.CreateIntrinsic(Intrinsic::fshr, I64,
-                                                     {WideWord, WideWord,
-                                                      B.getInt64(TP_ROTATE)}),
-                                   Load(I64, KeyGV, 0)),
-                       Ptr);
-  Value *Base = B.CreateSelect(B.CreateICmpNE(Load(I64, PlaceWord, TP_FORM_AT),
-                                              B.getInt64(TP_FORM_DIRECT)),
-                               Wide, Direct);
-  return B.CreateGEP(B.getInt8Ty(), Base,
-                     B.CreateZExt(Load(I32, Record, Word), I64));
+  auto *Key =
+      cast<GlobalVariable>(M.getOrInsertGlobal(COFF::TP::Key, B.getInt64Ty()));
+  Key->setConstant(true);
+  Key->setDLLStorageClass(GlobalValue::DLLImportStorageClass);
+  Value *Base = B.CreateIntrinsic(Intrinsic::threadlocal_record_base, {},
+                                  {Tp, Record, Key});
+  LoadInst *Offset = B.CreateAlignedLoad(
+      I32, B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), Record, Word), Align(4));
+  Offset->setMetadata(LLVMContext::MD_invariant_load,
+                      MDNode::get(M.getContext(), {}));
+  return B.CreateGEP(B.getInt8Ty(), Base, B.CreateZExt(Offset, B.getInt64Ty()));
 }
 
 static bool runImpl(Function &F, DominatorTree &DT, const TargetMachine &TM) {

@@ -474,7 +474,7 @@ if (NOT MSVC)
     )
   endif()
   if (WINDOWS_FILL)
-    list(APPEND x86_64_SOURCES x86_64/fill_entry.S)
+    list(APPEND x86_64_SOURCES x86_64/delay_ensure.S x86_64/fill_entry.S)
   endif()
 
   set(i386_SOURCES

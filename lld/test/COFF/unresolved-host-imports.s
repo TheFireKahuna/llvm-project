@@ -105,7 +105,7 @@ g:
 .weak hweak
 .weak hweakfn
 .weak hhid
-.link_fact hhid, 1, 3
+.hidden hhid
 .data
   .quad hweakfn
 .section .drectve,"yn"

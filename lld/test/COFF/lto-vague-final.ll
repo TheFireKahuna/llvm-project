@@ -5,7 +5,8 @@
 ;; prevail and are final; full and thin LTO import what a plain build does. A
 ;; DLL's own preemptible variables, constants and guards are not final either,
 ;; since it reaches them through cells, unless -Bsymbolic binds them; its
-;; function is, since only its address-takes read the cell.
+;; function is, since only its address-takes read the cell. An executable that
+;; owns its vague entities offers them, so LTO keeps each visible.
 
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llvm-mc -filetype=obj -triple=x86_64-windows-itanium %S/Inputs/fill-entry.s -o fill.obj
@@ -73,6 +74,14 @@
 ; SYM: ,m,plx{{$}}
 ; SYM: ,g,plx{{$}}
 ; SYM: ,_ZGV1g,plx{{$}}
+
+; RUN: %{link} -lldsavetemps exe.bc
+; RUN: FileCheck --check-prefix=OWN --input-file=exe.exe.resolution.txt %s
+; OWN: ,fn,plx{{$}}
+; OWN: ,c,plx{{$}}
+; OWN: ,m,plx{{$}}
+; OWN: ,g,plx{{$}}
+; OWN: ,_ZGV1g,plx{{$}}
 
 ;; The thin LTO cache keys on the resolutions: taking no offer compiles another
 ;; entry, taking them again does not.

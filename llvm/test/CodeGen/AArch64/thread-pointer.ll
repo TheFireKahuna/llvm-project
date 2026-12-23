@@ -157,34 +157,32 @@ define i32 @after_call() "thread-pointer-argument" {
 
 ; The record form: the record, the place word's place and form, the key
 ; through the importer's own import of __tp_key, the wide word decoded,
-; the form's select, the variable's offset. Each instruction that reads a
-; value the chain derived carries a FUSED_INDEX naming it: the place (1), the
-; thread pointer plus it (2), the wide word and its decode (3), the key (4)
-; and the form (5), with ViaFirst (16) where it is the first register source.
+; the form's select, the variable's offset. Each step of the chain carries a
+; TLS_STEP naming the record, its step in the addend's bits 4-6 and, at the
+; select, the arm whose register it writes in bits 0-1: place and form (0),
+; base (1), the wide word at the thread pointer indexed by the place (2),
+; decode (4), the form's test (5), select (6), here writing its second arm.
 ; CHECK-LABEL: record$tp:
 ; CHECK:       ldr x[[R:[0-9]+]], [x[[R]], :fused_lo12:__imp_ext$tls]
 ; CHECK:       ldr x[[P:[0-9]+]], [x[[R]]]
-; CHECK:       ldr w[[O:[0-9]+]], [x[[R]], #8]
-; CHECK:       .site_fact 8, 0
-; CHECK-NEXT:  ldp x[[PL:[0-9]+]], x[[FORM:[0-9]+]], [x[[P]]]
 ; CHECK:       ldr x[[K:[0-9]+]], [x[[K]], :fused_lo12:__imp___tp_key]
 ; CHECK:       ldr x[[K]], [x[[K]]]
-; CHECK:       .site_fact 8, 1
+; CHECK:       ldr w[[O:[0-9]+]], [x[[R]], #8]
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+0
+; CHECK-NEXT:  ldp x[[PL:[0-9]+]], x[[FORM:[0-9]+]], [x[[P]]]
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+32
+; CHECK-NEXT:  ldr x[[W:[0-9]+]], [x28, x[[PL]]]
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+16
 ; CHECK-NEXT:  add x[[T:[0-9]+]], x28, x[[PL]]
-; CHECK:       .site_fact 8, 5
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+80
 ; CHECK-NEXT:  cmp x[[FORM]], #0
-; CHECK:       .site_fact 8, 2
-; CHECK-NEXT:  ldr x[[W:[0-9]+]], [x[[T]]]
-; CHECK:       .site_fact 8, 3
-; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_FUSED_INDEX, __imp___tp_key
-; CHECK-NEXT:  .site_fact 8, 20
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+64
 ; CHECK-NEXT:  eor x[[D:[0-9]+]], x[[K]], x[[W]], ror #17
-; CHECK:       .site_fact 8, 2
-; CHECK:       .site_fact 8, 19
-; CHECK-NEXT:  csel x[[S:[0-9]+]], x[[D]], x[[T]], ne
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+98
+; CHECK-NEXT:  csel x[[T]], x[[D]], x[[T]], ne
 ; CHECK:       .site_fact 8, 8
 ; CHECK-NEXT:  .site_fact 14, 28
-; CHECK-NEXT:  ldr w0, [x[[S]], x[[O]]]
+; CHECK-NEXT:  ldr w0, [x[[T]], x[[O]]]
 define i32 @record() "thread-pointer-argument" {
   %p = call ptr @llvm.threadlocal.address.p0(ptr @ext)
   %v = load i32, ptr %p
@@ -192,7 +190,7 @@ define i32 @record() "thread-pointer-argument" {
 }
 
 ; The access says it reads the thread pointer only where the register the
-; direct arm read it from still holds it, and nothing keeps it there for the
+; base step read it from still holds it, and nothing keeps it there for the
 ; access: an entry's derivation, in a register the call clobbers, is held at
 ; the first access and not at the second, and the frame saves no register for
 ; it.
@@ -202,7 +200,7 @@ define i32 @record() "thread-pointer-argument" {
 ; CHECK-NEXT:  stp x21, x30, [sp, #16]
 ; CHECK-NEXT:  .seh_save_lrpair x21, 16
 ; CHECK-NEXT:  .seh_endprologue
-; CHECK:       .site_fact 8, 1
+; CHECK:       .reloc {{.*}}, IMAGE_REL_LLVM_TLS_STEP, __imp_ext$tls+16
 ; CHECK-NEXT:  add x{{[0-9]+}}, x[[TP:[0-9]+]], x
 ; CHECK:       .site_fact 8, 8
 ; CHECK-NEXT:  .site_fact 14, [[TP]]

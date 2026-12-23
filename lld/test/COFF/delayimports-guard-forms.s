@@ -164,7 +164,15 @@
 # RUN:   -o bad-a64.obj
 # RUN: not %{link} d-a64.lib e-a64.lib bad-a64.obj rt-a64.obj -include:bad \
 # RUN:   -out:bad.dll 2>&1 | FileCheck --check-prefix=BAD %s
-# BAD: error: bad-a64.obj: .text+0x0: IMAGE_REL_ARM64_REL21 reaches t1, which holds the address of a function of a delay-loaded DLL, in an instruction that does not compute its address from a page, which the link cannot guard
+# BAD: error: bad-a64.obj: .text+0x0: IMAGE_REL_ARM64_REL21 reaches t1, whose value the loading of a delay-loaded DLL gives, in an instruction that does not compute its address from a page, which the link cannot guard
+
+## So is another producer's.
+# RUN: %{mc} -triple=aarch64-windows-msvc foreign-adr-a64.s \
+# RUN:   -o foreign-adr-a64.obj
+# RUN: not %{link} d-a64.lib e-a64.lib reads-a64.obj rt-a64.obj \
+# RUN:   foreign-adr-a64.obj -include:fa -out:fa.dll 2>&1 | \
+# RUN:   FileCheck --check-prefix=FOREIGN-ADR %s
+# FOREIGN-ADR: error: foreign-adr-a64.obj: .text+0x0: IMAGE_REL_ARM64_REL21 reaches t1, whose value the loading of a delay-loaded DLL gives, in an instruction that does not compute its address from a page, which the link cannot guard
 
 # RUN: lld-link -machine:x64 -def:d.def -out:d.lib
 # RUN: lld-link -machine:x64 -def:e.def -out:e.lib
@@ -197,6 +205,10 @@
 # X64-NEXT: nopl (%rax)
 # X64-NEXT: callq
 # X64-NEXT: nopl (%rax)
+## A load of g's entry into rcx whose object states rax dead calls a stub
+## that tests with rax and saves nothing.
+# X64-NEXT: callq 0x[[#%x,FREE:]]
+# X64-NEXT: nop
 ## A foreign object without addrsig or .gfids observes k, whose entry it reads;
 ## one with .gfids observes k2 through .giats.
 # X64:      <other>:
@@ -215,9 +227,17 @@
 # X64:      [[#REX2]]: 51 pushq %rcx
 # X64:      d5 48 8b 0d {{.*}} movq {{.*}}(%rip), %r17 {{.*}}# 0x[[#GATE]]
 # X64:      d5 48 8b 0d {{.*}} movq {{.*}}(%rip), %r17 {{.*}}# 0x[[#FAP8-8]]
+# X64:      [[#FREE]]: 48 8d 05 {{.*}} leaq {{.*}}(%rip), %rax
 
 # NOGIATS:      <gia>:
 # NOGIATS-NEXT: movq {{.*}}(%rip), %rax
+
+## Another producer's read of a section whose words d.dll's loading gives,
+## whose instruction no type states, cannot be guarded.
+# RUN: %{mc} -triple=x86_64-windows-msvc foreign-read.s -o foreign-read.obj
+# RUN: not %{link} d.lib e.lib x64.obj rt.obj foreign-read.obj -include:fr \
+# RUN:   -out:fr.dll 2>&1 | FileCheck --check-prefix=FOREIGN-READ %s
+# FOREIGN-READ: error: foreign-read.obj: .text+0x2: {{.*}} reaches u, whose value the loading of a delay-loaded DLL gives, in an instruction whose start its object does not state, which the link cannot guard
 
 #--- d.def
 LIBRARY d.dll
@@ -585,6 +605,8 @@ main:
   movl u+8(%rip), %eax
   leaq f(%rip), %r17
   leaq f+8(%rip), %r18
+  .site_fact 17, 0x1
+  movq __imp_g(%rip), %rcx
   callq call
   ret
   movq __imp_call@FUSED(%rip), %rax
@@ -605,6 +627,20 @@ u:
 other:
   movq __imp_k(%rip), %rax
   callq *__imp_g(%rip)
+  retq
+
+#--- foreign-adr-a64.s
+.text
+.globl fa
+fa:
+  adr x0, t1
+  ret
+
+#--- foreign-read.s
+  .text
+  .globl fr
+fr:
+  movl u(%rip), %eax
   retq
 
 #--- giats.s
@@ -633,8 +669,8 @@ big:
 
 #--- rt.s
 .text
-.globl __llvm_delay_resolve
-__llvm_delay_resolve:
+.globl __llvm_delay_ensure
+__llvm_delay_ensure:
 .globl __delayLoadHelper2
 __delayLoadHelper2:
   ret

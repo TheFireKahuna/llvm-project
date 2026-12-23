@@ -11,6 +11,7 @@
 
 #include "COFFLinkerContext.h"
 #include "Symbols.h"
+#include "lld/Common/Memory.h"
 #include "llvm/BinaryFormat/COFF.h"
 
 namespace lld::coff {
@@ -38,4 +39,16 @@ COFFLinkerContext::COFFLinkerContext()
       publicsLayoutTimer("Publics Stream Layout", totalPdbLinkTimer),
       tpiStreamLayoutTimer("TPI Stream Layout", totalPdbLinkTimer),
       diskCommitTimer("Commit to Disk", totalPdbLinkTimer) {}
+
+LoadedImage &COFFLinkerContext::getImage(StringRef name) {
+  auto [it, added] = imageNames.try_emplace(name.lower());
+  if (added) {
+    it->second = &images.emplace_back();
+    it->second->stated.Name = saver.save(name);
+    it->second->key = it->first();
+    it->second->delayed = config.delayLoads.contains(it->first());
+    it->second->ignored = config.ignoredOffers.contains(it->first());
+  }
+  return *it->second;
+}
 } // namespace lld::coff

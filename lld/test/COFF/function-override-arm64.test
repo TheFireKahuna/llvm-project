@@ -173,10 +173,12 @@ c1:
   ret
 
 ## The sections as the compiler writes them: COMDATs, the candidates' with
-## the diagram's, which X_$fo$ begins.
+## the diagram's, which X_$fo$ begins. The stub states its body and the
+## diagram.
   .section "X_$fo_bdd$","y",discard,"X_$fo$"
   .globl "X_$fo$"
 "X_$fo$":
+  .link_fact f, 15, X, "X_$fo$"
   .long 1, 0x18
   .short 2, 1, 0xc, 1, 1, 1
   .zero 12

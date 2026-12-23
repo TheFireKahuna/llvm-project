@@ -3,7 +3,6 @@ set(LLVM_LINK_COMPONENTS
   )
 
 add_llvm_unittest(DebugInfoCodeViewTests
-  BinaryAnnotationTest.cpp
   FieldListVisitorTest.cpp
   GUIDFormatTest.cpp
   RandomAccessVisitorTest.cpp

@@ -57,15 +57,17 @@
 # A64-NEXT:   0x[[#%X,PAGE]]
 # A64-NEXT: ]
 
-## A foreign object's proven address-take loads the address too, unless
-## -ignore-function-address-equality names it.
+## A foreign object's address-take of an import is an error on x86-64, where
+## no type states its instruction, and loads the address on AArch64, whose
+## types state the pair; -ignore-function-address-equality gives either the
+## stub's address.
 # RUN: %{mc} -triple=x86_64-windows-itanium fn.s -o fn.obj
 # RUN: %{link} imp.lib fn.obj config.obj -out:delay.dll -delayload:imp.dll \
 # RUN:   -alternatename:__delayLoadHelper2=main
 # RUN: llvm-objdump -d delay.dll | FileCheck --check-prefix=KEPT %s
 # RUN: %{mc} -triple=x86_64-windows-msvc fn.s -o foreign.obj
-# RUN: %{link} imp.lib foreign.obj config.obj -out:foreign.dll
-# RUN: llvm-objdump -d foreign.dll | FileCheck --check-prefix=LOADED %s
+# RUN: not %{link} imp.lib foreign.obj config.obj -out:foreign.dll 2>&1 | \
+# RUN:   FileCheck --check-prefix=TAKES %s
 # RUN: %{link} imp.lib foreign.obj config.obj -out:foreign.dll \
 # RUN:   -ignore-function-address-equality
 # RUN: llvm-objdump -d foreign.dll | FileCheck --check-prefix=KEPT %s
@@ -81,8 +83,7 @@
 # KEPT-A64:      <.text>:
 # KEPT-A64-NEXT: adrp x0
 # KEPT-A64-NEXT: add x0, x0
-# LOADED:      <.text>:
-# LOADED-NEXT: 48 8b 05 {{.*}} movq
+# TAKES: error: foreign.obj: .text+0x3: {{.*}} may take the address of fn, which imp.dll provides,
 # LOADED-A64:      <.text>:
 # LOADED-A64-NEXT: adrp x0
 # LOADED-A64-NEXT: ldr x0, [x0
@@ -102,7 +103,7 @@
 # RUN: not %{link} imp.lib bad.obj config.obj -out:bad.dll 2>&1 | \
 # RUN:   FileCheck --check-prefix=BAD %s
 
-# BAD-DAG: error: bad.obj: .text+0x3: addresses fn+8, but imp.dll exports neither fn$so8 nor fn$ap8
+# BAD-DAG: error: bad.obj: .text+0x3: {{.*}} addresses fn+8, but imp.dll exports neither fn$so8 nor fn$ap8
 # BAD-DAG: error: bad.obj: var is provided by imp.dll, but was compiled as local
 
 # RUN: %{mc} -triple=aarch64-windows-itanium bad-a64.s -o bad-a64.obj

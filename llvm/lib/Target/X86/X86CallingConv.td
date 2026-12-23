@@ -550,7 +550,10 @@ def CC_X86_64_C : CallingConv<[
   CCIfCC<"CallingConv::SwiftTail",
     CCIfSRet<CCIfType<[i64], CCAssignToReg<[RAX]>>>>,
 
-  // The 'CFGuardTarget' parameter, if any, is passed in RAX, as on Win64.
+  // The 'CFGuardTarget' parameter, if any, is passed in RAX, as on Win64;
+  // in R11 for a variadic call, which passes AL, as a KCFI type's variadic
+  // dispatch thunk takes it.
+  CCIfVarArg<CCIfCFGuardTarget<CCAssignToReg<[R11]>>>,
   CCIfCFGuardTarget<CCAssignToReg<[RAX]>>,
 
   // Pointers are always passed in full 64-bit registers.

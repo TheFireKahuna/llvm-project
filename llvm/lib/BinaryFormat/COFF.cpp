@@ -10,6 +10,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFFRelocField.h"
@@ -78,6 +79,20 @@ bool llvm::COFF::isVagueEntityName(StringRef Name) {
                        Name.take_front(2));
 }
 
+void llvm::COFF::encodeLinkRecordsHeader(raw_ostream &OS, uint64_t Flags) {
+  OS.write(LinkRecordsMagic, sizeof(LinkRecordsMagic));
+  encodeULEB128(LinkRecordsVersion, OS);
+  encodeULEB128(Flags, OS);
+}
+
+void llvm::COFF::encodeLinkRecordGroup(raw_ostream &OS, uint64_t Kind,
+                                       SmallVectorImpl<char> &Payload) {
+  encodeULEB128(Kind, OS);
+  encodeULEB128(Payload.size(), OS);
+  OS << StringRef(Payload.data(), Payload.size());
+  Payload.clear();
+}
+
 void llvm::COFF::encodeLinkFact(raw_ostream &OS, uint64_t Symbol, uint64_t Tag,
                                 ArrayRef<uint64_t> Operands) {
   SmallString<16> Bytes;
@@ -90,8 +105,40 @@ void llvm::COFF::encodeLinkFact(raw_ostream &OS, uint64_t Symbol, uint64_t Tag,
   OS << Bytes;
 }
 
+// The forms of a KCFI type's names, by kind: longest first where one begins
+// another.
+static const char *const KCFIForms[] = {"",       "dispatch_",  "dispatch_va_",
+                                        "check_", "vfn_check_", "extent_"};
+
+std::string llvm::COFF::KCFITypeName::str() const {
+  return (Twine("__llvm_kcfi_") + (Local ? "local_" : "") + KCFIForms[Form] +
+          (TP ? "tp_" : "") + utohexstr(Id, /*LowerCase=*/true, /*Width=*/8))
+      .str();
+}
+
+llvm::COFF::KCFITypeName llvm::COFF::parseKCFITypeName(StringRef Name) {
+  KCFITypeName T;
+  if (!Name.consume_front("__llvm_kcfi_"))
+    return T;
+  T.Local = Name.consume_front("local_");
+  for (unsigned K = KCFITypeName::Extent; K != KCFITypeName::None; --K)
+    if (Name.consume_front(KCFIForms[K])) {
+      T.Form = KCFITypeName::Kind(K);
+      break;
+    }
+  T.TP = T.Form != KCFITypeName::Extent && Name.consume_front("tp_");
+  if (!T.Form || (T.Local && T.Form == KCFITypeName::Extent) ||
+      Name.size() != 8 || Name.getAsInteger(16, T.Id))
+    return KCFITypeName();
+  return T;
+}
+
 bool llvm::COFF::isGuardCFAddressTakingSection(StringRef SectionName) {
-  return SectionName.split('$').first != ".pdata" &&
+  // The loader overwrites the guard pointers of .00cfg, and refuses the
+  // image unless each then holds what it allows, so what one holds as linked
+  // takes no address.
+  StringRef Base = SectionName.split('$').first;
+  return Base != ".pdata" && Base != ".00cfg" &&
          !SectionName.starts_with(".debug") &&
          !SectionName.ends_with("_$fo_rvas$");
 }

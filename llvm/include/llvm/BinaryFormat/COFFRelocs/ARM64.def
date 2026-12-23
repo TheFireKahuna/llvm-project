@@ -15,8 +15,10 @@
 // PAGEOFFSET_12L_STORE is PAGEOFFSET_12L at an instruction that only writes
 // memory; and a PAGEBASE_REL21_FOLD's number states the instruction after its
 // adrp (COFF::getFoldKind), with which the adrp is one site of eight bytes,
-// as an address or a load is one instruction on AMD64. A native page offset
-// there is at any other instruction, which a linker only gives its value.
+// as an address or a load is one instruction on AMD64; a GOTTPOFF_PAGE21_FOLD
+// is the adrp of the word of a thread-local's offset and the load of that
+// word, one such site. A native page offset there is at any other
+// instruction, which a linker only gives its value.
 //
 //===----------------------------------------------------------------------===//
 
@@ -80,8 +82,9 @@ COFF_LLVM_ROW(TPOFF_HIGH12A,           Imm12,    TpOff,  Hi12,  0, None,   0, Fi
 COFF_LLVM_ROW(TPOFF_LOW12A_NC,         Imm12,    TpOff,  Lo12,  0, None,   Wraps, Field, 0, 4, Field)
 COFF_LLVM_ROW(TPOFF_LOW12L_NC,         Imm12Ldr, TpOff,  Lo12,  0, None,   Wraps, Field, 0, 4, Field)
 COFF_LLVM_ROW(TLS_BASE,                None,     None,   Whole, 0, None,   NoSymbol | Resizes, Base, 0, 24, Tls)
-COFF_LLVM_ROW(GOTTPOFF_PAGE21,         Adr21,    Page,   Whole, 0, None,   Got | Wraps, Field, 0, 4, Field)
-COFF_LLVM_ROW(GOTTPOFF_LOW12L,         Imm12Ldr, RVA,    Lo12,  0, None,   Got | Wraps, Field, 0, 4, Field)
+COFF_LLVM_ROW(GOTTPOFF_PAGE21,         Adr21,    Page,   Whole, 0, None,   Got | Wraps, Page, 0, 4, Page)
+COFF_LLVM_ROW(GOTTPOFF_LOW12L,         Imm12Ldr, RVA,    Lo12,  0, None,   Got | Wraps, Field, 0, 4, Load)
+COFF_LLVM_ROW(GOTTPOFF_PAGE21_FOLD,    Adr21,    Page,   Whole, 0, None,   Got | Resizes | Wraps, Page, 0, 8, PairX)
 COFF_LLVM_ROW(TPOFF_LOW12A,            Imm12,    TpOff,  Whole, 0, None,   0, Field, 0, 4, Field)
 COFF_LLVM_ROW(TPOFF_LOW12L,            Imm12Ldr, TpOff,  Whole, 0, None,   0, Field, 0, 4, Field)
 COFF_LLVM_ROW(DTPOFF_LOW12A,           Imm12,    SecRel, Whole, 0, None,   0, Field, 0, 4, Field)
@@ -92,15 +95,17 @@ COFF_LLVM_ROW(TPOFF_HIGH12A_FOLD,      Imm12,    TpOff,  Hi12,  0, None,   Resiz
 COFF_LLVM_ROW(TPOFF_LOW12A_NC_FOLD,    Imm12,    TpOff,  Lo12,  0, None,   Resizes | Wraps, Field, 0, 8, Field)
 COFF_LLVM_ROW(DTPOFF_LOW12A_FOLD,      Imm12,    SecRel, Whole, 0, None,   Resizes, Field, 0, 8, Field)
 COFF_LLVM_ROW(TPOFF_LOW12A_FOLD,       Imm12,    TpOff,  Whole, 0, None,   Resizes, Field, 0, 8, Field)
+COFF_LLVM_ROW(TLS_PARTS,               None,     None,   Whole, 0, None,   Resizes, Field, 0, 12, Field)
 COFF_LLVM_ROW(LDR_LITERAL,             Br19,     PC,     Whole, 0, None,   Address, Field, 0, 4, Field)
 COFF_LLVM_ROW(PAGEOFFSET_12L_STORE,    Imm12Ldr, RVA,    Lo12,  0, None,   Address | Wraps | Paired, Load, 0, 4, Load)
-COFF_LLVM_FAMILY_ROW(PAGEBASE_REL21_FOLD, 5, Adr21, Page, Whole,  0, None,   Resizes | Address | Wraps, Page, 0, 8, PairAdd)
+COFF_LLVM_FAMILY_ROW(PAGEBASE_REL21_FOLD, 8, Adr21, Page, Whole,  0, None,   Resizes | Address | Wraps, Page, 0, 8, PairAdd)
 COFF_LLVM_FAMILY_ROW(LEA,          1,  Imm12,    RVA,    Lo12,  0, None,   Address | Wraps | Paired, Address, 0, 4, Address)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD,     1,  Imm12Ldr, RVA,    Lo12,  0, None,   Address | Wraps | Paired, Load, 0, 4, Load)
 COFF_LLVM_FAMILY_ROW(FUSED_READ,   1,  Imm12Ldr, RVA,    Lo12,  0, None,   Resizes | Fused | Wraps, Read, 0, 4, Read)
 COFF_LLVM_FAMILY_ROW(FUSED_WORD,   6,  None,     None,   Whole, 0, Access, Resizes | Fused, Use, 0, 4, Record)
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS, 16, None,     None,   Whole, 0, Access, Fused, Use, 0, 4, UseOffset)
 COFF_LLVM_FAMILY_ROW(FUSED_INDEX,  10, None,     None,   Whole, 0, Index,  Resizes | Fused, Use, 0, 4, IndexAdd)
+COFF_LLVM_FAMILY_ROW(TLS_STEP,     112, None,    None,   Whole, 0, Index,  Resizes | Fused, Use, 0, 4, IndexAdd)
 COFF_LLVM_FAMILY_ROW(SPAN_LEB,     2,  None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 0, Uleb)
 COFF_LLVM_ROW(SPAN_PAD,                None,     None,   Whole, 0, None,   NoSymbol | Resizes, None, 0, 0, None)
 COFF_LLVM_FAMILY_ROW(JUMP,         512, Br26,    PC,     Whole, 0, None,   Resizes | NoAddend | Branch, Branch, 0, 4, Jmp)

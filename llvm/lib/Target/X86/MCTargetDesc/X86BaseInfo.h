@@ -88,6 +88,9 @@ enum IPREFIXES {
   // jumps over, the two being one jump, that jcc's condition plus one.
   IP_JUMP_OVER_SHIFT = 24,
   IP_JUMP_OVER = 31U << IP_JUMP_OVER_SHIFT,
+  // Not a prefix: assembly states rcx dead at a load the linker may rewrite,
+  // or rax where the load writes rcx.
+  IP_HELPER_DEAD = 1U << 29,
 };
 
 enum OperandType : unsigned {

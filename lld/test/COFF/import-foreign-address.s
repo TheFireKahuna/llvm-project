@@ -1,8 +1,13 @@
 # REQUIRES: x86
 
-## Beside a fork object a foreign object's classified reference to an import
-## binds as a fork one would (lea loads the entry, words are slots, calls keep
-## the thunk); an unclassified one is an error unless addresses are ignored.
+## Beside a typed object, another producer's REL32 in code against an
+## imported function keeps the import's stub where the opcode before its
+## field is a call or a jump, or where the object's tables show that it takes
+## no address. Any other may take the address, an error unless
+## -ignore-function-address-equality names the object, its archive or none,
+## which gives every field of the object the stub's address. A field with no
+## room for a load holds the stub's address, with a warning, and a memory
+## operand that an immediate follows accesses the stub, with another.
 
 # RUN: rm -rf %t && split-file %s %t && cd %t
 # DEFINE: %{mc} = llvm-mc -filetype=obj -triple=x86_64-windows-msvc
@@ -14,61 +19,70 @@
 
 # RUN: lld-link -machine:x64 -def:imp.def -out:imp.lib
 # RUN: llvm-mc -filetype=obj -triple=x86_64-windows-itanium fork.s -o fork.obj
-# RUN: %{mc} --defsym TYPED=1 site.s -o proven.obj
-# RUN: %{mc} --defsym TYPED=0 site.s -o unproven.obj
-# RUN: rm -f lib.lib && llvm-lib -out:lib.lib unproven.obj
 
-# RUN: %{link} proven.obj && %{dump} --check-prefix=LOAD
-# LOAD:      movq {{.*}}(%rip), %rax
-# LOAD-NEXT: callq
-# LOAD:      BaseReloc [
-# LOAD-NEXT: ]
+# RUN: %{mc} branch.s -o branch.obj
+# RUN: %{link} branch.obj 2>&1 | count 0
+# RUN: %{dump} --check-prefix=BRANCH
+# BRANCH:      e8 {{.*}} callq 0x[[#%x,THUNK:]]
+# BRANCH-NEXT: e9 {{.*}} jmp 0x[[#THUNK]]
+# BRANCH-NEXT: 0f 84 {{.*}} je 0x[[#THUNK]]
+# BRANCH:      [[#THUNK]]: ff 25
+# BRANCH:      BaseReloc [
+# BRANCH-NEXT: ]
 
-# RUN: not %{link} unproven.obj 2>&1 | FileCheck %s --check-prefix=ERR \
-# RUN:   -DIN=unproven.obj -DOBJ=unproven.obj
+# RUN: %{mc} site.s -o site.obj
+# RUN: rm -f lib.lib && llvm-lib -out:lib.lib site.obj
+# RUN: not %{link} site.obj 2>&1 | FileCheck %s --check-prefix=ERR \
+# RUN:   -DOBJ=site.obj -DIN=site.obj
 # RUN: not %{link} lib.lib 2>&1 | FileCheck %s --check-prefix=ERR \
-# RUN:   -DIN=lib.lib -DOBJ='lib.lib(unproven.obj)'
-# RUN: not %{link} unproven.obj -ignore-function-address-equality:proven.obj \
-# RUN:   2>&1 | FileCheck %s --check-prefix=ERR -DIN=unproven.obj \
-# RUN:   -DOBJ=unproven.obj
-# ERR: error: [[OBJ]]: the reference to fn at .text+0x3 is not classified: no proven path reaches it, decoded from proven starts
-# ERR: error: [[OBJ]]: the reference to fn at .text+0x8 is not classified:
+# RUN:   -DOBJ='lib.lib(site.obj)' -DIN=lib.lib
+# RUN: not %{link} site.obj -ignore-function-address-equality:branch.obj \
+# RUN:   2>&1 | FileCheck %s --check-prefix=ERR -DOBJ=site.obj -DIN=site.obj
+# ERR:     error: [[OBJ]]: .text+0x3: {{.*}} may take the address of fn, which imp.dll provides, and its object states nothing that shows it does not; declare fn dllimport, or in assembly use __imp_fn, or give the object this image's address of fn, which does not compare equal to the function's, with -ignore-function-address-equality:[[IN]]
+# ERR-NOT: error:
 
-# RUN: %{link} unproven.obj -ignore-function-address-equality:Unproven.obj \
-# RUN:   && %{dump} --check-prefix=THUNK
-# RUN: %{link} lib.lib -ignore-function-address-equality:lib.lib \
-# RUN:   && %{dump} --check-prefix=THUNK
-# RUN: %{link} proven.obj -ignore-function-address-equality \
-# RUN:   && %{dump} --check-prefix=THUNK
-# THUNK:      leaq {{.*}}(%rip), %rax
-# THUNK-NEXT: callq
+# RUN: %{link} site.obj -ignore-function-address-equality:SITE.obj
+# RUN: %{dump} --check-prefix=THUNK
+# RUN: %{link} lib.lib -ignore-function-address-equality:lib.lib
+# RUN: %{dump} --check-prefix=THUNK
+# RUN: %{link} site.obj -ignore-function-address-equality
+# RUN: %{dump} --check-prefix=THUNK
+# THUNK:      48 8d 05 {{.*}} leaq {{.*}}(%rip), %rax
+# THUNK-NEXT: e8 {{.*}} callq
 # THUNK:      Type: DIR64
 
-## The sites that the object lists take an address, and no other does.
+## .unqRlcs lists each site that takes an address, and no other takes one.
 # RUN: %{mc} listed.s -o listed.obj
-# RUN: %{link} listed.obj -verbose 2>&1 | FileCheck %s --check-prefix=LISTED \
-# RUN:   --implicit-check-not="reference to"
-# RUN: %{dump} --check-prefix=LISTED-LOAD
-# LISTED-LOAD:      movq {{.*}}(%rip), %rax
-# LISTED-LOAD-NEXT: leal {{.*}}(%rip), %eax
-# LISTED:      listed.obj: the reference to fn at .text+0x3 takes its address, by the object's tables
-# LISTED-NEXT: warning: listed.obj: the reference to fn at .text+0x9 is another operand, by the object's tables
-# LISTED-NEXT: listed.obj: the reference to fn at .text+0xe is a branch, by the object's tables
+# RUN: not %{link} listed.obj 2>&1 | FileCheck %s --check-prefix=LISTED
+# LISTED:     error: listed.obj: .text+0x3: {{.*}} may take the address of fn,
+# LISTED-NOT: error:
 
-## In a compiler's object a function the tables do not list is only called;
-## one they list is decoded.
-# RUN: %{mc} --defsym GUARD=1 --defsym ID=1 tabled.s -o guarded.obj
-# RUN: %{mc} --defsym GUARD=0 --defsym ID=1 tabled.s -o addrsig.obj
-# RUN: %{mc} --defsym GUARD=0 --defsym ID=0 tabled.s -o unknown.obj
-# RUN: not %{link} guarded.obj -verbose 2>&1 | FileCheck %s \
-# RUN:   --check-prefix=TABLED --implicit-check-not="reference to"
-# RUN: not %{link} addrsig.obj -verbose 2>&1 | FileCheck %s \
-# RUN:   --check-prefix=TABLED --implicit-check-not="reference to"
+## In a guarded object of cl.exe's compiler, a function that .gfids$y does
+## not list has no address taken; of another producer the table proves
+## nothing.
+# RUN: %{mc} --defsym ID=1 tabled.s -o tabled.obj
+# RUN: not %{link} tabled.obj 2>&1 | FileCheck %s --check-prefix=TABLED
+# RUN: %{mc} --defsym ID=0 tabled.s -o unknown.obj
 # RUN: not %{link} unknown.obj 2>&1 | FileCheck %s --check-prefix=UNKNOWN
-# TABLED:      .obj: the reference to fn at .text+0x2 in main is a branch, by the object's tables
-# TABLED-NEXT: error: {{.*}}.obj: the reference to fn2 at .text+0x7 in main is not classified: an unknown or divergent encoding, decoded from the function's start
-# UNKNOWN: error: unknown.obj: the reference to fn at .text+0x2 in main is not classified: an unknown or divergent encoding, decoded from proven starts
-# UNKNOWN: error: unknown.obj: the reference to fn2 at .text+0x7
+# TABLED:      error: tabled.obj: .text+0xa: {{.*}} may take the address of fn2,
+# TABLED-NOT:  error:
+# UNKNOWN:     error: unknown.obj: .text+0x3: {{.*}} may take the address of fn,
+# UNKNOWN:     error: unknown.obj: .text+0xa: {{.*}} may take the address of fn2,
+
+# RUN: %{mc} room.s -o room.obj
+# RUN: %{link} room.obj 2>&1 | FileCheck %s --check-prefix=ROOM
+# RUN: %{link} room.obj -ignore-function-address-equality 2>&1 | count 0
+# ROOM: warning: room.obj: .data+0x0: {{.*}} holds the address of fn, which imp.dll provides, in a field with no room for a load of it: it holds this image's address of fn, which does not compare equal to the function's
+# ROOM: warning: room.obj: .data+0x4: {{.*}} holds the address of fn,
+
+## A memory operand that an immediate follows takes no address: it keeps the
+## stub, whose bytes it accesses, with a warning.
+# RUN: %{mc} reads.s -o reads.obj
+# RUN: %{link} reads.obj 2>&1 | FileCheck %s --check-prefix=READS
+# RUN: %{dump} --check-prefix=READS-STUB
+# READS: warning: reads.obj: .text+0x2: {{.*}} accesses the bytes of fn, which imp.dll provides, in a memory operand with an immediate: it accesses this image's code for fn, not the function's
+# READS-STUB:      80 3d {{.*}} cmpb {{.*}}(%rip) {{.*}}# 0x[[#%x,STUB:]]
+# READS-STUB:      [[#STUB]]: ff 25
 
 #--- imp.def
 LIBRARY imp.dll
@@ -80,10 +94,18 @@ fn2
 .data
   .quad 0
 
+#--- branch.s
+.text
+.globl main
+main:
+  callq fn
+  jmp fn
+  je fn
+  retq
+.data
+  .quad fn
+
 #--- site.s
-.if TYPED
-.def main; .scl 2; .type 32; .endef
-.endif
 .text
 .globl main
 main:
@@ -94,38 +116,44 @@ main:
   .quad fn
 
 #--- listed.s
-.def fn; .scl 2; .type 32; .endef
 .text
 .globl main
 main:
   leaq fn(%rip), %rax
-  leal fn(%rip), %eax
-  callq fn
+  movq fn(%rip), %rax
   retq
-## .text is section 1, and has two such sites.
+## .text is section 1, and has one such site.
 .section .unqRlcs,"n"
-  .long 1, 2, 3, 9
+  .long 1, 1, 3
 
 #--- tabled.s
 .if ID
 "@comp.id" = 0x01048da7
 .endif
+"@feat.00" = 0x800
 .def fn; .scl 2; .type 32; .endef
 .def fn2; .scl 2; .type 32; .endef
-.def main; .scl 2; .type 32; .endef
 .text
 .globl main
 main:
-## No instruction.
-  .byte 0x06
-  callq fn
-  callq fn2
+  movq fn(%rip), %rax
+  movq fn2(%rip), %rax
   retq
-.if GUARD
-"@feat.00" = 0x800
 .section .gfids$y,"dr"
   .symidx fn2
-.else
-.addrsig
-.addrsig_sym fn2
-.endif
+
+#--- reads.s
+.text
+.globl main
+main:
+  cmpb $0xcc, fn(%rip)
+  retq
+
+#--- room.s
+.text
+.globl main
+main:
+  retq
+.data
+  .rva fn
+  .long fn - .

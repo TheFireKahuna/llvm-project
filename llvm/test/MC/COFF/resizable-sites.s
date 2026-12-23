@@ -17,9 +17,11 @@
 // thread-local's high part with an add, or an access, after it based on its
 // register whose scaled field holds the high part's, and the add of a checked
 // low part, which has no high part, with an add or an access based on its
-// register, where that instruction alone reads what the add wrote: it writes
-// the add's register, or assembly states so (.site_fact 15). The add's
-// relocation type then says so, with _FOLD.
+// register, as is a low part's add with an access based on its register,
+// where that instruction alone reads what the add wrote and nothing jumps to
+// it: it writes the add's register, or assembly states so (.site_fact 15).
+// The add's relocation type then says so, with _FOLD. An access that writes
+// its base back, or that reads the register as anything else, takes none.
 
 // X64: Section ({{[0-9]+}}) .text$jump {
 // X64-NEXT:   0xC IMAGE_REL_LLVM_FUSED_READ __imp_f
@@ -301,6 +303,38 @@
 // A64-NEXT:   0x0 IMAGE_REL_ARM64_SECREL_HIGH12A tv
 // A64-NEXT:   0x4 IMAGE_REL_ARM64_SECREL_LOW12A tv
 // A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$loldp {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A_FOLD tv
+// A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$loldar {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_TPOFF_LOW12A_FOLD tv
+// A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$loldur {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A_FOLD tv
+// A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$lold1 {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A_FOLD tv
+// A64-NEXT:   0x8 IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$lostp {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A tv
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$lopost {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_DTPOFF_LOW12A tv
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$chain {
+// A64-NEXT:   0x0 IMAGE_REL_LLVM_SECREL_HIGH12A_FOLD tv
+// A64-NEXT:   0x4 IMAGE_REL_LLVM_SECREL_LOW12A_FOLD tv
+// A64-NEXT:   0xC IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
+// A64-NEXT: Section ({{[0-9]+}}) .text$chainlabel {
+// A64-NEXT:   0x0 IMAGE_REL_ARM64_SECREL_HIGH12A tv
+// A64-NEXT:   0x4 IMAGE_REL_LLVM_SECREL_LOW12A_FOLD tv
+// A64-NEXT:   0xC IMAGE_REL_ARM64_REL21 $L
+// A64-NEXT: }
 // A64:      Kind: Sections
 // A64-NEXT: ResizableSection: .text$add (
 // A64-NEXT: ResizableSection: .text$ldr (
@@ -319,6 +353,12 @@
 // A64-NEXT: ResizableSection: .text$loidx (
 // A64-NEXT: ResizableSection: .text$loadd (
 // A64-NEXT: ResizableSection: .text$hiown (
+// A64-NEXT: ResizableSection: .text$loldp (
+// A64-NEXT: ResizableSection: .text$loldar (
+// A64-NEXT: ResizableSection: .text$loldur (
+// A64-NEXT: ResizableSection: .text$lold1 (
+// A64-NEXT: ResizableSection: .text$chain (
+// A64-NEXT: ResizableSection: .text$chainlabel (
 // A64-NEXT: }
 
 .ifdef X64
@@ -465,5 +505,36 @@
   plain hiown, :secrel_hi12:tv+8, add x0, x0, :secrel_lo12:tv+8
   plain hiother, :secrel_hi12:tv+8, add x1, x0, :secrel_lo12:tv+8
   high hiaddend, :secrel_hi12:tv+8, add x0, x0, :secrel_lo12:tv+16
+// Any access at the register with no write-back reads it as its base: a
+// pair, an ordered one, one at an unscaled offset and a vector structure's;
+// a store of the register, and a write-back, do not.
+  high loldp, :dtprel_lo12:tv, ldp x3, x4, [x0]
+  high loldar, :tprel_lo12:tv, ldar w3, [x0]
+  high loldur, :dtprel_lo12:tv, ldur w3, [x0, #-4]
+  high lold1, :dtprel_lo12:tv, ld1 {v0.4s}, [x0]
+  high lostp, :dtprel_lo12:tv, stp x0, x4, [x0]
+  high lopost, :dtprel_lo12:tv, ldr w3, [x0], #4
+
+// Both adds of an offset, each alone read by the instruction after it, are
+// each _FOLD; a label at the low part's add, a way to it alone, leaves the
+// high part's add as it is.
+  .section .text$chain,"xr"
+.Lchain:
+  .site_fact 15, 0
+  add x0, x9, :secrel_hi12:tv
+  .site_fact 15, 0
+  add x1, x0, :secrel_lo12:tv
+  ldp x3, x4, [x1]
+  adr x2, .Lchain
+
+  .section .text$chainlabel,"xr"
+.Lchainlabel:
+  .site_fact 15, 0
+  add x0, x9, :secrel_hi12:tv
+.Lchainlow:
+  .site_fact 15, 0
+  add x1, x0, :secrel_lo12:tv
+  ldp x3, x4, [x1]
+  adr x2, .Lchainlabel
 
 .endif

@@ -56,6 +56,7 @@
 #include "llvm/Transforms/CFGuard.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizer.h"
 #include "llvm/Transforms/Instrumentation/AddressSanitizerCommon.h"
+#include "llvm/Transforms/Utils/KCFIHash.h"
 #include <string>
 
 using namespace llvm;
@@ -405,6 +406,12 @@ void X86MCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
   for (const MachineOperand &MO : MI->operands())
     if (auto Op = LowerMachineOperand(MI, MO); Op.isValid())
       OutMI.addOperand(Op);
+
+  // A step of a record chain is its instruction, without the record.
+  if (const X86::TlsStepInfo *Step = X86::getTlsStep(MI->getOpcode())) {
+    OutMI.setOpcode(Step->Real);
+    OutMI.erase(std::prev(OutMI.end()));
+  }
 
   bool In64BitMode = AsmPrinter.getSubtarget().is64Bit();
   if (X86::optimizeInstFromVEX3ToVEX2(OutMI, MI->getDesc()) ||
@@ -941,6 +948,76 @@ void X86AsmPrinter::LowerKCFI_CHECK(const MachineInstr &MI) {
   bool TP = MI.getOpcode() == X86::KCFI_CHECK_TP;
   const Register AddrReg = MI.getOperand(TP).getReg();
   const uint32_t Type = MI.getOperand(TP + 1).getImm();
+
+  // Where functions carry type prefixes, on COFF, the check is the one the
+  // type's dispatch thunk makes: a target in the image's code range below
+  // the type's extent, whose 8 bytes before the entry are the marker's end,
+  // the move and the type, is called here; any other goes to the dispatch
+  // thunk, with the target in RAX, or in R11 beside the AL of a variadic
+  // System V call, and the thunk makes the call.
+  const Module &M = *MF.getFunction().getParent();
+  if (const auto *Marker = mdconst::extract_or_null<ConstantInt>(
+          M.getModuleFlag("function-type-prefix"));
+      Marker && Subtarget->isTargetCOFF() && !TP) {
+    const MachineInstr &Call = *find_if(
+        make_range(std::next(MI.getIterator()), MI.getParent()->instr_end()),
+        [](const MachineInstr &I) {
+          return !I.getFlag(MachineInstr::FrameDestroy);
+        });
+    bool VarArg = Call.readsRegister(X86::AL, /*TRI=*/nullptr);
+    KCFISlowPath P = {OutContext.createTempSymbol(),
+                      OutContext.getOrCreateSymbol(COFF::KCFITypeName{
+                          VarArg ? COFF::KCFITypeName::DispatchVa
+                                 : COFF::KCFITypeName::Dispatch,
+                          false, false, Type}
+                                                       .str()),
+                      OutContext.createTempSymbol(), AddrReg.asMCReg(),
+                      VarArg ? X86::R11 : X86::RAX};
+    const MCExpr *Slow = MCSymbolRefExpr::create(P.Slow, OutContext);
+    MCRegister Temp = AddrReg == X86::R11 ? X86::R10 : X86::R11;
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::LEA64r)
+            .addReg(Temp)
+            .addReg(X86::RIP)
+            .addImm(1)
+            .addReg(X86::NoRegister)
+            .addExpr(MCSymbolRefExpr::create(
+                OutContext.getOrCreateSymbol(COFF::KCFITypeName::CodeStart),
+                OutContext))
+            .addReg(X86::NoRegister));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::NEG64r).addReg(Temp).addReg(Temp));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::ADD64rr).addReg(Temp).addReg(Temp).addReg(AddrReg));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::CMP64ri32)
+            .addReg(Temp)
+            .addExpr(MCSymbolRefExpr::create(
+                OutContext.getOrCreateSymbol(COFF::KCFITypeName{
+                    COFF::KCFITypeName::Extent, false, false, Type}
+                                                 .str()),
+                OutContext)));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::JCC_1).addExpr(Slow).addImm(X86::COND_AE));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::MOV64ri)
+            .addReg(Temp)
+            .addImm(
+                int64_t(getTypePrefixPattern(Marker->getZExtValue(), 0) >> 32 |
+                        uint64_t(MaskKCFIType(Type)) << 32)));
+    EmitAndCountInstruction(MCInstBuilder(X86::CMP64mr)
+                                .addReg(AddrReg)
+                                .addImm(1)
+                                .addReg(X86::NoRegister)
+                                .addImm(-(8 + PrefixNops))
+                                .addReg(X86::NoRegister)
+                                .addReg(Temp));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::JCC_1).addExpr(Slow).addImm(X86::COND_NE));
+    KCFISlowPaths.push_back(P);
+    KCFICall = &Call;
+    return;
+  }
   // The check is immediately before the call, or before a tail call's
   // epilogue. If the call target is in R10, we can clobber R11 for the check
   // instead.
@@ -2385,6 +2462,16 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
   const X86RegisterInfo *RI =
       MF->getSubtarget<X86Subtarget>().getRegisterInfo();
 
+  // An inline KCFI check's slow path resumes after the call it guards.
+  if (KCFICallEmitted) {
+    OutStreamer->emitLabel(KCFISlowPaths.back().Resume);
+    KCFICallEmitted = false;
+  }
+  if (MI == KCFICall) {
+    KCFICall = nullptr;
+    KCFICallEmitted = true;
+  }
+
   if (MI->getOpcode() == X86::OR64rm) {
     for (auto &Opd : MI->operands()) {
       if (Opd.isSymbol() && StringRef(Opd.getSymbolName()) ==
@@ -2901,12 +2988,10 @@ void X86AsmPrinter::emitInstruction(const MachineInstr *MI) {
   MCInstLowering.Lower(MI, TmpInst);
 
   // A fused read states so in the type of its relocation, as does the compare
-  // of a fused test, and any other fused site in a marker, after those of the
-  // record chains' values that the instruction reads.
-  emitDerivedReads(*MI, [&](const MachineInstr &Load) {
-    return MCInstLowering.GetSymbolFromOperand(
-        Load.getOperand(1 + X86::AddrDisp));
-  });
+  // of a fused test, and any other fused site in a marker, after that of the
+  // step of a record chain that the instruction is.
+  if (const X86::TlsStepInfo *Step = X86::getTlsStep(MI->getOpcode()))
+    emitTlsStepMarker(*MI, Step->Step, 0);
   if (FusedSite Site = FusedSites.lookup(MI); Site.Load) {
     // A load reads the pointer in the operands after the register it
     // writes, and the compare of a fused test in its first ones.

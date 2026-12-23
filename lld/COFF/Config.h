@@ -9,6 +9,8 @@
 #ifndef LLD_COFF_CONFIG_H
 #define LLD_COFF_CONFIG_H
 
+#include "lld/Common/Bsymbolic.h"
+#include "lld/Common/CallGraphSort.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
@@ -35,6 +37,7 @@ class DefinedAbsolute;
 class StringChunk;
 class Symbol;
 class InputFile;
+class ImportFile;
 class SectionChunk;
 
 // Short aliases.
@@ -51,6 +54,9 @@ enum class ExportSource {
   Export,
   ModuleDefinition,
   ExportAll,
+  // What the symbols of the objects state: a definition that the source
+  // marks, or one that --export-dynamic reaches.
+  Symbol,
 };
 
 enum class EmitKind { Obj, LLVM, ASM };
@@ -66,6 +72,9 @@ struct Export {
   bool noname = false;
   bool data = false;
   bool isPrivate = false;
+  // Under link.exe's /experimental:tlsDllInterface: a thread-local of the
+  // loader's template, exported by its offset in it.
+  bool threadData = false;
   bool constant = false;
 
   // If an export is a form of /export:foo=dllname.bar, that means
@@ -73,6 +82,12 @@ struct Export {
   // forwardTo is set to "dllname.bar" part. Usually empty.
   StringRef forwardTo;
   StringChunk *forwardChunk = nullptr;
+  // The name in the export table, where the export has one there.
+  StringChunk *nameChunk = nullptr;
+
+  // The import of another DLL's instance that the export passes on, which
+  // an importer then takes from that DLL.
+  ImportFile *owner = nullptr;
 
   ExportSource source = ExportSource::Unset;
   StringRef symbolName;
@@ -169,6 +184,10 @@ struct Configuration {
   StringRef implib;
   bool noimplib = false;
   llvm::StringSet<> delayLoads;
+  // The delay-loaded DLLs of /delay:nocanonical, in lower case, whose
+  // functions' addresses stay their thunks'.
+  llvm::StringSet<> delayNoCanonical;
+  bool delayUnload = false;
   bool didatOwnSection = false;
   // A bare /wholearchive in a directive.
   bool wholeArchive = false;
@@ -184,6 +203,9 @@ struct Configuration {
 
   // /guard:cf
   int guardCF = GuardCFLevel::Off;
+  // /guard:exportsuppress, and the functions /guardsym suppresses.
+  bool guardExportSuppress = false;
+  std::vector<Symbol *> guardSuppressed;
 
   // Used for SafeSEH.
   bool safeSEH = false;
@@ -254,8 +276,10 @@ struct Configuration {
   // used for /dwodir
   StringRef dwoDir;
 
-  // Used for /failifmismatch.
+  // Used for /failifmismatch; and the owned thread-local model that its
+  // _TLS_MODEL key states, where one does.
   std::map<StringRef, std::pair<StringRef, InputFile *>> mustMatch;
+  StringRef tlsModel;
 
   // Used for /order.
   llvm::StringMap<int> order;
@@ -297,6 +321,9 @@ struct Configuration {
 
   // Used for /lto-pgo-warn-mismatch:
   bool ltoPGOWarnMismatch = true;
+  bool ltoWholeProgramVisibility = false;
+  bool ltoValidateAllVtablesHaveTypeInfos = false;
+  bool ltoAllVtablesHaveTypeInfos = false;
 
   // Used for /lto-sample-profile:
   llvm::StringRef ltoSampleProfileName;
@@ -305,7 +332,7 @@ struct Configuration {
   llvm::MapVector<std::pair<const SectionChunk *, const SectionChunk *>,
                   uint64_t>
       callGraphProfile;
-  bool callGraphProfileSort = false;
+  CGProfileSortKind callGraphProfileSort = CGProfileSortKind::None;
 
   // Used for /print-symbol-order:
   StringRef printSymbolOrder;
@@ -356,6 +383,36 @@ struct Configuration {
   bool incremental = true;
   bool integrityCheck = false;
   bool killAt = false;
+  // --export-dynamic: the image also exports each definition of default or
+  // protected visibility that is not link-once.
+  bool exportDynamic = false;
+  // A DLL imports what nothing in its link defines from the executable that
+  // loads it, as a shared object does on ELF.
+  bool unresolvedHostImports = false;
+  // The archives that --exclude-libs names, whose members' symbols are no
+  // part of the image's interface; ALL names every archive.
+  llvm::DenseSet<StringRef> excludedLibs;
+  // Which of its own definitions a DLL binds for good, as on ELF.
+  BsymbolicKind bsymbolic = BsymbolicKind::None;
+  // The DLLs, in lower case, whose instances of vague entities the image
+  // does not take in place of its own.
+  llvm::StringSet<> ignoredOffers;
+  // The objects and archives, in lower case, or with an empty name every
+  // input, whose references give a function that another image provides the
+  // address of its import's stub, as link.exe does.
+  llvm::StringSet<> ignoreFunctionAddressEquality;
+  // Whether objects that LLVM did not make for these triples have their
+  // function-override records read; and the functions that keep their default
+  // bodies.
+  bool functionOverride = false;
+  llvm::StringSet<> disabledFunctionOverrides;
+  // The vague entities, and the DLLs after '@' in lower case, whose copies
+  // in more than one image the link accepts.
+  std::vector<StringRef> allowedDuplicates;
+  // The import library of the oldest release that an image may have been
+  // linked against, and whether the DLL exports an epoch of what it keeps.
+  StringRef offersBaseline;
+  bool offersEpoch = false;
   bool repro = false;
   bool swaprunCD = false;
   bool swaprunNet = false;

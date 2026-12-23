@@ -115,11 +115,12 @@ bool X86AsmPrinter::runOnMachineFunction(MachineFunction &MF) {
         if (MI.isDebugInstr())
           continue;
         Live.stepBackward(MI);
+        // A step of a record chain names its record only for its marker.
         bool Names = false;
         for (const MachineOperand &MO : MI.operands())
           Names |= MO.isGlobal() || MO.isSymbol() || MO.isMCSymbol() ||
                    MO.isCPI() || MO.isJTI() || MO.isBlockAddress();
-        if (!Names || MI.isCall())
+        if (!Names || MI.isCall() || X86::getTlsStep(MI.getOpcode()))
           continue;
         uint32_t Dead = Live.available(X86::EFLAGS) ? 1u << 16 : 0;
         for (MCPhysReg Reg : X86::GR64RegClass)
@@ -167,6 +168,21 @@ const MachineOperand *X86AsmPrinter::getImportPointer(const MachineInstr &MI,
                  !Pointer.getOffset()
              ? &Pointer
              : nullptr;
+}
+
+// Whether the je or jne directly after \p MI alone reads the flags it sets; a
+// hint that the branch is taken would be a prefix between the two.
+static bool isTestedAlone(const MachineInstr &MI, const X86Subtarget &ST) {
+  const MachineBasicBlock &MBB = *MI.getParent();
+  MachineBasicBlock::const_iterator Jcc =
+      next_nodbg(MachineBasicBlock::const_iterator(MI), MBB.end());
+  return Jcc != MBB.end() && Jcc->getOpcode() == X86::JCC_1 &&
+         (Jcc->getOperand(1).getImm() == X86::COND_E ||
+          Jcc->getOperand(1).getImm() == X86::COND_NE) &&
+         MBB.computeRegisterLiveness(ST.getRegisterInfo(), X86::EFLAGS,
+                                     std::next(Jcc)) ==
+             MachineBasicBlock::LQR_Dead &&
+         !(ST.hasBranchHint() && ST.getCLOpts().enable_branch_hint);
 }
 
 void X86AsmPrinter::fuseImportCalls() {
@@ -252,11 +268,9 @@ void X86AsmPrinter::fuseImportCalls() {
   };
 
   // The linker gives an index the offset in the place of the register that
-  // held it, and rewrites the step that adds the place to the thread pointer,
-  // for which the add of two registers has no form that leaves the flags as
-  // they were. Where they are dead, the add of an offset that was loaded from
-  // a record, or of the place that the address of the place word gave, is an
-  // lea, which has one.
+  // held it, for which the add of two registers has no form that leaves the
+  // flags as they were. Where they are dead, the add of an offset that was
+  // loaded from a record is an lea, which has one.
   if (Edits)
     for (MachineBasicBlock &MBB : *MF)
       for (MachineInstr &Word : MBB) {
@@ -273,29 +287,16 @@ void X86AsmPrinter::fuseImportCalls() {
                             }) ||
             !Pointer || GetWord(*Pointer, Word) < 0)
           continue;
-        SmallVector<MachineInstr *, 2> Values{&Word}, DebugValues, Adds;
-        if (!GetWord(*Pointer, Word)) {
-          Values.clear();
-          forEachReader(Word, DebugValues, [&](MachineInstr &I) {
-            if (I.getOpcode() == X86::MOV64rm &&
-                I.getOperand(1 + X86::AddrBaseReg).getReg() ==
-                    Word.getOperand(0).getReg() &&
-                !I.getOperand(1 + X86::AddrIndexReg).getReg() &&
-                I.getOperand(1 + X86::AddrDisp).isImm() &&
-                !I.getOperand(1 + X86::AddrDisp).getImm())
-              Values.push_back(&I);
-          });
-        }
-        for (MachineInstr *Value : Values)
-          forEachReader(*Value, DebugValues, [&](MachineInstr &I) {
-            if (I.getOpcode() == X86::ADD64rr &&
-                I.getOperand(2).getReg() != X86::RSP &&
-                I.getParent()->computeRegisterLiveness(
-                    TRI, X86::EFLAGS,
-                    std::next(MachineBasicBlock::iterator(I))) ==
-                    MachineBasicBlock::LQR_Dead)
-              Adds.push_back(&I);
-          });
+        SmallVector<MachineInstr *, 2> DebugValues, Adds;
+        forEachReader(Word, DebugValues, [&](MachineInstr &I) {
+          if (I.getOpcode() == X86::ADD64rr &&
+              I.getOperand(2).getReg() != X86::RSP &&
+              I.getParent()->computeRegisterLiveness(
+                  TRI, X86::EFLAGS,
+                  std::next(MachineBasicBlock::iterator(I))) ==
+                  MachineBasicBlock::LQR_Dead)
+            Adds.push_back(&I);
+        });
         for (MachineInstr *Add : Adds) {
           Add->addRegisterDead(X86::EFLAGS, TRI);
           if (TII->convertToThreeAddress(*Add, nullptr))
@@ -306,7 +307,10 @@ void X86AsmPrinter::fuseImportCalls() {
   findFusedSites(
       IsPointerLoad,
       [&](const MachineInstr &Load, const MachineInstr &MI, unsigned &Op) {
-        COFF::FusedUse Use = X86::getFusedUse(MI, MI.getDesc(), Op);
+        // A step of a record chain reads as its instruction does.
+        const X86::TlsStepInfo *Step = X86::getTlsStep(MI.getOpcode());
+        COFF::FusedUse Use = X86::getFusedUse(
+            MI, TII->get(Step ? Step->Real : MI.getOpcode()), Op);
         // Only an optimized function states more than its calls. The lea of
         // a constant is stated directly after its load, and an access where
         // the instruction that the assembler is given is one as well.
@@ -319,21 +323,9 @@ void X86AsmPrinter::fuseImportCalls() {
                        Load.getParent()->end()) !=
                 MachineBasicBlock::const_iterator(MI))
           return COFF::FusedUse::None;
-        // A test is one whose result the je or jne after it alone reads; a
-        // hint that the branch is taken would be a prefix between the two.
-        if (Use == COFF::FusedUse::Test) {
-          const MachineBasicBlock &MBB = *MI.getParent();
-          MachineBasicBlock::const_iterator Jcc =
-              next_nodbg(MachineBasicBlock::const_iterator(MI), MBB.end());
-          if (Jcc == MBB.end() || Jcc->getOpcode() != X86::JCC_1 ||
-              (Jcc->getOperand(1).getImm() != X86::COND_E &&
-               Jcc->getOperand(1).getImm() != X86::COND_NE) ||
-              MBB.computeRegisterLiveness(TRI, X86::EFLAGS, std::next(Jcc)) !=
-                  MachineBasicBlock::LQR_Dead ||
-              (Subtarget->hasBranchHint() &&
-               Subtarget->getCLOpts().enable_branch_hint))
-            return COFF::FusedUse::None;
-        }
+        // A test is one whose result the je or jne after it alone reads.
+        if (Use == COFF::FusedUse::Test && !isTestedAlone(MI, *Subtarget))
+          return COFF::FusedUse::None;
         if (unsigned InstOp;
             (Use == COFF::FusedUse::Access || Use == COFF::FusedUse::Index) &&
             (getLoweredFusedUse(MI, InstOp) != Use || InstOp != Op))
@@ -341,6 +333,10 @@ void X86AsmPrinter::fuseImportCalls() {
         return Use;
       },
       /*AccessNeedsRead=*/false, /*SharesSites=*/false, GetWord,
+      [](const MachineInstr &MI) {
+        const X86::TlsStepInfo *Step = X86::getTlsStep(MI.getOpcode());
+        return Step ? int(Step->Step) : -1;
+      },
       [&](MachineInstr &Read, const AsmPrinter::FusedSiteList &Sites) {
         // The load of a fused add stays, and takes the sum where the linker
         // binds its pointer.
@@ -446,6 +442,16 @@ void X86AsmPrinter::fuseImportCalls() {
       Plain.insert(Site.Load);
   FusedSites.remove_if(
       [&](const auto &Site) { return Plain.contains(Site.second.Load); });
+  // The compare of a record's guard with zero, for the je or jne after it
+  // alone, is the guard's test, which the linker deletes where the guard is
+  // set for good.
+  for (auto &[MI, Site] : FusedSites)
+    if (Site.Use == COFF::FusedUse::Index && (Site.Index & 15) == 12 &&
+        MI->getOpcode() == X86::CMP8mi &&
+        MI->getOperand(X86::AddrNumOperands).isImm() &&
+        !MI->getOperand(X86::AddrNumOperands).getImm() &&
+        isTestedAlone(*MI, *Subtarget))
+      Site.Index |= COFF::SiteFactGuardTest;
   findValueOnlySites(
       IsPointerLoad, /*IsPage=*/nullptr,
       // The base of a memory operand that no segment register moves.
@@ -485,6 +491,19 @@ void X86AsmPrinter::emitFunctionBodyStart() {
 }
 
 void X86AsmPrinter::emitFunctionBodyEnd() {
+  for (const KCFISlowPath &P : KCFISlowPaths) {
+    OutStreamer->emitLabel(P.Slow);
+    if (P.Target != P.In)
+      EmitAndCountInstruction(
+          MCInstBuilder(X86::MOV64rr).addReg(P.In).addReg(P.Target));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::CALL64pcrel32)
+            .addExpr(MCSymbolRefExpr::create(P.Thunk, OutContext)));
+    EmitAndCountInstruction(
+        MCInstBuilder(X86::JMP_1)
+            .addExpr(MCSymbolRefExpr::create(P.Resume, OutContext)));
+  }
+  KCFISlowPaths.clear();
   if (ThreadPointerCheckFail) {
     OutStreamer->emitLabel(ThreadPointerCheckFail);
     EmitAndCountInstruction(MCInstBuilder(X86::MOV32ri)
@@ -994,6 +1013,10 @@ static bool isIndirectBranchOrTailCall(const MachineInstr &MI) {
 }
 
 void X86AsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
+  if (KCFICallEmitted) {
+    OutStreamer->emitLabel(KCFISlowPaths.back().Resume);
+    KCFICallEmitted = false;
+  }
   if (Subtarget->hardenSlsRet() || Subtarget->hardenSlsIJmp()) {
     auto I = MBB.getLastNonDebugInstr();
     if (I != MBB.end()) {

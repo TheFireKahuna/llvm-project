@@ -1,18 +1,21 @@
 ; RUN: llc < %s -mtriple=x86_64-unknown-windows-itanium | \
-; RUN:   FileCheck %s --check-prefixes=CHECK,FUSED --implicit-check-not=site_fact
+; RUN:   FileCheck %s --check-prefixes=CHECK,FUSED \
+; RUN:     --implicit-check-not='site_fact{{.(1[^78]|[^1])}}'
 ; RUN: llc < %s -mtriple=x86_64-pc-windows-ntposix | \
-; RUN:   FileCheck %s --check-prefixes=CHECK,FUSED --implicit-check-not=site_fact
+; RUN:   FileCheck %s --check-prefixes=CHECK,FUSED \
+; RUN:     --implicit-check-not='site_fact{{.(1[^78]|[^1])}}'
 ; RUN: llc < %s -mtriple=x86_64-pc-windows-msvc | \
 ; RUN:   FileCheck %s --check-prefixes=CHECK,PLAIN --implicit-check-not=FUSED \
-; RUN:     --implicit-check-not=site_fact
+; RUN:     --implicit-check-not='site_fact{{.(1[^78]|[^1])}}'
 ; RUN: llc < %s -mtriple=x86_64-unknown-windows-itanium -O0 | \
 ; RUN:   FileCheck %s --check-prefix=O0 --implicit-check-not=FUSED \
-; RUN:     --implicit-check-not=site_fact
+; RUN:     --implicit-check-not='site_fact{{.(1[^78]|[^1])}}'
 ; RUN: %if aarch64-registered-target %{ llc < %s -mtriple=aarch64-unknown-windows-itanium | \
-; RUN:   FileCheck %s --check-prefixes=A64,A64F --implicit-check-not=site_fact %}
+; RUN:   FileCheck %s --check-prefixes=A64,A64F \
+; RUN:     --implicit-check-not='site_fact{{.(1[^78]|[^1])}}' %}
 ; RUN: %if aarch64-registered-target %{ llc < %s -mtriple=aarch64-pc-windows-msvc | \
 ; RUN:   FileCheck %s --check-prefixes=A64,A64P --implicit-check-not=IF_LOCAL \
-; RUN:     --implicit-check-not=site_fact %}
+; RUN:     --implicit-check-not='site_fact{{.(1[^78]|[^1])}}' %}
 
 ; On Windows Itanium and NT-POSIX an optimized function marks each load or
 ; store whose base, with no index, only the load of an import pointer reaches,
@@ -95,6 +98,7 @@ define i32 @across() {
 ; FUSED:         movq __imp_chosen@FUSED(%rip), %rax
 ; FUSED:         movq __imp_taking(%rip), %r{{cx|di}}
 ; FUSED-NEXT:    callq taking
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_arr@FUSED(%rip), %r[[HELD:[a-z0-9]+]]
 ; FUSED:         movq __imp_chosen@FUSED(%rip), %rax
 ; FUSED:         movq __imp_taking(%rip), %r{{cx|di}}
@@ -128,6 +132,7 @@ define void @repeated(ptr %o, i32 %n) {
 ; FUSED:         movq __imp_taking(%rip), %r[[HELD:bx|si|di|bp|1[2-5]]]
 ; FUSED:       .LBB{{.*}}:
 ; FUSED:         movq %r[[HELD]], (%r
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_get(%rip), %r{{cx|di}}
 ; FUSED-NEXT:    callq taking
 entry:
@@ -172,9 +177,11 @@ define i32 @split(ptr %o, i32 %n) {
 ; CHECK-LABEL: split:
 ; FUSED-NOT:     __imp_chosen
 ; FUSED:         callq taking
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_chosen@FUSED(%rip), %rax
 ; FUSED:         addl 8(%rax), %e
 ; FUSED:         callq get
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_chosen{{.*}}(%rip), %r[[AGAIN:[a-z0-9]+]]
 ; FUSED:         movl (%r[[AGAIN]]), %e
 entry:
@@ -265,6 +272,7 @@ declare void @lent(ptr captures(none))
 define i32 @value() {
 ; FUSED-LABEL: value:
 ; FUSED:         .site_fact 7, 0
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_k@FUSED(%rip), %rax
 ; FUSED-NEXT:  [[SITE:.Ltmp[0-9]+]]:
 ; FUSED-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_k
@@ -286,6 +294,7 @@ define i32 @value() {
 define i32 @element(i64 %i) {
 ; FUSED-LABEL: element:
 ; FUSED:         .site_fact 7, 0
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_tbl(%rip), %rax
 ; FUSED-NEXT:    movl (%rax,%r{{[a-z]+}},4), %eax
 ; A64F-LABEL: element:
@@ -304,6 +313,7 @@ define i32 @element(i64 %i) {
 define i32 @unlike() {
 ; FUSED-LABEL: unlike:
 ; FUSED:         .site_fact 7, 0
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_inl@FUSED(%rip), %r{{[a-z0-9]+}}
 ; FUSED-NEXT:  [[SITE:.Ltmp[0-9]+]]:
 ; FUSED-NEXT:    .reloc [[SITE]], IMAGE_REL_LLVM_FUSED_ACCESS, __imp_inl
@@ -350,9 +360,11 @@ define i32 @taken() {
 define i32 @walked() {
 ; FUSED-LABEL: walked:
 ; FUSED:         .site_fact 7, 0
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_tbl(%rip), %r{{cx|di}}
 ; FUSED-NEXT:    callq lent
 ; FUSED-NEXT:    .site_fact 7, 0
+; FUSED-NEXT:    .site_fact 17, {{[0-9]+}}
 ; FUSED-NEXT:    movq __imp_tbl(%rip), %r{{[a-z]+}}
 ; A64F-LABEL: walked:
 ; A64F:          .site_fact 7, 0

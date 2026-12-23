@@ -2181,6 +2181,13 @@ def int_threadlocal_base : DefaultAttrsIntrinsic<[llvm_ptr_ty], [llvm_ptr_ty],
                                 [NonNull<RetIndex>, IntrNoMem,
                                  IntrSpeculatable]>;
 
+// The base of the thread-local storage that a thread-local record describes,
+// for the thread whose pointer is the first operand, decoded with the key.
+def int_threadlocal_record_base
+    : DefaultAttrsIntrinsic<[llvm_ptr_ty],
+                            [llvm_ptr_ty, llvm_ptr_ty, llvm_ptr_ty],
+                            [NonNull<RetIndex>, IntrNoMem, IntrSpeculatable]>;
+
 def int_stepvector : DefaultAttrsIntrinsic<[llvm_any_vector_int_ty],
                                             [], [IntrNoMem]>;
 

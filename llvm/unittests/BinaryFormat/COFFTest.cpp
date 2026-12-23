@@ -321,40 +321,42 @@ TEST(COFFRelocTest, Families) {
                                        IMAGE_REL_LLVM_TPOFF_HIGH12A));
 }
 
-// What a fused index's fact states of a record chain.
-TEST(COFFRelocTest, IndexFacts) {
-  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64, 0).Step, ChainStep::Place);
+// What a TLS_STEP's number states of a record chain, and a fused index's fact
+// of a record's word.
+TEST(COFFRelocTest, TlsSteps) {
+  // An ARM64 select that writes its second arm's register.
+  uint16_t Select = makeSite(IMAGE_REL_LLVM_TLS_STEP,
+                             {{SiteField::Step, 6}, {SiteField::Arm, 2}});
+  IndexSite S = getTlsStepSite(IMAGE_FILE_MACHINE_ARM64, Select);
+  EXPECT_EQ(S.Step, ChainStep::Select);
+  EXPECT_EQ(S.Word, SiteFactIndexWide);
+  EXPECT_FALSE(S.FirstArm);
+  EXPECT_TRUE(S.SecondArm);
+  EXPECT_EQ(getFormClass(IMAGE_FILE_MACHINE_ARM64, Select),
+            FormClass::IndexReg);
+  // On AMD64 a select writes its first arm's register; the number states its
+  // length.
+  Select = makeSite(IMAGE_REL_LLVM_TLS_STEP,
+                    {{SiteField::Step, 6}, {SiteField::Length, 4}});
+  S = getTlsStepSite(IMAGE_FILE_MACHINE_AMD64, Select);
+  EXPECT_TRUE(S.FirstArm);
+  EXPECT_FALSE(S.SecondArm);
+  EXPECT_EQ(getSiteExtent(IMAGE_FILE_MACHINE_AMD64, Select).After, 4);
+  // The decode reads the wide word in its first source on AMD64 alone, and
+  // ARM64's wide load has an 8-byte access's forms.
+  uint16_t Decode = makeSite(IMAGE_REL_LLVM_TLS_STEP, {{SiteField::Step, 4}});
+  EXPECT_TRUE(getTlsStepSite(IMAGE_FILE_MACHINE_AMD64, Decode).ViaFirst);
+  EXPECT_FALSE(getTlsStepSite(IMAGE_FILE_MACHINE_ARM64, Decode).ViaFirst);
   EXPECT_EQ(
-      getIndexSite(IMAGE_FILE_MACHINE_ARM64, 0 | 1 << SiteFactIndexStepShift)
-          .Step,
-      ChainStep::Form);
-  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64, SiteFactIndexPlace).Step,
-            ChainStep::Base);
-  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64,
-                         SiteFactIndexBase | 2 << SiteFactIndexStepShift)
-                .Step,
-            ChainStep::Select);
-  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64, SiteFactIndexWide).Step,
-            ChainStep::Rotate);
-  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64,
-                         SiteFactIndexKey | 1 << SiteFactIndexStepShift)
-                .Step,
-            ChainStep::Decode);
-  EXPECT_EQ(getIndexSite(IMAGE_FILE_MACHINE_ARM64,
-                         SiteFactIndexWide | 3 << SiteFactIndexStepShift)
-                .Step,
-            ChainStep::Second);
-  IndexSite Offset =
-      getIndexSite(IMAGE_FILE_MACHINE_ARM64, 8 | SiteFactViaFirst);
+      getFormClass(IMAGE_FILE_MACHINE_ARM64,
+                   makeSite(IMAGE_REL_LLVM_TLS_STEP, {{SiteField::Step, 2}})),
+      FormClass::Index8);
+  EXPECT_FALSE(getRelocRow(IMAGE_FILE_MACHINE_AMD64,
+                           IMAGE_REL_LLVM_TLS_STEP + (7 << 4)));
+  IndexSite Offset = getIndexSite(8 | SiteFactViaFirst);
   EXPECT_EQ(Offset.Step, ChainStep::None);
   EXPECT_EQ(Offset.Word, 8);
   EXPECT_TRUE(Offset.ViaFirst);
-  // On AMD64 a select writes its first arm's register, whatever the bits say.
-  IndexSite Select = getIndexSite(
-      IMAGE_FILE_MACHINE_AMD64,
-      SiteFactIndexBase | 2 << SiteFactIndexStepShift | SiteFactIndexSecondArm);
-  EXPECT_TRUE(Select.FirstArm);
-  EXPECT_FALSE(Select.SecondArm);
   ThreadPointerSite T = getThreadPointerSite(makeThreadPointerSite({14, 300}));
   EXPECT_EQ(T.Reg, 14);
   EXPECT_EQ(T.Form, 300);

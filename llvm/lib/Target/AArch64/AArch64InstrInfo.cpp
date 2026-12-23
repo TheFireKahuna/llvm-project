@@ -66,6 +66,11 @@ using namespace llvm;
 #define GET_INSTRINFO_CTOR_DTOR
 #include "AArch64GenInstrInfo.inc"
 
+namespace llvm::AArch64 {
+#define GET_TlsSteps_IMPL
+#include "AArch64GenSystemOperands.inc"
+} // namespace llvm::AArch64
+
 #define DEBUG_TYPE "AArch64InstrInfo"
 
 STATISTIC(NumCopyInstrs, "Number of COPY instructions expanded");

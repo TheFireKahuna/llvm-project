@@ -76,6 +76,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/TargetParser/AArch64TargetParser.h"
 #include "llvm/TargetParser/RISCVISAInfo.h"
 #include "llvm/TargetParser/Triple.h"
@@ -2561,12 +2562,11 @@ void CodeGenModule::setThreadLocalRecordGuard(llvm::GlobalVariable *Var,
                                               llvm::GlobalVariable *Guard) {
   llvm::Module &M = getModule();
   if (!Guard)
-    Guard = M.getNamedGlobal("__tls_set");
+    Guard = M.getNamedGlobal(llvm::COFF::TlsSetName);
   if (!Guard) {
-    Guard = new llvm::GlobalVariable(M, Int8Ty, /*isConstant=*/true,
-                                     llvm::GlobalValue::LinkOnceODRLinkage,
-                                     llvm::ConstantInt::get(Int8Ty, 1),
-                                     "__tls_set");
+    Guard = new llvm::GlobalVariable(
+        M, Int8Ty, /*isConstant=*/true, llvm::GlobalValue::LinkOnceODRLinkage,
+        llvm::ConstantInt::get(Int8Ty, 1), llvm::COFF::TlsSetName);
     Guard->setThreadLocalMode(GetDefaultLLVMTLSModel());
     Guard->setAlignment(llvm::Align(1));
     Guard->setVisibility(llvm::GlobalValue::HiddenVisibility);
@@ -3213,29 +3213,38 @@ static QualType GeneralizeFunctionType(ASTContext &Ctx, QualType Ty,
   llvm_unreachable("Encountered unknown FunctionType");
 }
 
-llvm::ConstantInt *CodeGenModule::CreateKCFITypeId(QualType T, StringRef Salt) {
-  T = GeneralizeFunctionType(
-      getContext(), T, getCodeGenOpts().SanitizeCfiICallGeneralizePointers);
+// The name of a function type that a KCFI type is made of: its mangling
+// without its exception specification, its salt, and how it is normalized
+// and generalized.
+static std::string mangleKCFIType(CodeGenModule &CGM, QualType T,
+                                  StringRef Salt, bool Generalize) {
+  ASTContext &Ctx = CGM.getContext();
+  T = GeneralizeFunctionType(Ctx, T, Generalize);
   if (auto *FnType = T->getAs<FunctionProtoType>())
-    T = getContext().getFunctionType(
+    T = Ctx.getFunctionType(
         FnType->getReturnType(), FnType->getParamTypes(),
         FnType->getExtProtoInfo().withExceptionSpec(EST_None));
 
   std::string OutName;
   llvm::raw_string_ostream Out(OutName);
-  getCXXABI().getMangleContext().mangleCanonicalTypeName(
-      T, Out, getCodeGenOpts().SanitizeCfiICallNormalizeIntegers);
+  bool Normalize = CGM.getCodeGenOpts().SanitizeCfiICallNormalizeIntegers;
+  CGM.getCXXABI().getMangleContext().mangleCanonicalTypeName(T, Out, Normalize);
 
   if (!Salt.empty())
     Out << "." << Salt;
 
-  if (getCodeGenOpts().SanitizeCfiICallNormalizeIntegers)
+  if (Normalize)
     Out << ".normalized";
-  if (getCodeGenOpts().SanitizeCfiICallGeneralizePointers)
+  if (Generalize)
     Out << ".generalized";
+  return OutName;
+}
 
-  uint32_t TypeId =
-      llvm::getKCFITypeID(OutName, getCodeGenOpts().SanitizeKcfiHash);
+llvm::ConstantInt *CodeGenModule::CreateKCFITypeId(QualType T, StringRef Salt) {
+  uint32_t TypeId = llvm::getKCFITypeID(
+      mangleKCFIType(*this, T, Salt,
+                     getCodeGenOpts().SanitizeCfiICallGeneralizePointers),
+      getCodeGenOpts().SanitizeKcfiHash);
   if (LangOpts.FunctionTypePrefix)
     TypeId = llvm::getTypePrefixTypeId(TypeId);
   return llvm::ConstantInt::get(Int32Ty, TypeId);
@@ -4196,6 +4205,104 @@ static bool allowKCFIIdentifier(StringRef Name) {
   });
 }
 
+// Adds to Types the KCFI types of the function pointers that a value of type
+// T may hold, or with Out, those that code it is handed to may hand back
+// through it: the arguments a function it points to is called with, and
+// what an object it points to and does not make const is written.
+static void
+collectKCFITypes(QualType T, bool Out,
+                 llvm::SetVector<CodeGenModule::KCFIType> &Types,
+                 llvm::DenseSet<std::pair<const RecordDecl *, bool>> &Seen) {
+  T = T.getCanonicalType();
+  while (const ArrayType *A = T->getAsArrayTypeUnsafe())
+    T = A->getElementType().getCanonicalType();
+  if (const RecordDecl *RD = T->getAsRecordDecl()) {
+    RD = RD->getDefinition();
+    if (!RD || !Seen.insert({RD, Out}).second)
+      return;
+    for (const FieldDecl *F : RD->fields())
+      collectKCFITypes(F->getType(), Out, Types, Seen);
+    if (const auto *CXX = dyn_cast<CXXRecordDecl>(RD))
+      for (const CXXBaseSpecifier &B : CXX->bases())
+        collectKCFITypes(B.getType(), Out, Types, Seen);
+    return;
+  }
+  QualType P = T->getPointeeType();
+  if (P.isNull())
+    return;
+  if (const auto *FT = P->getAs<FunctionType>()) {
+    if (!Out)
+      Types.insert({P.getCanonicalType().getTypePtr(), 0});
+    else if (const auto *FPT = dyn_cast<FunctionProtoType>(FT))
+      for (QualType A : FPT->param_types())
+        collectKCFITypes(A, false, Types, Seen);
+    return;
+  }
+  if (!Out || !P.isConstQualified())
+    collectKCFITypes(P, false, Types, Seen);
+}
+
+// The name whose code may have written what an expression gives: a call's
+// callee, unless it allocates what it returns, a variable, or the function
+// whose parameter it is.
+static const Decl *getKCFIBoundary(const Expr *E) {
+  E = E->IgnoreParenCasts();
+  if (const auto *Call = dyn_cast<CallExpr>(E)) {
+    const FunctionDecl *FD = Call->getDirectCallee();
+    if (!FD || FD->hasAttr<RestrictAttr>() || FD->hasAttr<AllocSizeAttr>() ||
+        FD->isReplaceableGlobalAllocationFunction())
+      return nullptr;
+    return FD->getCanonicalDecl();
+  }
+  const auto *Ref = dyn_cast<DeclRefExpr>(E);
+  const auto *VD = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+  if (const auto *PVD = dyn_cast_or_null<ParmVarDecl>(VD))
+    return cast<Decl>(PVD->getDeclContext())->getCanonicalDecl();
+  return VD ? VD->getCanonicalDecl() : nullptr;
+}
+
+// Whether another image may create objects of a class, which its uuid, its
+// DLL storage or an explicit visibility says, of it or of a base.
+static bool isKCFIOpenClass(const CXXRecordDecl *RD) {
+  RD = RD ? RD->getDefinition() : nullptr;
+  if (!RD)
+    return false;
+  if (RD->hasAttr<UuidAttr>() || RD->hasAttr<DLLImportAttr>() ||
+      RD->hasAttr<DLLExportAttr>() ||
+      RD->getExplicitVisibility(NamedDecl::VisibilityForType) ==
+          DefaultVisibility)
+    return true;
+  for (const CXXBaseSpecifier &B : RD->bases())
+    if (isKCFIOpenClass(B.getType()->getAsCXXRecordDecl()))
+      return true;
+  return false;
+}
+
+// Each KCFI type's precise key, which its type ID, made of the generalized
+// type, may not tell apart from another's, and its type ID. A vtable slot or
+// a __vfn word is told apart by its type ID.
+static SmallVector<llvm::Metadata *, 8>
+getKCFIKeys(CodeGenModule &CGM, llvm::MDBuilder &MDB,
+            ArrayRef<CodeGenModule::KCFIType> Types) {
+  SmallVector<llvm::Metadata *, 8> Keys;
+  for (auto [T, Id] : Types) {
+    uint64_t Key = Id;
+    if (!Id) {
+      QualType FnType(T, 0);
+      StringRef Salt;
+      if (const auto *FPT = FnType->getAs<FunctionProtoType>())
+        if (const auto &Info = FPT->getExtraAttributeInfo())
+          Salt = Info.CFISalt;
+      Key = llvm::xxh3_64bits(mangleKCFIType(CGM, FnType, Salt, false));
+      Id = CGM.CreateKCFITypeId(FnType, Salt)->getZExtValue();
+    }
+    Keys.push_back(
+        MDB.createConstant(llvm::ConstantInt::get(CGM.Int64Ty, Key)));
+    Keys.push_back(MDB.createConstant(llvm::ConstantInt::get(CGM.Int64Ty, Id)));
+  }
+  return Keys;
+}
+
 void CodeGenModule::finalizeKCFITypes() {
   llvm::Module &M = getModule();
   for (auto &F : M.functions()) {
@@ -4206,8 +4313,10 @@ void CodeGenModule::finalizeKCFITypes() {
 
     // Generate a constant with the expected KCFI type identifier for all
     // address-taken function declarations to support annotating indirectly
-    // called assembly functions.
-    if (!AddressTaken || !F.isDeclaration())
+    // called assembly functions. On Windows Itanium and NT-POSIX the object
+    // states the type of the declaration, and the link defines the constant.
+    if (!AddressTaken || !F.isDeclaration() ||
+        getTriple().isWindowsItaniumOrNTPOSIXEnvironment())
       continue;
 
     const llvm::ConstantInt *Type;
@@ -4226,6 +4335,208 @@ void CodeGenModule::finalizeKCFITypes() {
                           .str();
     M.appendModuleInlineAsm(Asm);
   }
+  if (!hasKCFIFlows())
+    return;
+
+  // A local hands on what the names that gave it its value hand over.
+  SmallVector<std::pair<const Decl *, const VarDecl *>, 0> Given;
+  for (auto &Entry : KCFIInflows)
+    if (const auto *VD = dyn_cast<VarDecl>(Entry.first);
+        VD && VD->hasLocalStorage()) {
+      for (const Decl *From : KCFIHeld.lookup(VD))
+        Given.push_back({From, VD});
+      if (const Decl *From =
+              VD->getInit() ? getKCFIBoundary(VD->getInit()) : nullptr)
+        Given.push_back({From, VD});
+    }
+  for (auto [From, VD] : Given) {
+    llvm::SetVector<KCFIType> Types = KCFIInflows.lookup(VD);
+    KCFIInflows[From].insert_range(Types);
+  }
+
+  // Each name that another image or code without a type prefix of ours may
+  // define or call hands over what its type says, besides what the unit's
+  // code gives it untyped: a declaration what it returns and what it writes
+  // through and calls the functions with that it is handed; a definition
+  // what it is handed and what calls the functions it returns with, an
+  // export only the function pointers it is handed. A known import or an
+  // export opens those types; any other C name opens them once the link
+  // finds that it names such code or that such code names it.
+  llvm::MDBuilder MDB(getLLVMContext());
+  for (llvm::GlobalValue &GV : M.global_values()) {
+    GlobalDecl GD;
+    bool Declared = GV.isDeclarationForLinker();
+    if (GV.hasLocalLinkage() || (Declared && GV.use_empty()) ||
+        !lookupRepresentativeDecl(GV.getName(), GD))
+      continue;
+    const Decl *D = GD.getDecl()->getCanonicalDecl();
+    const auto *FD = dyn_cast<FunctionDecl>(D);
+    const auto *VD = dyn_cast<VarDecl>(D);
+    if (!FD && !VD)
+      continue;
+    llvm::SetVector<KCFIType> Types = KCFIInflows.lookup(D);
+    llvm::DenseSet<std::pair<const RecordDecl *, bool>> Seen;
+    bool Known = Declared ? GV.hasDLLImportStorageClass()
+                          : GV.hasDLLExportStorageClass();
+    bool Direct = FD && Known && !Declared;
+    if (FD && !Direct)
+      collectKCFITypes(FD->getReturnType(), !Declared, Types, Seen);
+    for (const ParmVarDecl *P :
+         FD ? FD->parameters() : ArrayRef<ParmVarDecl *>())
+      if (!Direct || P->getType()->isFunctionPointerType())
+        collectKCFITypes(P->getType(), Declared, Types, Seen);
+    if (VD)
+      collectKCFITypes(VD->getType(), false, Types, Seen);
+    auto *GO = dyn_cast<llvm::GlobalObject>(&GV);
+    if (Known)
+      KCFIOpen.insert_range(Types);
+    else if (GO && !Types.empty() && (FD ? FD->isExternC() : VD->isExternC()))
+      GO->setMetadata(
+          "kcfi_flow",
+          llvm::MDNode::get(getLLVMContext(),
+                            getKCFIKeys(*this, MDB, Types.getArrayRef())));
+  }
+
+  // A call through a type hands back what its result holds, what the callee
+  // writes through its arguments, and what it calls the functions it is
+  // handed with: each with the type's own key and ID first.
+  for (KCFIType T : KCFICalled) {
+    const auto *FPT = dyn_cast<FunctionProtoType>(T.first);
+    llvm::SetVector<KCFIType> Types;
+    llvm::DenseSet<std::pair<const RecordDecl *, bool>> Seen;
+    for (unsigned I = 0; FPT && I <= FPT->getNumParams(); ++I)
+      collectKCFITypes(I ? FPT->getParamType(I - 1) : FPT->getReturnType(), I,
+                       Types, Seen);
+    if (Types.empty())
+      continue;
+    SmallVector<llvm::Metadata *, 8> Ops = getKCFIKeys(*this, MDB, T);
+    append_range(Ops, getKCFIKeys(*this, MDB, Types.getArrayRef()));
+    M.getOrInsertNamedMetadata("kcfi.flows")
+        ->addOperand(llvm::MDNode::get(getLLVMContext(), Ops));
+  }
+  for (KCFIType T : KCFIOpen)
+    M.getOrInsertNamedMetadata("kcfi.open")
+        ->addOperand(
+            llvm::MDNode::get(getLLVMContext(), getKCFIKeys(*this, MDB, T)));
+}
+
+void CodeGenModule::noteKCFICast(const CastExpr *CE) {
+  CastKind Kind = CE->getCastKind();
+  if (!hasKCFIFlows() ||
+      (Kind != CK_BitCast && Kind != CK_IntegralToPointer &&
+       Kind != CK_LValueBitCast && Kind != CK_LValueToRValueBitCast))
+    return;
+  // An object reinterpreted as another type is read through a pointer to it.
+  QualType From = CE->getSubExpr()->getType(), To = CE->getType();
+  if (Kind != CK_BitCast && Kind != CK_IntegralToPointer) {
+    From = getContext().getPointerType(From);
+    To = getContext().getPointerType(To);
+  }
+  noteKCFIConversion(From, To, CE->getSubExpr());
+}
+
+void CodeGenModule::noteKCFIConversion(QualType From, QualType To,
+                                       const Expr *Operand) {
+  if (!hasKCFIFlows() || getContext().hasSameType(From, To))
+    return;
+  // A function pointer made of any other value may hold any code, and so may
+  // one that a pointer of another type reaches, through which code can write
+  // it untyped.
+  for (unsigned I = 0; I != 2; ++I) {
+    QualType T = I ? From : To;
+    for (unsigned Level = 0;; ++Level) {
+      QualType P = T->getPointeeType();
+      if (P.isNull())
+        break;
+      if (P->isFunctionType()) {
+        if (Level || !I)
+          KCFIOpen.insert({P.getCanonicalType().getTypePtr(), 0});
+        break;
+      }
+      T = P;
+    }
+  }
+  // A record that what a name hands over is converted to a pointer to holds
+  // what the name's code wrote into it.
+  QualType R = To->getPointeeType();
+  if (const Decl *D = Operand && !R.isNull() && R->isRecordType()
+                          ? getKCFIBoundary(Operand)
+                          : nullptr) {
+    llvm::DenseSet<std::pair<const RecordDecl *, bool>> Seen;
+    collectKCFITypes(R, false, KCFIInflows[D], Seen);
+  }
+}
+
+void CodeGenModule::noteKCFIRead(const Expr *E) {
+  if (!hasKCFIFlows())
+    return;
+  // What va_arg reads, any caller of the function may have passed.
+  llvm::DenseSet<std::pair<const RecordDecl *, bool>> Seen;
+  if (isa<VAArgExpr>(E)) {
+    collectKCFITypes(E->getType(), false, KCFIOpen, Seen);
+    return;
+  }
+  // A function pointer that a union holds, also within a record or an array
+  // that is its member, may have been written as another member.
+  QualType T = E->getType()->getPointeeType();
+  if (T.isNull() || !T->isFunctionType())
+    return;
+  for (E = E->IgnoreParens();;) {
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      QualType Base = ME->getBase()->getType();
+      if ((ME->isArrow() ? Base->getPointeeType() : Base)->isUnionType()) {
+        KCFIOpen.insert({T.getCanonicalType().getTypePtr(), 0});
+        return;
+      }
+      E = ME->getBase()->IgnoreParens();
+    } else if (const auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
+      E = AS->getBase()->IgnoreParenImpCasts();
+    } else {
+      return;
+    }
+  }
+}
+
+void CodeGenModule::noteKCFIAssignment(const Expr *LHS, const Expr *RHS) {
+  const auto *Ref = dyn_cast<DeclRefExpr>(LHS->IgnoreParens());
+  const auto *VD = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+  if (hasKCFIFlows() && VD && VD->hasLocalStorage())
+    if (const Decl *D = getKCFIBoundary(RHS))
+      KCFIHeld[VD].push_back(D);
+}
+
+void CodeGenModule::noteKCFICallArgs(
+    const FunctionDecl *FD,
+    llvm::iterator_range<CallExpr::const_arg_iterator> Args,
+    ArrayRef<QualType> Params) {
+  if (!hasKCFIFlows() || !FD)
+    return;
+  // The callee writes what it likes into what an argument handed over
+  // untyped points to, and calls a function that one points to with
+  // arguments of its own: past the prototype, or in a pointer to void or
+  // char that it may write through.
+  llvm::DenseSet<std::pair<const RecordDecl *, bool>> Seen;
+  unsigned I = 0;
+  for (const Expr *Arg : Args) {
+    QualType P = I < Params.size() ? Params[I]->getPointeeType() : QualType();
+    if (I++ >= Params.size() || (!P.isNull() && !P.isConstQualified() &&
+                                 (P->isVoidType() || P->isCharType())))
+      collectKCFITypes(Arg->IgnoreParenImpCasts()->getType(), true,
+                       KCFIInflows[FD->getCanonicalDecl()], Seen);
+  }
+}
+
+void CodeGenModule::noteKCFICall(QualType FnType, llvm::ConstantInt *Id,
+                                 const CXXRecordDecl *RD) {
+  if (!hasKCFIFlows())
+    return;
+  KCFIType T = {FnType.getCanonicalType().getTypePtr(),
+                Id ? uint32_t(Id->getZExtValue()) : 0};
+  KCFICalled.insert(T);
+  // An object of a class that another image may create reaches that image's
+  // functions through its vtable.
+  if (RD && isKCFIOpenClass(RD))
+    KCFIOpen.insert(T);
 }
 
 void CodeGenModule::SetFunctionAttributes(GlobalDecl GD, llvm::Function *F,

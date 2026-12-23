@@ -182,6 +182,10 @@ public:
   /// Sections with a value that depends on their layout and that no
   /// relocation states, which the linker may not resize.
   SmallPtrSet<const MCSection *, 0> FixedSizeSections;
+  /// Fragments of ARM64 prologues and epilogues, whose unwind codes count
+  /// their instructions: a site there keeps its size, and states that it
+  /// does, in a section the linker otherwise resizes.
+  SmallPtrSet<const MCFragment *, 0> FixedSizeFragments;
   /// Whether the linker may not resize \p Sec, which it otherwise may from
   /// its fragment of order \p First on.
   bool keepsSize(const MCSection &Sec, unsigned First) const;

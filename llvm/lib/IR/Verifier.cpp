@@ -7526,6 +7526,13 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
           "llvm.threadlocal.address operand isThreadLocal() must be true");
     break;
   }
+  case Intrinsic::threadlocal_record_base:
+    Check(isa<GlobalVariable>(Call.getArgOperand(1)) &&
+              isa<GlobalVariable>(Call.getArgOperand(2)),
+          "llvm.threadlocal.record.base record and key must be global "
+          "variables",
+          &Call);
+    break;
   case Intrinsic::lifetime_start:
   case Intrinsic::lifetime_end: {
     Value *Ptr = Call.getArgOperand(0);

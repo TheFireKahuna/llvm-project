@@ -10,7 +10,8 @@
 // a program can observe it, while the DLL stays delayed. The linker gives
 // each such DLL an ensure stub, which code runs before it observes one of the
 // DLL's addresses while the DLL's gate still holds its thunk, and a list of
-// what holds the addresses. The stub calls __llvm_delay_resolve with the list.
+// what holds the addresses. __llvm_delay_ensure, which the stub enters,
+// calls __llvm_delay_resolve with the list.
 //
 // The loader is the only writer of a read-only word: it binds every word of
 // a delay descriptor's table under its own bracket and reports nothing for a
@@ -190,8 +191,9 @@ enum {
 };
 // Where the table names a cell's slot, a call cell takes what a call of the
 // default reaches, an address cell the default's address in every image, and
-// a default's check cell what its check transfers to.
-enum { CellCall, CellAddress, CellCheck };
+// a default's check cell what its check transfers to. The uses below these
+// are a vague cell's and a name word's, which the header counts.
+enum { CellCall = 2, CellAddress, CellCheck };
 // An offer table's entry for a function, an executable's that replaces a
 // default by name, one that names a word holding the
 // instance's address, and one of an instance that its DLL added since a

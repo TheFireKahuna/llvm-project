@@ -4,7 +4,7 @@
 ## record for each relocation that names a symbol, with a PAIR's at the site of
 ## the relocation it follows, then the exception table's at their sorted
 ## sites, then the debug directory's reference to the CodeView record. An
-## absolute target, x86-64's EHANDLER, ABSOLUTE and ALIGN have no record. The
+## absolute target, x86-64's EHANDLER, ABSOLUTE and SPAN_PAD have no record. The
 ## flags are 0x8000 for a function, 0x4000 for a label and 0x2000 for a
 ## section-relative reference into the thread-local groups before the last.
 
@@ -83,7 +83,7 @@ sections:
       - { VirtualAddress: 32, SymbolName: abs, Type: IMAGE_REL_AMD64_ADDR64 }
       - { VirtualAddress: 40, SymbolName: lab, Type: IMAGE_REL_LLVM_SSPAN8 }
       - { VirtualAddress: 40, SymbolName: f2, Type: IMAGE_REL_AMD64_PAIR }
-      - { VirtualAddress: 41, SymbolTableIndex: 0, Type: IMAGE_REL_LLVM_ALIGN }
+      - { VirtualAddress: 41, SymbolTableIndex: 0, Type: IMAGE_REL_LLVM_SPAN_PAD }
       - { VirtualAddress: 44, SymbolName: st, Type: IMAGE_REL_LLVM_FUSED_TEST }
   - Name:            .pdata
     Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]

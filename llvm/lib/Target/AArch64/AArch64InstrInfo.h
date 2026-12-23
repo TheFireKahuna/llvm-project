@@ -937,6 +937,17 @@ int32_t getSVERevInstr(uint32_t Opcode);
 int32_t getSVENonRevInstr(uint32_t Opcode);
 
 int32_t getSMEPseudoMap(uint32_t Opcode);
+
+/// A step of a record chain: the instruction it is, with the record after
+/// that instruction's operands, and its step as IMAGE_REL_LLVM_TLS_STEP
+/// numbers it.
+struct TlsStepInfo {
+  uint16_t Pseudo;
+  uint16_t Real;
+  uint8_t Step;
+};
+#define GET_TlsSteps_DECL
+#include "AArch64GenSystemOperands.inc"
 }
 
 } // end namespace llvm

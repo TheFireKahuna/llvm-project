@@ -28,6 +28,7 @@
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Analysis/VectorUtils.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -28155,6 +28156,70 @@ SDValue X86TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
                     GlobalValue::LocalExecTLSModel
                 ? X86II::MO_TPOFF
                 : X86II::MO_SECREL));
+  }
+  case Intrinsic::threadlocal_record_base: {
+    // A record's chain, one step to each pseudo, which names the record: the
+    // place from the place word the record holds the address of, the base at
+    // the thread pointer plus the place, the wide word there rotated and
+    // decoded with the key, and the base the form selects. The words it reads
+    // are fixed for the thread's life.
+    MachineFunction &MF = DAG.getMachineFunction();
+    auto Invariant =
+        MachineMemOperand::MOInvariant | MachineMemOperand::MODereferenceable;
+    const GlobalValue *Record =
+        cast<GlobalAddressSDNode>(Op.getOperand(2))->getGlobal();
+    SDValue Rec = DAG.getTargetGlobalAddress(Record, dl, MVT::i64, 0,
+                                             X86II::MO_DLLIMPORT);
+    SDValue Word =
+        DAG.getLoad(MVT::i64, dl, DAG.getEntryNode(), Op.getOperand(2),
+                    MachinePointerInfo(Record), Align(8), Invariant);
+    SDValue Key = DAG.getLoad(
+        MVT::i64, dl, DAG.getEntryNode(), Op.getOperand(3),
+        MachinePointerInfo(
+            cast<GlobalAddressSDNode>(Op.getOperand(3))->getGlobal()),
+        Align(8), Invariant);
+    MachineMemOperand *Read = MF.getMachineMemOperand(
+        MachinePointerInfo(), MachineMemOperand::MOLoad | Invariant, 8,
+        Align(8));
+    SDValue One = DAG.getTargetConstant(1, dl, MVT::i8);
+    SDValue NoReg = DAG.getRegister(Register(), MVT::i64);
+    SDValue NoSeg = DAG.getRegister(Register(), MVT::i16);
+    SDValue Disp = DAG.getTargetConstant(0, dl, MVT::i32);
+    MachineSDNode *Place = DAG.getMachineNode(
+        X86::TLS_STEP_PLACE, dl, MVT::i64,
+        {Word, One, NoReg, DAG.getTargetConstant(TP_PLACE_AT, dl, MVT::i32),
+         NoSeg, Rec});
+    SDValue Pl(Place, 0), Tp = Op.getOperand(1);
+    SDValue Base(DAG.getMachineNode(X86::TLS_STEP_BASE, dl, MVT::i64,
+                                    {Tp, One, Pl, Disp, NoSeg, Rec}),
+                 0);
+    SDValue Rotate = DAG.getTargetConstant(TP_ROTATE, dl, MVT::i8);
+    MachineSDNode *Wide =
+        Subtarget.hasBMI2()
+            ? DAG.getMachineNode(X86::TLS_STEP_WIDE_RORX, dl, MVT::i64,
+                                 {Tp, One, Pl, Disp, NoSeg, Rotate, Rec})
+            : DAG.getMachineNode(X86::TLS_STEP_WIDE, dl, MVT::i64,
+                                 {Tp, One, Pl, Disp, NoSeg, Rec});
+    SDValue W(Wide, 0);
+    if (!Subtarget.hasBMI2())
+      W = SDValue(DAG.getMachineNode(X86::TLS_STEP_ROTATE, dl, MVT::i64,
+                                     {W, Rotate, Rec}),
+                  0);
+    SDValue Decoded(
+        DAG.getMachineNode(X86::TLS_STEP_DECODE, dl, MVT::i64, {W, Key, Rec}),
+        0);
+    MachineSDNode *Form = DAG.getMachineNode(
+        X86::TLS_STEP_FORM, dl, MVT::Glue,
+        {Word, One, NoReg, DAG.getTargetConstant(TP_FORM_AT, dl, MVT::i32),
+         NoSeg, DAG.getTargetConstant(TP_FORM_DIRECT, dl, MVT::i64), Rec});
+    for (MachineSDNode *Load : {Place, Wide, Form})
+      DAG.setNodeMemRefs(Load, {Read});
+    return SDValue(
+        DAG.getMachineNode(X86::TLS_STEP_SELECT, dl, MVT::i64,
+                           {Decoded, Base,
+                            DAG.getTargetConstant(X86::COND_E, dl, MVT::i8),
+                            Rec, SDValue(Form, 0)}),
+        0);
   }
   case Intrinsic::thread_pointer: {
     // On Windows it is the thread's TLS array, through which native TLS

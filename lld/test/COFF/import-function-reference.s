@@ -99,8 +99,7 @@
 # FUSED-A64:      .text+0x0: IMAGE_REL_ARM64_PAGEBASE_REL21 needs an address for ext
 # FUSED-A64-NEXT: .text+0x4: IMAGE_REL_LLVM_FUSED_READ needs an address for ext
 
-## Delay-loaded imports, foreign objects (but for a field before an immediate)
-## and unloaded sections keep the thunk.
+## Delay-loaded imports and unloaded sections keep the thunk.
 # RUN: %{link} imp.lib bad.obj -out:delay.dll -delayload:imp.dll \
 # RUN:   -alternatename:__delayLoadHelper2=main
 # RUN: llvm-objdump -d delay.dll | FileCheck --check-prefix=KEPT %s
@@ -110,7 +109,8 @@
 # RUN: %{x64} debug.s -o debug.obj
 # RUN: not %{link} imp.lib foreign.obj debug.obj -out:foreign.dll 2>&1 | \
 # RUN:   FileCheck %s --check-prefix=FOREIGN \
-# RUN:   --implicit-check-not="needs an address"
+# RUN:   --implicit-check-not="needs an address" \
+# RUN:   --implicit-check-not="{{error|warning}}:"
 # RUN: llvm-mc -filetype=obj -triple=aarch64-windows-msvc bad-a64.s \
 # RUN:   -o foreign-a64.obj
 # RUN: %{a64} debug.s -o debug-a64.obj
@@ -121,7 +121,17 @@
 
 # KEPT:      180001000: 48 8b 05 {{.*}} movq {{.*}} # 0x[[#%x,THUNK:]]
 # KEPT-NEXT: callq *{{.*}} # 0x[[#THUNK]]
-# FOREIGN: error: foreign.obj: .text+0x1a: IMAGE_REL_AMD64_REL32_1 needs an address for ext
+## Beside a typed object, a foreign object's sites that may take ext's
+## address are each an error; its call keeps the thunk, its memory operand
+## before an immediate keeps it with a warning, and so do its data fields.
+# FOREIGN-DAG: error: foreign.obj: .text+0x3: {{.*}} may take the address of ext,
+# FOREIGN-DAG: error: foreign.obj: .text+0x9: {{.*}} may take the address of ext,
+# FOREIGN-DAG: error: foreign.obj: .text+0xf: {{.*}} may take the address of ext,
+# FOREIGN-DAG: warning: foreign.obj: .text+0x1a: IMAGE_REL_AMD64_REL32_1 accesses the bytes of ext,
+# FOREIGN-DAG: error: foreign.obj: .text+0x21: {{.*}} may take the address of ext,
+# FOREIGN-DAG: error: foreign.obj: .text+0x2c: {{.*}} may take the address of ext,
+# FOREIGN-DAG: warning: foreign.obj: .data+0x0: {{.*}} holds the address of ext,
+# FOREIGN-DAG: warning: foreign.obj: .data+0x4: {{.*}} holds the address of ext,
 
 #--- imp.def
 LIBRARY imp.dll

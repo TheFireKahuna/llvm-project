@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/DTLTO/DTLTO.h"
@@ -617,12 +618,14 @@ static int dumpSymtab(int argc, char **argv) {
 
       // What a definition's symbol states in an object for Windows Itanium or
       // NT-POSIX.
-      if (Sym.isExported() || Sym.isLinkOnce() || Sym.isUnique() ||
-          Sym.isNamedExport())
-        outs() << "         symbol" << (Sym.isExported() ? " exported" : "")
-               << (Sym.isLinkOnce() ? " linkonce" : "")
-               << (Sym.isUnique() ? " unique" : "")
-               << (Sym.isNamedExport() ? " named-export" : "") << '\n';
+      if (uint16_t Bits = Sym.getCOFFVisibilityBits() &
+                          COFF::SymbolDefinitionFlags)
+        outs() << "         symbol"
+               << (Bits & COFF::SymbolExported ? " exported" : "")
+               << (Bits & COFF::SymbolLinkOnce ? " linkonce" : "")
+               << (Bits & COFF::SymbolUnique ? " unique" : "")
+               << (Bits & COFF::SymbolNamedExport ? " named-export" : "")
+               << '\n';
 
       int Comdat = Sym.getComdatIndex();
       if (Comdat != -1) {

@@ -55,6 +55,11 @@ coff::operator<<(const COFFSyncStream &s,
   return s;
 }
 
+const COFFSyncStream &coff::operator<<(const COFFSyncStream &s, Symbol *sym) {
+  s << toString(s.ctx, *sym);
+  return s;
+}
+
 namespace coff {
 
 void Symbol::computeName() {
@@ -87,6 +92,10 @@ bool Symbol::isLive() const {
     return imp->file->live;
   if (auto *imp = dyn_cast<DefinedImportThunk>(this))
     return imp->getChunk()->live;
+  // The link's own pointer to a definition is in the image only where a site
+  // still reads it.
+  if (auto *li = dyn_cast<DefinedLocalImport>(this))
+    return li->getChunk()->live;
   // Assume any other kind of symbol is live.
   return true;
 }
@@ -168,11 +177,6 @@ MemoryBufferRef LazyArchive::getMemberBuffer() {
   return CHECK(c.getMemoryBufferRef(),
                "could not get the buffer for the member defining symbol " +
                    toCOFFString(file->symtab.ctx, sym));
-}
-
-bool LazyArchive::isImport() {
-  return identify_magic(getMemberBuffer().getBuffer()) ==
-         file_magic::coff_import_library;
 }
 } // namespace coff
 } // namespace lld

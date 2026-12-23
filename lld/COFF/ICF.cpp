@@ -18,10 +18,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "ICF.h"
+#include "Binding.h"
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
+#include "InputFiles.h"
 #include "Symbols.h"
 #include "lld/Common/Timer.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/BinaryFormat/COFFSites.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
@@ -56,6 +60,9 @@ private:
   void forEachClass(std::function<void(size_t, size_t)> fn);
 
   std::vector<SectionChunk *> chunks;
+  // The sections of the functions that /guardsym suppresses, whose entries
+  // in the guard table differ from a valid function's.
+  DenseSet<const SectionChunk *> suppressed;
   int cnt = 0;
   std::atomic<bool> repeat = {false};
 
@@ -150,9 +157,21 @@ bool ICF::assocEquals(const SectionChunk *a, const SectionChunk *b) {
                     });
 }
 
+// Whether entry e1 of the forms that f1 states and entry e2 of f2's are the
+// same code. A site names a form by its place among its own object's.
+static bool eqForm(const ObjFile *f1, uint64_t e1, const ObjFile *f2,
+                   uint64_t e2) {
+  bool has1 = e1 < f1->siteForms.size(), has2 = e2 < f2->siteForms.size();
+  return has1 == has2 &&
+         (!has1 || f1->siteForms[e1].pieces == f2->siteForms[e2].pieces);
+}
+
 // Compare the "non-moving" or "moving" parts of two sections.
 template <bool constant>
 bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
+  if constexpr (constant)
+    if (suppressed.contains(a) != suppressed.contains(b))
+      return false;
   auto eqSym = [&](Symbol *b1, Symbol *b2) {
     if (b1 == b2)
       return true;
@@ -167,20 +186,71 @@ bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
   };
 
   auto eqReloc = [&](const coff_relocation &r1, const coff_relocation &r2) {
-    if constexpr (constant)
-      if (r1.Type != r2.Type || r1.VirtualAddress != r2.VirtualAddress)
+    if constexpr (constant) {
+      // An x86-64 access through the register a pointer's load set names
+      // its form in its type's number, beside its instruction's length.
+      uint16_t family = COFF::getRelocFamily(r1.Type);
+      bool formed = a->file->typed && b->file->typed &&
+                    a->getMachine() == AMD64 &&
+                    family == COFF::getRelocFamily(r2.Type) &&
+                    (family == COFF::IMAGE_REL_LLVM_FUSED_ACCESS ||
+                     family == COFF::IMAGE_REL_LLVM_FUSED_INDEX);
+      // One whose number has no room for the form names it in a fact.
+      unsigned f1 = COFF::getSiteField(r1.Type, COFF::SiteField::Form),
+               f2 = COFF::getSiteField(r2.Type, COFF::SiteField::Form);
+      bool none = f1 == COFF::NoSiteForm;
+      if (r1.VirtualAddress != r2.VirtualAddress ||
+          (formed ? COFF::getSiteField(r1.Type, COFF::SiteField::Length) !=
+                            COFF::getSiteField(r2.Type,
+                                               COFF::SiteField::Length) ||
+                        none != (f2 == COFF::NoSiteForm) ||
+                        (!none && !eqForm(a->file, f1, b->file, f2))
+                  : r1.Type != r2.Type))
         return false;
-    return eqSym(a->file->getSymbol(r1.SymbolTableIndex),
-                 b->file->getSymbol(r2.SymbolTableIndex));
+    }
+    // A relocation that names no symbol holds a number where another holds
+    // its symbol's index.
+    Symbol *s1 = a->getRelocTarget(r1), *s2 = b->getRelocTarget(r2);
+    if (!s1 || !s2)
+      return !s1 && !s2 && r1.SymbolTableIndex == r2.SymbolTableIndex;
+    return eqSym(s1, s2);
   };
   if (!llvm::equal(a->getRelocs(), b->getRelocs(), eqReloc))
+    return false;
+
+  // What the two objects state of their sites is the same, a form by its
+  // code.
+  const SectionAux *xa = a->getAux(), *xb = b->getAux();
+  auto eqFact = [&](const RelocFact &f1, const RelocFact &f2) {
+    return f1.reloc == f2.reloc && f1.fact == f2.fact &&
+           (f1.fact == COFF::SiteFactForm
+                ? eqForm(a->file, f1.value, b->file, f2.value)
+                : f1.value == f2.value);
+  };
+  if constexpr (constant)
+    if (a->resizable != b->resizable ||
+        !llvm::equal(xa ? xa->facts : ArrayRef<RelocFact>(),
+                     xb ? xb->facts : ArrayRef<RelocFact>(), eqFact))
+      return false;
+
+  // The distances in code that the two hold are the same lists, over code
+  // that folds alike or over the two sections themselves.
+  auto eqSpans = [&](const SpanList &l1, const SpanList &l2) {
+    if constexpr (constant)
+      if (l1.spans != l2.spans)
+        return false;
+    return (l1.target == a && l2.target == b) ||
+           l1.target->eqClass[cnt % 2] == l2.target->eqClass[cnt % 2];
+  };
+  if (!llvm::equal(xa ? xa->spans : ArrayRef<SpanList>(),
+                   xb ? xb->spans : ArrayRef<SpanList>(), eqSpans))
     return false;
 
   if constexpr (constant) {
     return a->getOutputCharacteristics() == b->getOutputCharacteristics() &&
            a->getSectionName() == b->getSectionName() &&
            a->header->SizeOfRawData == b->header->SizeOfRawData &&
-           a->checksum == b->checksum && a->getContents() == b->getContents() &&
+           a->getContents() == b->getContents() &&
            a->getMachine() == b->getMachine() && assocEquals(a, b);
   } else {
     Symbol *e1 = a->getEntryThunk();
@@ -247,6 +317,10 @@ void ICF::forEachClass(std::function<void(size_t, size_t)> fn) {
 void ICF::run() {
   llvm::TimeTraceScope timeScope("ICF");
   ScopedTimer t(ctx.icfTimer);
+
+  for (Symbol *s : ctx.config.guardSuppressed)
+    if (auto *d = dyn_cast<DefinedRegular>(s))
+      suppressed.insert(d->getChunk());
 
   // Collect only mergeable sections and group by hash value.
   uint32_t nextId = 1;

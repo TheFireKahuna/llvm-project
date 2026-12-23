@@ -75,7 +75,7 @@ COFF_LLVM_FAMILY_ROW(LEA,           4,    S32, PCEnd, Whole, 0, None, Address, A
 COFF_LLVM_FAMILY_ROW(MEM_LOAD,      4,    S32, PCEnd, Whole, 0, None, Address | NoAddend, Load, 3, 4, Load)
 COFF_LLVM_FAMILY_ROW(FUSED_READ,    4,    S32, PCEnd, Whole, 0, None, Resizes | Fused | NoAddend, Read, 3, 4, Read)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD_CALL, 4,    S32, PCEnd, Whole, 0, None, Resizes | NoAddend, Call, 3, 6, LoadCall)
-COFF_LLVM_FAMILY_ROW(GOTTPOFF32,    2,    S32, PCEnd, Whole, 0, None, Got, Field, 3, 4, Field)
+COFF_LLVM_FAMILY_ROW(GOTTPOFF32,    2,    S32, PCEnd, Whole, 0, None, Got, Field, 3, 4, Load)
 COFF_LLVM_FAMILY_ROW(ADDR32_IMM,    32,   S32, VA, Whole, 0, None, Address | Wraps | Based | Forms | Waits, Address, 0, 4, Stated)
 COFF_LLVM_FAMILY_ROW(MEM_LOAD_OFF,  4,    S32, PCEnd, Whole, 0, None, 0, Field, 3, 4, Field)
 COFF_LLVM_ROW(BRANCH32,        S32,  PCEnd, Whole,    0, None, Branch, Branch, 1, 4, Branch)
@@ -87,6 +87,7 @@ COFF_LLVM_FAMILY_ROW(FUSED_WORD,    512,  None, None, Whole, 0, Access, Resizes 
 COFF_LLVM_FAMILY_ROW(ADDR32_INSN,   2048, S32, VA, Whole, 0, None, Address | Wraps | Based | Forms | Waits, Address, 0, 4, Stated)
 COFF_LLVM_FAMILY_ROW(FUSED_ACCESS,  8192, None, None, Whole, 0, Access, Resizes | Fused | Forms, Use, 0, 0, Stated)
 COFF_LLVM_FAMILY_ROW(FUSED_INDEX,   8192, None, None, Whole, 0, Index, Resizes | Fused | Forms, Use, 0, 0, Stated)
+COFF_LLVM_FAMILY_ROW(TLS_STEP,      112,  None, None, Whole, 0, Index, Resizes | Fused | Forms, Use, 0, 0, Stated)
 COFF_LLVM_FAMILY_ROW(ADDR32_REG,    4096, S32, VA, Whole, 0, None, Address | Wraps | Based | Forms, Address, 1, 4, Stated)
 COFF_LLVM_FAMILY_ROW(ADDR64_MOFFS,  16,   S64, VA, Whole, 0, None, Address | Wraps | Based | Forms, Address, 1, 8, Stated)
 

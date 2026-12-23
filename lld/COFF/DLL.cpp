@@ -18,10 +18,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "DLL.h"
+#include "Binding.h"
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
 #include "SymbolTable.h"
+#include "Target.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Path.h"
@@ -117,14 +120,18 @@ public:
     memset(buf, 0, getSize());
 
     auto *e = (coff_import_directory_table_entry *)(buf);
-    e->ImportLookupTableRVA = lookupTab->getRVA();
+    e->ImportLookupTableRVA = lookupTab->getRVA() + lookupOffset;
     e->NameRVA = dllName->getRVA();
-    e->ImportAddressTableRVA = addressTab->getRVA();
+    e->ImportAddressTableRVA = addressTab->getRVA() + addressOffset;
   }
 
   Chunk *dllName;
   Chunk *lookupTab;
   Chunk *addressTab;
+  // Where the tables start in those chunks: a pooled lookup table inside the
+  // pool, and a run of words the loader binds in place inside its section.
+  uint32_t lookupOffset = 0;
+  uint32_t addressOffset = 0;
 };
 
 // A chunk representing null terminator in the import table.
@@ -199,7 +206,13 @@ binImports(COFFLinkerContext &ctx,
           name.consume_front("aux_");
         return name;
       };
-      return getBaseName(a) < getBaseName(b);
+      // The bounds of a DLL's code range come first, the start before the
+      // end, as one pair of entries that a thunk loads at once.
+      StringRef x = getBaseName(a), y = getBaseName(b);
+      bool xBound = x.starts_with("__llvm_code_"),
+           yBound = y.starts_with("__llvm_code_");
+      return std::pair(!xBound, xBound ? y : x) <
+             std::pair(!yBound, yBound ? x : y);
     });
     v.push_back(std::move(syms));
   }
@@ -224,14 +237,28 @@ public:
     e->Attributes = 1;
     e->Name = dllName->getRVA();
     e->ModuleHandle = moduleHandle->getRVA();
-    e->DelayImportAddressTable = addressTab->getRVA();
-    e->DelayImportNameTable = nameTab->getRVA();
+    e->DelayImportAddressTable = addressTab->getRVA() + addressOffset;
+    e->DelayImportNameTable = nameTab->getRVA() + nameOffset;
+    if (unloadTab)
+      e->UnloadDelayImportTable = unloadTab->getRVA();
+    if (list)
+      e->BoundDelayImportTable = list->getRVA();
   }
 
   Chunk *dllName;
   Chunk *moduleHandle;
   Chunk *addressTab;
   Chunk *nameTab;
+  Chunk *unloadTab = nullptr;
+  // Where the tables start in those chunks: a run of words the loader binds
+  // in place inside its section, and its name table inside the pool.
+  uint32_t addressOffset = 0;
+  uint32_t nameOffset = 0;
+  // The list of the DLL whose gate the descriptor is for, which it names
+  // where a bound table would be and with no time stamp, so that a helper
+  // that resolves every descriptor of a DLL can tell the gate's and leave it
+  // to the list's reader.
+  Chunk *list = nullptr;
 };
 
 // Initial contents for delay-loaded functions.
@@ -275,6 +302,64 @@ static const uint8_t tailMergeUnwindInfoX64[] = {
     0x00,       // No frame register
     0x18, 0xC2, // Offset 0x18: UWOP_ALLOC_SMALL(0x68)
     0x00, 0x00  // Padding to align on 32-bits
+};
+
+// The tail merge of an image of these targets. Every convention that calls a
+// delay-loaded function reaches it, Win64's and System V's, and the helper
+// keeps only what Win64 saves: it keeps every argument register of both in a
+// frame of its own (System V's caller has no home space), ymm0 to ymm7 whole
+// (the floor has AVX2), and al in rax. The load thunk leaves the function's
+// index in its DLL's table in r11; the slot is the table's first plus 8 times
+// it, and the tail merge leaves through r11.
+// clang-format off
+static const uint8_t tailMergeIndexX64[] = {
+    0x48, 0x81, 0xEC, 0x58, 0x01, 0x00, 0x00,       // sub     rsp, 158h
+    0x48, 0x89, 0x8C, 0x24, 0x20, 0x01, 0x00, 0x00, // mov     [rsp+120h], rcx
+    0x48, 0x89, 0x94, 0x24, 0x28, 0x01, 0x00, 0x00, // mov     [rsp+128h], rdx
+    0x4C, 0x89, 0x84, 0x24, 0x30, 0x01, 0x00, 0x00, // mov     [rsp+130h], r8
+    0x4C, 0x89, 0x8C, 0x24, 0x38, 0x01, 0x00, 0x00, // mov     [rsp+138h], r9
+    0x48, 0x89, 0x84, 0x24, 0x40, 0x01, 0x00, 0x00, // mov     [rsp+140h], rax
+    0x4C, 0x89, 0x94, 0x24, 0x48, 0x01, 0x00, 0x00, // mov     [rsp+148h], r10
+    0xC5, 0xFE, 0x7F, 0x44, 0x24, 0x20,             // vmovdqu [rsp+20h], ymm0
+    0xC5, 0xFE, 0x7F, 0x4C, 0x24, 0x40,             // vmovdqu [rsp+40h], ymm1
+    0xC5, 0xFE, 0x7F, 0x54, 0x24, 0x60,             // vmovdqu [rsp+60h], ymm2
+    0xC5, 0xFE, 0x7F, 0x9C, 0x24, 0x80, 0, 0, 0,    // vmovdqu [rsp+80h], ymm3
+    0xC5, 0xFE, 0x7F, 0xA4, 0x24, 0xA0, 0, 0, 0,    // vmovdqu [rsp+0A0h], ymm4
+    0xC5, 0xFE, 0x7F, 0xAC, 0x24, 0xC0, 0, 0, 0,    // vmovdqu [rsp+0C0h], ymm5
+    0xC5, 0xFE, 0x7F, 0xB4, 0x24, 0xE0, 0, 0, 0,    // vmovdqu [rsp+0E0h], ymm6
+    0xC5, 0xFE, 0x7F, 0xBC, 0x24, 0x00, 1, 0, 0,    // vmovdqu [rsp+100h], ymm7
+    0x48, 0x8D, 0x0D, 0, 0, 0, 0,                   // lea     rcx, [descriptor]
+    0x48, 0x8D, 0x15, 0, 0, 0, 0,                   // lea     rdx, [first slot]
+    0x4A, 0x8D, 0x14, 0xDA,                         // lea     rdx, [rdx+r11*8]
+    0xE8, 0, 0, 0, 0,                               // call    __delayLoadHelper2
+    0x49, 0x89, 0xC3,                               // mov     r11, rax
+    0xC5, 0xFE, 0x6F, 0x44, 0x24, 0x20,             // vmovdqu ymm0, [rsp+20h]
+    0xC5, 0xFE, 0x6F, 0x4C, 0x24, 0x40,             // vmovdqu ymm1, [rsp+40h]
+    0xC5, 0xFE, 0x6F, 0x54, 0x24, 0x60,             // vmovdqu ymm2, [rsp+60h]
+    0xC5, 0xFE, 0x6F, 0x9C, 0x24, 0x80, 0, 0, 0,    // vmovdqu ymm3, [rsp+80h]
+    0xC5, 0xFE, 0x6F, 0xA4, 0x24, 0xA0, 0, 0, 0,    // vmovdqu ymm4, [rsp+0A0h]
+    0xC5, 0xFE, 0x6F, 0xAC, 0x24, 0xC0, 0, 0, 0,    // vmovdqu ymm5, [rsp+0C0h]
+    0xC5, 0xFE, 0x6F, 0xB4, 0x24, 0xE0, 0, 0, 0,    // vmovdqu ymm6, [rsp+0E0h]
+    0xC5, 0xFE, 0x6F, 0xBC, 0x24, 0x00, 1, 0, 0,    // vmovdqu ymm7, [rsp+100h]
+    0x48, 0x8B, 0x8C, 0x24, 0x20, 0x01, 0x00, 0x00, // mov     rcx, [rsp+120h]
+    0x48, 0x8B, 0x94, 0x24, 0x28, 0x01, 0x00, 0x00, // mov     rdx, [rsp+128h]
+    0x4C, 0x8B, 0x84, 0x24, 0x30, 0x01, 0x00, 0x00, // mov     r8, [rsp+130h]
+    0x4C, 0x8B, 0x8C, 0x24, 0x38, 0x01, 0x00, 0x00, // mov     r9, [rsp+138h]
+    0x48, 0x8B, 0x84, 0x24, 0x40, 0x01, 0x00, 0x00, // mov     rax, [rsp+140h]
+    0x4C, 0x8B, 0x94, 0x24, 0x48, 0x01, 0x00, 0x00, // mov     r10, [rsp+148h]
+    0x48, 0x81, 0xC4, 0x58, 0x01, 0x00, 0x00,       // add     rsp, 158h
+    0x41, 0xFF, 0xE3,                               // jmp     r11
+};
+// clang-format on
+
+// Its unwind record, version 2: the epilogue, the add and the jmp, which
+// begins 10 bytes before the end and is 8 bytes long counting the jmp's first
+// byte; and the frame's allocation of 158h bytes.
+static const uint8_t tailMergeIndexUnwindInfoX64[] = {
+    0x02, 0x07, 0x04, 0x00, // Version 2, prolog of 7 bytes, 4 codes
+    0x08, 0x06,             // UWOP_EPILOG: the epilogue's size
+    0x0A, 0x06,             // UWOP_EPILOG: the epilogue, 10 bytes from the end
+    0x07, 0x01, 0x2B, 0x00, // Offset 7: UWOP_ALLOC_LARGE(0x158)
 };
 
 static const uint8_t thunkX86[] = {
@@ -351,6 +436,20 @@ static const uint8_t tailMergeARM64[] = {
     0x00, 0x02, 0x1f, 0xd6, // br      x16
 };
 
+// A DLL's ensure stub: it saves rax, points it at the DLL's list and enters
+// the runtime's routine, which keeps every register, the flags and the
+// extended state and returns past the saved rax.
+static const uint8_t ensureX64[] = {
+    0x50,                                     // push   rax
+    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, // lea    rax, [the list]
+    0xE9, 0x00, 0x00, 0x00, 0x00,             // jmp    __llvm_delay_ensure
+};
+
+// Its unwind information, version 2 with no epilogue, since its jmp follows
+// the push: the push of rax.
+static const uint8_t ensureUnwindInfoX64[] = {0x02, 0x01, 0x01, 0x00,
+                                              0x01, 0x02, 0x00, 0x00};
+
 // A chunk for the delay import thunk.
 class ThunkChunkX64 : public NonSectionCodeChunk {
 public:
@@ -373,17 +472,30 @@ class TailMergeChunkX64 : public NonSectionCodeChunk {
 public:
   TailMergeChunkX64(Chunk *d, Defined *h) : desc(d), helper(h) {}
 
-  size_t getSize() const override { return sizeof(tailMergeX64); }
+  size_t getSize() const override {
+    return slots ? sizeof(tailMergeIndexX64) : sizeof(tailMergeX64);
+  }
   MachineTypes getMachine() const override { return AMD64; }
 
   void writeTo(uint8_t *buf) const override {
+    if (slots) {
+      memcpy(buf, tailMergeIndexX64, sizeof(tailMergeIndexX64));
+      write32le(buf + 121, desc->getRVA() - rva - 125);
+      write32le(buf + 128, slots->getRVA() - rva - 132);
+      if (helper)
+        write32le(buf + 137, helper->getRVA() - rva - 141);
+      return;
+    }
     memcpy(buf, tailMergeX64, sizeof(tailMergeX64));
     write32le(buf + 54, desc->getRVA() - rva - 58);
-    write32le(buf + 59, helper->getRVA() - rva - 63);
+    if (helper)
+      write32le(buf + 59, helper->getRVA() - rva - 63);
   }
 
   Chunk *desc = nullptr;
   Defined *helper = nullptr;
+  // The DLL's first slot, where its load thunks state their indexes.
+  Chunk *slots = nullptr;
 };
 
 class TailMergePDataChunkX64 : public NonSectionChunk {
@@ -409,18 +521,27 @@ public:
 
 class TailMergeUnwindInfoX64 : public NonSectionChunk {
 public:
-  TailMergeUnwindInfoX64() {
+  TailMergeUnwindInfoX64(bool indexed) : indexed(indexed) {
     // See
     // https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-unwind_info
     setAlignment(4);
   }
 
-  size_t getSize() const override { return sizeof(tailMergeUnwindInfoX64); }
+  size_t getSize() const override {
+    return indexed ? sizeof(tailMergeIndexUnwindInfoX64)
+                   : sizeof(tailMergeUnwindInfoX64);
+  }
   MachineTypes getMachine() const override { return AMD64; }
 
   void writeTo(uint8_t *buf) const override {
-    memcpy(buf, tailMergeUnwindInfoX64, sizeof(tailMergeUnwindInfoX64));
+    if (indexed)
+      memcpy(buf, tailMergeIndexUnwindInfoX64,
+             sizeof(tailMergeIndexUnwindInfoX64));
+    else
+      memcpy(buf, tailMergeUnwindInfoX64, sizeof(tailMergeUnwindInfoX64));
   }
+
+  bool indexed;
 };
 
 class ThunkChunkX86 : public NonSectionCodeChunk {
@@ -553,21 +674,80 @@ public:
     setAlignment(4);
   }
 
-  size_t getSize() const override { return sizeof(tailMergeARM64); }
+  size_t getSize() const override {
+    return sizeof(tailMergeARM64) + (slots ? 8 : 0);
+  }
   MachineTypes getMachine() const override { return ARM64; }
 
   void writeTo(uint8_t *buf) const override {
-    memcpy(buf, tailMergeARM64, sizeof(tailMergeARM64));
-    applyArm64Addr(buf + 48, desc->getRVA(), rva + 48, 12);
-    applyArm64Imm(buf + 52, desc->getRVA() & 0xfff, 0);
+    // Where the load thunk leaves its index in its DLL's table in x17, the
+    // slot is the table's first plus 8 times it, in the place of mov x1, x17.
+    uint32_t at = slots ? 8 : 0;
+    memcpy(buf, tailMergeARM64, 44);
+    memcpy(buf + 44 + at, tailMergeARM64 + 44, sizeof(tailMergeARM64) - 44);
+    if (slots) {
+      write32le(buf + 44, 0x90000001); // adrp x1, first slot
+      write32le(buf + 48, 0x91000021); // add  x1, x1, :lo12:first slot
+      write32le(buf + 52, 0x8b110c21); // add  x1, x1, x17, lsl #3
+      applyArm64Addr(buf + 44, slots->getRVA(), rva + 44, 12);
+      applyArm64Imm(buf + 48, slots->getRVA() & 0xfff, 0);
+    }
+    applyArm64Addr(buf + at + 48, desc->getRVA(), rva + at + 48, 12);
+    applyArm64Imm(buf + at + 52, desc->getRVA() & 0xfff, 0);
     if (helper) {
-      applyArm64Addr(buf + 56, helper->getRVA(), rva + 56, 12);
-      applyArm64Imm(buf + 60, helper->getRVA() & 0xfff, 0);
+      applyArm64Addr(buf + at + 56, helper->getRVA(), rva + at + 56, 12);
+      applyArm64Imm(buf + at + 60, helper->getRVA() & 0xfff, 0);
     }
   }
 
   Chunk *desc = nullptr;
   Defined *helper = nullptr;
+  // The DLL's first slot, where its load thunks state their indexes.
+  Chunk *slots = nullptr;
+};
+
+// The load thunk of an image of these targets: the function's index in its
+// DLL's table, in a register that no convention passes an argument in, and a
+// branch to the DLL's tail merge, which forms the slot. An x86-64 thunk's jmp
+// is of a byte where the tail merge, which follows the DLL's thunks, lies in
+// its reach. A thunk whose target's type an object states follows the type's
+// prefix, a chunk of its own, on 16 bytes.
+class IndexThunkChunk : public NonSectionCodeChunk {
+public:
+  IndexThunkChunk(MachineTypes machine, uint32_t index, Chunk *tm)
+      : machine(machine), index(index), tailMerge(tm) {
+    setAlignment(machine == ARM64 ? 4 : 1);
+  }
+
+  size_t getSize() const override { return machine == ARM64 || near ? 8 : 11; }
+  MachineTypes getMachine() const override { return machine; }
+
+  void writeTo(uint8_t *buf) const override {
+    int64_t to = int64_t(tailMerge->getRVA()) - int64_t(rva + getSize());
+    if (machine == ARM64) {
+      write32le(buf, 0x52800011 | index << 5); // movz w17, #index
+      write32le(buf + 4, 0x14000000);          // b    tail merge
+      applyArm64Branch26(buf + 4, tailMerge->getRVA() - rva - 4);
+      return;
+    }
+    buf[0] = 0x41; // mov  r11d, index
+    buf[1] = 0xBB;
+    write32le(buf + 2, index);
+    if (near) {
+      buf[6] = 0xEB; // jmp  tail merge
+      buf[7] = uint8_t(to);
+    } else {
+      buf[6] = 0xE9;
+      write32le(buf + 7, uint32_t(to));
+    }
+  }
+
+  MachineTypes machine;
+  uint32_t index;
+  Chunk *tailMerge;
+  // The bytes of its type prefix's chunk, before it.
+  uint32_t prefix = 0;
+  bool near = false;
 };
 
 // A chunk for the import descriptor table.
@@ -649,6 +829,8 @@ public:
 
   void writeTo(uint8_t *buf) const override {
     memset(buf, 0, getSize());
+    uint64_t dirStart = symtab.edataStart->getRVA();
+    uint64_t dirEnd = symtab.edataEnd->getRVA() + symtab.edataEnd->getSize();
 
     for (const Export &e : symtab.exports) {
       assert(e.ordinal >= baseOrdinal && "Export symbol has invalid ordinal");
@@ -661,9 +843,14 @@ public:
       if (e.forwardChunk) {
         write32le(p, e.forwardChunk->getRVA() | bit);
       } else {
-        assert(cast<Defined>(e.sym)->getRVA() != 0 &&
-               "Exported symbol unmapped");
-        write32le(p, cast<Defined>(e.sym)->getRVA() | bit);
+        uint64_t rva = cast<Defined>(e.sym)->getRVA();
+        assert(rva != 0 && "Exported symbol unmapped");
+        // The loader reads an address inside the export directory as a
+        // forwarder string.
+        if (rva - dirStart < dirEnd - dirStart)
+          Err(symtab.ctx) << "exported symbol " << e.exportName
+                          << " is inside the export directory";
+        write32le(p, rva | bit);
       }
     }
   }
@@ -716,8 +903,103 @@ private:
 
 } // anonymous namespace
 
+// Lookup tables that lie in one chunk, equal tables and a table that ends
+// another once: those of the descriptors whose address tables are runs of
+// words that a loader binds in place, and of others that are not a DLL's own.
+class LookupPool {
+public:
+  // Adds the table of imports, followed by tail entries of an ordinal that no
+  // DLL exports, so that the loader leaves the words they stand for as they
+  // are. finish() sets tab and offset to where the table lies.
+  void add(ArrayRef<DefinedImportData *> imports, uint32_t tail, Chunk *&tab,
+           uint32_t &offset) {
+    std::string table;
+    char entry[8];
+    for (DefinedImportData *s : imports) {
+      // An import by name is known by its hint and name's place among them,
+      // counted from one, until the hint and name lie somewhere.
+      Chunk *hint = s->file->hintName;
+      write64le(entry,
+                hint ? hints.insert({hint, hints.size() + 1}).first->second
+                     : s->getLookupEntry());
+      table.append(entry, 8);
+    }
+    write64le(entry, (1ULL << 63) | 0xffff);
+    for (; tail; --tail)
+      table.append(entry, 8);
+    table.append(8, 0);
+    StringRef saved = saver().save(StringRef(table));
+    pool.add(saved);
+    uses.push_back({saved, &tab, &offset});
+  }
+
+  // Adds the table of the run of words that first begins, and returns how
+  // many words the run has.
+  uint32_t addRun(ArrayRef<Word> words, const Word *first, Chunk *&tab,
+                  uint32_t &offset) {
+    SmallVector<DefinedImportData *, 8> run;
+    const Word *w = first;
+    do
+      run.push_back(cast<DefinedImportData>(w->target));
+    while (++w != words.end() && !w->startsRun);
+    add(run, first->tail, tab, offset);
+    return run.size();
+  }
+
+  // Lays the tables out in a chunk of section, which it returns.
+  Blob *finish(COFFLinkerContext &ctx, StringRef section) {
+    pool.finalize();
+    auto *chunk = make<Blob>(
+        ctx, section, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        ArrayRef<uint8_t>(), 8);
+    chunk->data.resize(pool.getSize());
+    pool.write(chunk->data.data());
+    uint16_t rva = getTarget(ctx.config.machine).rvaRel;
+    for (uint32_t i = 0, e = chunk->data.size(); i != e; i += 8)
+      if (uint64_t key = read64le(&chunk->data[i]); key && !(key >> 63)) {
+        write64le(&chunk->data[i], 0);
+        chunk->fixups.push_back(
+            {i, rva, nullptr, (hints.begin() + key - 1)->first});
+      }
+    for (auto [table, tab, offset] : uses) {
+      *tab = chunk;
+      *offset = pool.getOffset(table);
+    }
+    return chunk;
+  }
+
+private:
+  StringTableBuilder pool{StringTableBuilder::RAW, Align(8)};
+  MapVector<Chunk *, uint64_t> hints;
+  std::vector<std::tuple<StringRef, Chunk **, uint32_t *>> uses;
+};
+
+// The words that begin the runs of a writer's words, and its words that are
+// in no run, by the order of the DLL whose import they name.
+static std::map<int, SmallVector<const Word *, 1>>
+getRuns(COFFLinkerContext &ctx, ArrayRef<Word> words) {
+  std::map<int, SmallVector<const Word *, 1>> runs;
+  for (const Word &w : words)
+    if (w.startsRun)
+      runs[ctx.config.dllOrder[cast<DefinedImportData>(w.target)
+                                   ->getDLLName()
+                                   .lower()]]
+          .push_back(&w);
+  return runs;
+}
+
 void IdataContents::create(COFFLinkerContext &ctx) {
   std::vector<std::vector<DefinedImportData *>> v = binImports(ctx, imports);
+  // Each run of words that the loader binds in place is the address table of
+  // an import descriptor of its own, with a lookup table of its own. With
+  // runs, every descriptor's lookup table lies in one pool.
+  ArrayRef<Word> slots = ctx.words[size_t(WordWriter::Loader)];
+  LookupPool pool;
+  StringMap<Chunk *> names;
+  // A DLL whose every import is held in such words has no descriptor of its
+  // own, and its first run's takes that place in the directory, so that the
+  // order in which the loader meets the DLLs is the order of the inputs.
+  StringMap<size_t> places;
 
   // In hybrid images, EC and native code are usually very similar,
   // resulting in a highly similar set of imported symbols. Consequently,
@@ -778,6 +1060,23 @@ void IdataContents::create(COFFLinkerContext &ctx) {
 
   // Create .idata contents for each DLL.
   for (std::vector<DefinedImportData *> &syms : v) {
+    // An import held in a word has no entry in its DLL's tables, only the
+    // hint and name that the words' lookup entries point to.
+    StringRef dll = syms[0]->getDLLName();
+    size_t kept = 0;
+    for (DefinedImportData *s : syms) {
+      if (!s->file->inSlot)
+        syms[kept++] = s;
+      else if (!s->getExternalName().empty())
+        hints.push_back(s->file->hintName = make<HintNameChunk>(
+                            s->getExternalName(), s->getOrdinal()));
+    }
+    syms.resize(kept);
+    if (syms.empty()) {
+      places[dll.lower()] = dirs.size();
+      dirs.push_back(nullptr);
+      continue;
+    }
     // Create lookup and address tables. If they have external names,
     // we need to create hintName chunks to store the names.
     // If they don't (if they are import-by-ordinals), we store only
@@ -795,6 +1094,7 @@ void IdataContents::create(COFFLinkerContext &ctx) {
         addressesChunk = make<OrdinalOnlyChunk>(ctx, ord);
       } else {
         hintChunk = make<HintNameChunk>(s->getExternalName(), ord);
+        s->file->hintName = hintChunk;
         lookupsChunk = make<LookupChunk>(ctx, hintChunk);
         addressesChunk = make<LookupChunk>(ctx, hintChunk);
         hints.push_back(hintChunk);
@@ -830,6 +1130,10 @@ void IdataContents::create(COFFLinkerContext &ctx) {
                                sizeof(uint64_t), addressesTerminator);
       }
 
+      // The pair of a code range's bounds lies on 16 bytes, which the
+      // padding before it, after another DLL's null entry, gives.
+      if (s->getName().starts_with("__imp___llvm_code_start$"))
+        addressesChunk->setAlignment(16);
       lookups.push_back(lookupsChunk);
       addresses.push_back(addressesChunk);
 
@@ -892,7 +1196,36 @@ void IdataContents::create(COFFLinkerContext &ctx) {
     dir->lookupTab = lookups[base];
     dir->addressTab = addresses[base];
     dirs.push_back(dir);
+    if (!slots.empty()) {
+      pool.add(syms, 0, dir->lookupTab, dir->lookupOffset);
+      names[syms[0]->getDLLName().lower()] = dllNames.back();
+    }
   }
+
+  // The loader looks a descriptor's DLL up as it reaches it, and finds one
+  // that this load brings in only once it is mapped, so the runs' descriptors
+  // follow every DLL's own, in the order of the DLLs.
+  for (auto &[order, firsts] : getRuns(ctx, slots))
+    for (const Word *w : firsts) {
+      StringRef dll = cast<DefinedImportData>(w->target)->getDLLName();
+      Chunk *&name = names[dll.lower()];
+      if (!name)
+        dllNames.push_back(name = make<StringChunk>(dll));
+      auto *dir = make<ImportDirectoryChunk>(name);
+      dir->addressTab = w->chunk;
+      dir->addressOffset = w->offset;
+      pool.addRun(slots, w, dir->lookupTab, dir->lookupOffset);
+      auto place = places.find(dll.lower());
+      if (place == places.end()) {
+        dirs.push_back(dir);
+      } else {
+        dirs[place->second] = dir;
+        places.erase(place);
+      }
+    }
+  // The pool is the image's one chunk of lookup tables.
+  if (!slots.empty())
+    lookups.assign(1, pool.finish(ctx, ".idata$4"));
   // Add null terminator.
   dirs.push_back(make<NullChunk>(sizeof(ImportDirectoryTableEntry), 4));
 }
@@ -903,22 +1236,170 @@ std::vector<Chunk *> DelayLoadContents::getChunks() {
   v.insert(v.end(), names.begin(), names.end());
   v.insert(v.end(), hintNames.begin(), hintNames.end());
   v.insert(v.end(), dllNames.begin(), dllNames.end());
+  v.insert(v.end(), unloads.begin(), unloads.end());
   return v;
 }
 
-std::vector<Chunk *> DelayLoadContents::getDataChunks() {
-  std::vector<Chunk *> v;
-  v.insert(v.end(), moduleHandles.begin(), moduleHandles.end());
-  v.insert(v.end(), addresses.begin(), addresses.end());
-  return v;
+// Only a GUI or console image without /nooptdidat protects the table. A
+// helper whose own object defines __MSSafeDelayLoadIAT, for a subsystem above
+// 6.3, has it protected beside the IAT, unless /didatownsection puts it alone
+// in a writable .didat; otherwise /guard:cf puts it there, and else it is
+// unprotected.
+DelayIatPlacement getDelayIatPlacement(COFFLinkerContext &ctx) {
+  Configuration &config = ctx.config;
+  if (config.noOptDidat ||
+      (config.subsystem != IMAGE_SUBSYSTEM_WINDOWS_GUI &&
+       config.subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI))
+    return DelayIatPlacement::Data;
+  bool safe = true;
+  ctx.forEachSymtab([&](SymbolTable &symtab) {
+    auto *helper = dyn_cast_or_null<DefinedCOFF>(symtab.delayLoadHelper);
+    auto *sym = dyn_cast_or_null<DefinedCOFF>(
+        symtab.findUnderscore("__MSSafeDelayLoadIAT"));
+    safe &= !symtab.delayLoadHelper ||
+            (helper && sym && helper->getFile() == sym->getFile());
+  });
+  if (safe &&
+      std::make_pair(config.majorSubsystemVersion,
+                     config.minorSubsystemVersion) > std::make_pair(6u, 3u))
+    return config.didatOwnSection ? DelayIatPlacement::Didat
+                                  : DelayIatPlacement::Idata;
+  return config.guardCF != GuardCFLevel::Off ? DelayIatPlacement::Didat
+                                             : DelayIatPlacement::Data;
+}
+
+// The names of what the link gives a DLL's gate, in the order of DelayGate's
+// members, each followed by the DLL's name in lower case.
+static const char *const delayGateNames[] = {"__gate_", "__gate_thunk_",
+                                             "__ensure_"};
+
+const DelayGate &getDelayGate(COFFLinkerContext &ctx, const ImportFile *file) {
+  std::string dll = StringRef(file->dllName).lower();
+  auto it = ctx.delayGates.find(dll);
+  if (it != ctx.delayGates.end())
+    return it->second;
+  // That the runtime's routine is defined is checked where it is found to
+  // be needed.
+  auto *resolve = dyn_cast_or_null<Defined>(ctx.symtab.delayResolve);
+  const uint32_t data = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+  bool x64 = ctx.config.machine == AMD64;
+  // The list, which the delay-load tables fill.
+  auto *list = make<Blob>(ctx, ".rdata", data, ArrayRef<uint8_t>(), 4);
+  ctx.blobs.push_back(list);
+  // On x86-64 the stub that hands the runtime's routine the list is the
+  // DLL's own, with its function table entry: where it begins and ends, and
+  // the unwind record every such stub shares. An AArch64 guard hands the
+  // list to the routine itself.
+  Chunk *ensure = nullptr;
+  if (x64) {
+    SmallVector<Fixup, 2> fixups = {{4, IMAGE_REL_AMD64_REL32, nullptr, list}};
+    if (resolve)
+      fixups.push_back({9, IMAGE_REL_AMD64_REL32, resolve});
+    ensure = getBlob(ctx, ".text",
+                     IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ |
+                         IMAGE_SCN_MEM_EXECUTE,
+                     ensureX64, fixups, 1);
+    static const uint8_t entry[12] = {};
+    getBlob(ctx, ".pdata", data, entry,
+            {{0, IMAGE_REL_AMD64_ADDR32NB, nullptr, ensure},
+             {4, IMAGE_REL_AMD64_ADDR32NB, nullptr, ensure,
+              sizeof(ensureX64)},
+             {8, IMAGE_REL_AMD64_ADDR32NB, nullptr,
+              getBlob(ctx, ".rdata", data, ensureUnwindInfoX64, {}, 4)}},
+            4);
+  }
+
+  // The gate slot is placed after the DLL's own table, and the gate's thunk
+  // is known, once the tables are made.
+  auto *slot = make<Blob>(ctx, ".didat", data, ArrayRef<uint8_t>(), 8);
+  slot->data.resize(8);
+  Chunk *chunks[] = {slot, nullptr, ensure};
+  DelayGate gate;
+  gate.list = list;
+  Symbol **syms[] = {&gate.slot, &gate.thunk, &gate.ensure};
+  for (size_t i = 0; i != (x64 ? 3 : 2); ++i) {
+    // A name that an object referred to stands already, with nothing behind
+    // it, which the thunk keeps until the tables are made. An object may
+    // refer to the names, which are the link's, but not define them.
+    StringRef name = saver().save(delayGateNames[i] + dll);
+    Symbol *s = ctx.symtab.find(name);
+    if (!ctx.symtab.getAux(s).gateOf)
+      s = ctx.symtab.addSynthetic(name, chunks[i]);
+    else if (chunks[i])
+      replaceSymbol<DefinedSynthetic>(s, name, chunks[i]);
+    if (isa<DefinedCOFF>(s))
+      ctx.symtab.reportDuplicate(s, nullptr);
+    *syms[i] = s;
+  }
+  if (!x64)
+    gate.ensure = ctx.symtab.delayResolve;
+  // The slot holds the thunk until the loader binds it; on ARM64 the thunk
+  // plus one, which no bound address is, so that a guard tests its bit 0.
+  slot->fixups.push_back({0, getTarget(ctx.config.machine).symbolicRel,
+                          gate.thunk, nullptr, x64 ? 0 : 1});
+  return ctx.delayGates[saver().save(dll)] = gate;
+}
+
+void makeNamedDelayGates(COFFLinkerContext &ctx) {
+  // Only an image with a typed object keeps a DLL's own address of a
+  // function, and so has gates.
+  if (!ctx.symtab.delayResolve || !ctx.typedImage)
+    return;
+  for (ImportFile *file : ctx.importFileInstances) {
+    if (!file->image || !file->image->delayed)
+      continue;
+    std::string dll = file->image->key.str();
+    if (ctx.symtab.getAux(ctx.symtab.find(delayGateNames[0] + dll)).gateOf)
+      continue;
+    // An AArch64 image has no stub of the DLL's own to name.
+    ArrayRef<const char *> names =
+        ArrayRef(delayGateNames).drop_back(ctx.config.machine != AMD64);
+    bool named = false;
+    for (const char *prefix : names)
+      named |= ctx.symtab.find(prefix + dll) ||
+               ctx.symtab.find(("__imp_" + Twine(prefix) + dll).str());
+    if (!named)
+      continue;
+    // The names stand for nothing until something live refers to one: the
+    // gate, its stub and the import it binds are the image's only then.
+    for (const char *prefix : names)
+      ctx.symtab.symAux[ctx.symtab.addSynthetic(saver().save(prefix + dll),
+                                                nullptr)]
+          .gateOf = file;
+    // With no pass to say what is live, every reference is.
+    if (!ctx.config.doGC) {
+      getDelayGate(ctx, file);
+      file->symtab.symAux[file->impSym].demand |= Demand::InWord;
+    }
+  }
 }
 
 uint64_t DelayLoadContents::getDirSize() {
   return dirs.size() * sizeof(delay_import_directory_table_entry);
 }
 
+// Whether symtab's load thunks state their indexes, the form of an image of
+// these targets on x86-64 and ARM64 with one view.
+static bool isIndexed(const COFFLinkerContext &ctx, const SymbolTable &symtab) {
+  return ctx.typedImage && !ctx.hybridSymtab && !symtab.isEC() &&
+         (symtab.machine == AMD64 || symtab.machine == ARM64);
+}
+
 void DelayLoadContents::create() {
   std::vector<std::vector<DefinedImportData *>> v = binImports(ctx, imports);
+  // The types of the functions whose addresses objects take, whose prefixes
+  // the load thunks of an image of these targets carry.
+  DenseMap<Symbol *, uint32_t> types;
+  for (const COFFLinkerContext::TypeFlow &f :
+       ctx.typePrefix ? ArrayRef(ctx.typeFlows)
+                      : ArrayRef<COFFLinkerContext::TypeFlow>())
+    if (f.when == COFFLinkerContext::TypeFlow::Taken && f.sym)
+      types.try_emplace(f.sym, uint32_t(f.types[0]));
+  ArrayRef<Word> words = ctx.words[size_t(WordWriter::Delay)];
+  std::map<int, SmallVector<const Word *, 1>> runs = getRuns(ctx, words);
+  LookupPool pool;
+  std::vector<Chunk *> runDirs;
+  uint16_t rva = getTarget(ctx.config.machine).rvaRel;
 
   // Create .didat contents for each DLL.
   for (std::vector<DefinedImportData *> &syms : v) {
@@ -944,12 +1425,20 @@ void DelayLoadContents::create() {
               Arm64XRelocVal(dir, offsetof(delay_import_directory_table_entry,
                                            DelayImportNameTable)),
               (addresses.size() - base) * sizeof(uint64_t));
+          if (ctx.config.delayUnload)
+            ctx.dynamicRelocs->add(
+                IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA, 0,
+                Arm64XRelocVal(dir, offsetof(delay_import_directory_table_entry,
+                                             UnloadDelayImportTable)),
+                (addresses.size() - base) * sizeof(uint64_t));
         } else {
           base = addresses.size();
         }
       }
 
       Chunk *tm = nullptr;
+      bool indexed = isIndexed(ctx, symtab);
+      SmallVector<IndexThunkChunk *, 0> indexThunks;
 
       for (DefinedImportData *s : syms) {
         // Process only the symbols belonging to the current symtab.
@@ -963,25 +1452,49 @@ void DelayLoadContents::create() {
             pdata.push_back(pdataChunk);
         }
 
-        Chunk *t = newThunkChunk(s, tm);
+        Chunk *t;
+        if (indexed) {
+          auto *it = make<IndexThunkChunk>(symtab.machine,
+                                           addresses.size() - base, tm);
+          if (auto type = types.find(s->file->thunkSym); type != types.end()) {
+            const Target &target = getTarget(symtab.machine);
+            Blob *prefix = target.makeOverrideThunk(
+                ctx, target.getTypePrefix(ctx, type->second), FormClass::None,
+                nullptr);
+            thunks.push_back(prefix);
+            it->prefix = prefix->getSize();
+            it->setAlignment(16);
+          }
+          indexThunks.push_back(it);
+          t = it;
+        } else {
+          t = newThunkChunk(s, tm);
+        }
         auto *a = make<DelayAddressChunk>(ctx, t);
         addresses.push_back(a);
+        if (ctx.config.delayUnload)
+          unloads.push_back(make<DelayAddressChunk>(ctx, t));
         s->setLocation(a);
         thunks.push_back(t);
         StringRef extName = s->getExternalName();
         if (extName.empty()) {
           names.push_back(make<OrdinalOnlyChunk>(ctx, s->getOrdinal()));
         } else {
-          auto *c = make<HintNameChunk>(extName, 0);
+          auto *c = make<HintNameChunk>(extName, s->getOrdinal());
           names.push_back(make<LookupChunk>(ctx, c));
           hintNames.push_back(c);
-          // Add a synthetic symbol for this load thunk, using the
-          // "__imp___load" prefix, in case this thunk needs to be added to the
-          // list of valid call targets for Control Flow Guard.
-          StringRef symName = saver().save("__imp___load_" + extName);
-          s->loadThunkSym =
-              cast<DefinedSynthetic>(symtab.addSynthetic(symName, t));
+          s->file->hintName = c;
         }
+        // Add a synthetic symbol for this load thunk, using the
+        // "__imp___load" prefix, in case this thunk needs to be added to the
+        // list of valid call targets for Control Flow Guard. An import by
+        // ordinal takes its symbol's name.
+        StringRef symName = saver().save(
+            "__imp___load_" + (extName.empty()
+                                   ? s->getName().substr(strlen("__imp_"))
+                                   : extName));
+        s->loadThunkSym =
+            cast<DefinedSynthetic>(symtab.addSynthetic(symName, t));
 
         if (symtab.isEC()) {
           auto chunk = make<AuxImportChunk>(s->file);
@@ -998,6 +1511,19 @@ void DelayLoadContents::create() {
         }
       }
 
+      if (tm && indexed) {
+        // A jmp of a byte reaches the tail merge across what follows it, each
+        // prefix with the most padding its alignment takes.
+        uint32_t after = 0;
+        for (IndexThunkChunk *it : llvm::reverse(indexThunks)) {
+          it->near = after < 128;
+          after += it->getSize() + (it->prefix ? it->prefix + 15 : 0);
+        }
+        if (symtab.machine == AMD64)
+          static_cast<TailMergeChunkX64 *>(tm)->slots = addresses[base];
+        else
+          static_cast<TailMergeChunkARM64 *>(tm)->slots = addresses[base];
+      }
       if (tm) {
         thunks.push_back(tm);
         StringRef tmName =
@@ -1012,6 +1538,8 @@ void DelayLoadContents::create() {
       // Terminate with null values.
       addresses.push_back(make<NullChunk>(ctx, 8));
       names.push_back(make<NullChunk>(ctx, 8));
+      if (ctx.config.delayUnload)
+        unloads.push_back(make<NullChunk>(ctx, 8));
       if (ctx.symtab.isEC()) {
         auxIat.push_back(make<NullChunk>(ctx, 8));
         auxIatCopy.push_back(make<NullChunk>(ctx, 8));
@@ -1025,8 +1553,77 @@ void DelayLoadContents::create() {
     dir->moduleHandle = mh;
     dir->addressTab = addresses[base];
     dir->nameTab = names[base];
+    // The unload tables copy each DLL's own entries, and no gate's slot.
+    if (ctx.config.delayUnload)
+      dir->unloadTab = unloads[base - addresses.size() + unloads.size()];
     dirs.push_back(dir);
+
+    auto it = ctx.delayGates.find(syms[0]->getDLLName().lower());
+    if (it == ctx.delayGates.end())
+      continue;
+    // The gate imports the first function whose address is the DLL's own,
+    // else the DLL's first, and holds that function's thunk until bound: a
+    // one-word table after the DLL's own, whose descriptor follows the DLL's,
+    // so that the first descriptor's table is never a run's.
+    const DelayGate &gate = it->second;
+    DefinedImportData *first = syms[0];
+    for (DefinedImportData *s : llvm::reverse(syms))
+      if (s->file->ownAddress)
+        first = s;
+    replaceSymbol<DefinedSynthetic>(gate.thunk, gate.thunk->getName(),
+                                    first->loadThunkSym->getChunk());
+    // What the runtime resolves, in this order: the DLL's own table, the
+    // tables of each run of its words that the loader binds in place, whose
+    // descriptors follow every DLL's own, each word of its that the program
+    // can write, which the runtime exchanges once the tables are bound, and
+    // the gate's table.
+    SmallVector<std::pair<DelayDirectoryChunk *, uint32_t>, 4> tables = {
+        {dir, uint32_t(addresses.size() - base - 1)}};
+    Word slot = {cast<DefinedSynthetic>(gate.slot)->getChunk(), 0, first, 0};
+    addresses.push_back(slot.chunk);
+    addresses.push_back(make<NullChunk>(ctx, 8));
+    SmallVector<const Word *, 4> exchanged, firsts;
+    for (const Word *w : runs[ctx.config.dllOrder[it->first.str()]])
+      (w->kind == DelayWord::Exchange ? exchanged : firsts).push_back(w);
+    firsts.push_back(&slot);
+    for (const Word *w : firsts) {
+      auto *d = make<DelayDirectoryChunk>(dir->dllName);
+      d->moduleHandle = mh;
+      d->addressTab = w->chunk;
+      d->addressOffset = w->offset;
+      tables.push_back(
+          {d, pool.addRun(w == &slot ? ArrayRef(slot) : words, w, d->nameTab,
+                          d->nameOffset)});
+      (w == &slot ? dirs : runDirs).push_back(d);
+    }
+    // The list: the counts of tables and of words, each table as its
+    // descriptor, first word and count, and each word with the function's
+    // entry and the thunk it holds.
+    auto *list = static_cast<Blob *>(gate.list);
+    tables.back().first->list = list;
+    uint32_t numTables = tables.size() - 1;
+    list->data.resize(8 + 12 * (tables.size() + exchanged.size()));
+    write32le(&list->data[0], numTables);
+    write32le(&list->data[4], exchanged.size());
+    for (auto [j, table] : llvm::enumerate(tables)) {
+      // The gate's entry follows the words'.
+      uint32_t at = j < numTables ? 8 + 12 * j : list->data.size() - 12;
+      write32le(&list->data[at + 8], table.second);
+      list->fixups.append({{at, rva, nullptr, table.first},
+                           {at + 4, rva, nullptr, table.first->addressTab,
+                            table.first->addressOffset}});
+    }
+    for (auto [j, w] : llvm::enumerate(exchanged)) {
+      auto *imp = cast<DefinedImportData>(w->target);
+      uint32_t at = 8 + 12 * (numTables + j);
+      list->fixups.append({{at, rva, nullptr, w->chunk, w->offset},
+                           {at + 4, rva, imp},
+                           {at + 8, rva, imp->loadThunkSym}});
+    }
   }
+  if (!ctx.delayGates.empty())
+    names.push_back(pool.finish(ctx, ".didat"));
+  dirs.insert(dirs.end(), runDirs.begin(), runDirs.end());
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     if (symtab.tailMergeUnwindInfoChunk)
@@ -1060,8 +1657,22 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
   case AMD64:
   case ARM64EC:
     if (!symtab.tailMergeUnwindInfoChunk)
-      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoX64>();
+      symtab.tailMergeUnwindInfoChunk =
+          make<TailMergeUnwindInfoX64>(isIndexed(ctx, symtab));
     return make<TailMergePDataChunkX64>(tm, symtab.tailMergeUnwindInfoChunk);
+  case ARM64: {
+    // Packed: 29 instructions, or 31 that form the slot from an index, a
+    // frame record of 224 bytes that x29 points to, and the one epilogue at
+    // the end.
+    uint8_t entry[] = {0, 0, 0, 0, 0x75, 0x00, 0x60, 0x07};
+    if (isIndexed(ctx, symtab))
+      entry[4] = 0x7d;
+    auto *pdata = make<Blob>(
+        ctx, ".pdata", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        entry, 4);
+    pdata->fixups.push_back({0, IMAGE_REL_ARM64_ADDR32NB, nullptr, tm});
+    return pdata;
+  }
     // FIXME: Add support for other architectures.
   default:
     return nullptr; // Just don't generate unwind info.
@@ -1101,7 +1712,7 @@ void createEdataChunks(SymbolTable &symtab, std::vector<Chunk *> &chunks) {
   std::vector<Chunk *> names;
   for (Export &e : symtab.exports)
     if (!e.noname)
-      names.push_back(make<StringChunk>(e.exportName));
+      names.push_back(e.nameChunk = make<StringChunk>(e.exportName));
 
   std::vector<Chunk *> forwards;
   for (Export &e : symtab.exports) {

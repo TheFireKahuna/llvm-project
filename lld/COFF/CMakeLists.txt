@@ -3,6 +3,9 @@ tablegen(LLVM Options.inc -gen-opt-parser-defs)
 add_public_tablegen_target(COFFOptionsTableGen)
 
 add_lld_library(lldCOFF
+  Arch/AArch64.cpp
+  Arch/X86_64.cpp
+  Bind.cpp
   CallGraphSort.cpp
   Chunks.cpp
   COFFLinkerContext.cpp
@@ -12,14 +15,18 @@ add_lld_library(lldCOFF
   DriverUtils.cpp
   ICF.cpp
   InputFiles.cpp
+  Layout.cpp
   LLDMapFile.cpp
   LTO.cpp
   MapFile.cpp
   MarkLive.cpp
   MinGW.cpp
   PDB.cpp
+  Scan.cpp
   SymbolTable.cpp
   Symbols.cpp
+  Target.cpp
+  Words.cpp
   Writer.cpp
 
   LINK_COMPONENTS

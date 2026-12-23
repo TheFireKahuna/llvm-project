@@ -80,10 +80,9 @@ public:
     // A field whose type states its instruction is an adrp's, a jump's by
     // its field, or a page offset's.
     if (uint16_t Type = getCOFFSiteType(Kind)) {
-      uint16_t Family = COFF::getRelocFamily(Type);
       COFF::RelocField Field = COFF::getRelocField(
           *COFF::getRelocRow(COFF::IMAGE_FILE_MACHINE_ARM64, Type), Type);
-      return Infos[(Family == COFF::IMAGE_REL_LLVM_PAGEBASE_REL21_FOLD
+      return Infos[(COFF::isPairSite(COFF::IMAGE_FILE_MACHINE_ARM64, Type)
                         ? AArch64::fixup_aarch64_pcrel_adrp_imm21
                     : Field == COFF::RelocField::Br19
                         ? AArch64::fixup_aarch64_pcrel_branch19

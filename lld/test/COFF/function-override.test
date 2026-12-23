@@ -460,7 +460,8 @@ f:
   {disp32} jmp X
 
 ## The sections as the compiler writes them: COMDATs, the candidates' with
-## the diagram's, which X_$fo$ begins.
+## the diagram's, which X_$fo$ begins. The stub states its body and the
+## diagram.
 .macro record x, c
   .section "\x\()_$fo_bdd$","y",discard,"\x\()_$fo$"
 "\x\()_$fo$":
@@ -476,6 +477,7 @@ f:
 .endm
   .globl "X_$fo$"
   record X, c1
+  .link_fact f, 15, X, "X_$fo$"
 
   .section .text$u,"xr"
 l:
@@ -486,6 +488,7 @@ L:
 c2:
   retq
   record L, c2
+  .link_fact l, 15, L, "L_$fo$"
 
   .section .text$x,"xr"
   .globl over

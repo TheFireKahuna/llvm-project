@@ -50,6 +50,15 @@ def AArch64InstrInfo : InstrInfo;
 
 include "AArch64SystemOperands.td"
 
+// The step of a record chain that each TlsStep is.
+def TlsSteps : GenericTable {
+  let FilterClass = "TlsStep";
+  let CppTypeName = "TlsStepInfo";
+  let Fields = ["Pseudo", "Real", "Step"];
+  let PrimaryKey = ["Pseudo"];
+  let PrimaryKeyName = "getTlsStep";
+}
+
 //===----------------------------------------------------------------------===//
 // LFI rewriter metadata consumed by AArch64MCLFIRewriter. Must follow
 // AArch64SystemOperands.td due to use of SearchableTable.td.
